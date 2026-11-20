@@ -191,6 +191,14 @@ func (b HybridBackend) getAll(ctx context.Context, n MetadataNode, skipOffloaded
 		_ = b.metaCache.RemoveMetadata(b.cacheKey(n))
 		return nil, err
 	}
+	if !isCacheable(n, attribs) {
+		// an incomplete read must neither be cached nor leave an older entry behind,
+		// so the next read goes to storage
+		if err := b.metaCache.RemoveMetadata(b.cacheKey(n)); err != nil {
+			return nil, err
+		}
+		return attribs, nil
+	}
 	if err := b.metaCache.PushToCache(b.cacheKey(n), attribs); err != nil {
 		return nil, err
 	}
@@ -250,14 +258,17 @@ func readXattrs(path string, names []string, get func(path, name string) ([]byte
 	var firstErr error
 	for _, name := range names {
 		val, err := get(path, name)
-		if err != nil && !IsAttrUnset(err) {
+		switch {
+		case IsAttrUnset(err):
+			// removed since we listed it
+		case err != nil:
 			if failed == 0 {
 				firstErr = err
 			}
 			failed++
-			continue
+		default:
+			attribs[name] = val
 		}
-		attribs[name] = val
 	}
 	if failed > 0 {
 		return nil, fmt.Errorf("failed to read %d of %d xattrs, the first: %w", failed, len(names), firstErr)
