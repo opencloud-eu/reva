@@ -1,6 +1,6 @@
 # Changelog
 
-## [3.1.0](https://github.com/opencloud-eu/reva/releases/tag/v3.1.0) - 2026-11-27
+## [3.1.0](https://github.com/opencloud-eu/reva/releases/tag/v3.1.0) - 2026-11-30
 
 ### ❤️ Thanks to all contributors! ❤️
 
@@ -14,6 +14,7 @@
 
 ### 🐛 Bug Fixes
 
+- fix(ocdav): answer 425 to a COPY of a file being processed [[#1010](https://github.com/opencloud-eu/reva/pull/1010)]
 - fix(posix): give new files their id before they get their name [[#1076](https://github.com/opencloud-eu/reva/pull/1076)]
 - fix(decomposedfs): replace the space index atomically [[#1082](https://github.com/opencloud-eu/reva/pull/1082)]
 - fix: don't cache a nil map after a failed xattr read, and don't panic on one [[#1074](https://github.com/opencloud-eu/reva/pull/1074)]
