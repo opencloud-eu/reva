@@ -28,6 +28,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/invite"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/invite/repository/registry"
+	ocmuser "github.com/opencloud-eu/reva/v3/pkg/ocm/user"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/opencloud-eu/reva/v3/pkg/utils/list"
 )
@@ -74,33 +75,34 @@ func (m *manager) ListTokens(ctx context.Context, initiator *userpb.UserId) ([]*
 }
 
 func (m *manager) AddRemoteUser(ctx context.Context, initiator *userpb.UserId, remoteUser *userpb.User) error {
-	usersList, ok := m.AcceptedUsers.Load(initiator)
-	acceptedUsers := usersList.([]*userpb.User)
-	if ok {
-		for _, acceptedUser := range acceptedUsers {
-			if acceptedUser.Id.GetOpaqueId() == remoteUser.Id.OpaqueId && acceptedUser.Id.GetIdp() == remoteUser.Id.Idp {
-				return invite.ErrUserAlreadyAccepted
-			}
-		}
-
-		acceptedUsers = append(acceptedUsers, remoteUser)
-		m.AcceptedUsers.Store(initiator.GetOpaqueId(), acceptedUsers)
-	} else {
-		acceptedUsers := []*userpb.User{remoteUser}
-		m.AcceptedUsers.Store(initiator.GetOpaqueId(), acceptedUsers)
+	key := initiator.GetOpaqueId()
+	usersList, ok := m.AcceptedUsers.Load(key)
+	if !ok {
+		m.AcceptedUsers.Store(key, []*userpb.User{remoteUser})
+		return nil
 	}
+
+	acceptedUsers := usersList.([]*userpb.User)
+	for _, acceptedUser := range acceptedUsers {
+		if ocmuser.RemoteUserIDsMatch(acceptedUser.Id, remoteUser.Id) {
+			return invite.ErrUserAlreadyAccepted
+		}
+	}
+
+	acceptedUsers = append(acceptedUsers, remoteUser)
+	m.AcceptedUsers.Store(key, acceptedUsers)
 	return nil
 }
 
 func (m *manager) GetRemoteUser(ctx context.Context, initiator *userpb.UserId, remoteUserID *userpb.UserId) (*userpb.User, error) {
-	usersList, ok := m.AcceptedUsers.Load(initiator)
+	usersList, ok := m.AcceptedUsers.Load(initiator.GetOpaqueId())
 	if !ok {
 		return nil, errtypes.NotFound(remoteUserID.OpaqueId)
 	}
 
 	acceptedUsers := usersList.([]*userpb.User)
 	for _, acceptedUser := range acceptedUsers {
-		if (acceptedUser.Id.GetOpaqueId() == remoteUserID.OpaqueId) && (remoteUserID.Idp == "" || acceptedUser.Id.GetIdp() == remoteUserID.Idp) {
+		if ocmuser.RemoteUserIDsMatch(acceptedUser.Id, remoteUserID) {
 			return acceptedUser, nil
 		}
 	}
@@ -108,7 +110,7 @@ func (m *manager) GetRemoteUser(ctx context.Context, initiator *userpb.UserId, r
 }
 
 func (m *manager) FindRemoteUsers(ctx context.Context, initiator *userpb.UserId, query string) ([]*userpb.User, error) {
-	usersList, ok := m.AcceptedUsers.Load(initiator)
+	usersList, ok := m.AcceptedUsers.Load(initiator.GetOpaqueId())
 	if !ok {
 		return []*userpb.User{}, nil
 	}
@@ -130,15 +132,16 @@ func userContains(u *userpb.User, query string) bool {
 }
 
 func (m *manager) DeleteRemoteUser(ctx context.Context, initiator *userpb.UserId, remoteUser *userpb.UserId) error {
-	usersList, ok := m.AcceptedUsers.Load(initiator)
+	key := initiator.GetOpaqueId()
+	usersList, ok := m.AcceptedUsers.Load(key)
 	if !ok {
 		return nil
 	}
 
 	acceptedUsers := usersList.([]*userpb.User)
 	for i, user := range acceptedUsers {
-		if (user.Id.GetOpaqueId() == remoteUser.OpaqueId) && (remoteUser.Idp == "" || user.Id.GetIdp() == remoteUser.Idp) {
-			m.AcceptedUsers.Store(initiator, list.Remove(acceptedUsers, i))
+		if ocmuser.RemoteUserIDsMatch(user.Id, remoteUser) {
+			m.AcceptedUsers.Store(key, list.Remove(acceptedUsers, i))
 			return nil
 		}
 	}
