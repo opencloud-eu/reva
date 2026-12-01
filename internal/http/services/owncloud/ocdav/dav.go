@@ -20,7 +20,6 @@ package ocdav
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"path"
 	"path/filepath"
@@ -31,16 +30,17 @@ import (
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	link "github.com/cs3org/go-cs3apis/cs3/sharing/link/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/config"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/errors"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/net"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/rhttp/router"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/grants"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/config"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/errors"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/net"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/auth"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/rhttp/router"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/grants"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/metadata"
 )
@@ -50,6 +50,9 @@ const (
 
 	// WwwAuthenticate captures the Www-Authenticate header string.
 	WwwAuthenticate = "Www-Authenticate"
+
+	HeaderXRequestedWith = "X-Requested-With"
+	XMLHttpRequest       = "XMLHttpRequest"
 )
 
 const (
@@ -297,12 +300,12 @@ func (h *DavHandler) Handler(s *svc) http.Handler {
 				}
 			}
 
+			q := r.URL.Query()
+			sig := q.Get("signature")
+			expiration := q.Get("expiration")
 			if _, pass, hasValidBasicAuthHeader = r.BasicAuth(); hasValidBasicAuthHeader {
 				res, err = handleBasicAuth(r.Context(), s.gatewaySelector, token, pass)
 			} else {
-				q := r.URL.Query()
-				sig := q.Get("signature")
-				expiration := q.Get("expiration")
 				// We restrict the pre-signed urls to downloads.
 				if sig != "" && expiration != "" && (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 					w.WriteHeader(http.StatusUnauthorized)
@@ -318,6 +321,9 @@ func (h *DavHandler) Handler(s *svc) http.Handler {
 			case res.Status.Code == rpc.Code_CODE_PERMISSION_DENIED:
 				fallthrough
 			case res.Status.Code == rpc.Code_CODE_UNAUTHENTICATED:
+				if sig == "" && r.Header.Get(HeaderXRequestedWith) != XMLHttpRequest {
+					w.Header().Add(WwwAuthenticate, authChallenge("Basic", r.Host))
+				}
 				w.WriteHeader(http.StatusUnauthorized)
 				if hasValidBasicAuthHeader {
 					b, err := errors.Marshal(http.StatusUnauthorized, "Username or password was incorrect", "", ErrInvalidCredentials)
@@ -364,7 +370,7 @@ func (h *DavHandler) Handler(s *svc) http.Handler {
 			case sRes.Status.Code == rpc.Code_CODE_OK && grants.PermissionsEqual(sRes.GetInfo().GetPermissionSet(), &provider.ResourcePermissions{}):
 				// If the link is internal
 				if !userExists {
-					w.Header().Add(WwwAuthenticate, fmt.Sprintf("Bearer realm=\"%s\", charset=\"UTF-8\"", r.Host))
+					w.Header().Add(WwwAuthenticate, authChallenge("Bearer", r.Host))
 					w.WriteHeader(http.StatusUnauthorized)
 					b, err := errors.Marshal(http.StatusUnauthorized, "No 'Authorization: Bearer' header found", "", ErrMissingBearerAuth)
 					errors.HandleWebdavError(log, w, b, err)
@@ -429,6 +435,10 @@ func handleBasicAuth(ctx context.Context, selector pool.Selectable[gatewayv1beta
 	}
 
 	return c.Authenticate(ctx, &authenticateRequest)
+}
+
+func authChallenge(scheme, realm string) string {
+	return auth.Challenge(scheme, realm, `charset="UTF-8"`)
 }
 
 func handleSignatureAuth(ctx context.Context, selector pool.Selectable[gatewayv1beta1.GatewayAPIClient], token, sig, expiration string) (*gatewayv1beta1.AuthenticateResponse, error) {

@@ -24,7 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/genproto/protobuf/field_mask"
@@ -40,15 +40,15 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typesv1beta1 "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	"github.com/go-viper/mapstructure/v2"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/share"
-	"github.com/opencloud-eu/reva/v2/pkg/sharedconf"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/share"
+	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
 )
 
@@ -593,8 +593,8 @@ func (s *service) Delete(ctx context.Context, req *provider.DeleteRequest) (*pro
 		}, nil
 	}
 
-	// the root of a share always has the path "."
-	if req.Ref.ResourceId.StorageId == utils.ShareStorageProviderID && req.Ref.ResourceId.SpaceId == utils.ShareStorageSpaceID && req.Ref.Path == "." {
+	// deleting the root of a share rejects it instead of deleting the owner's resource
+	if isShareRoot(req.Ref, receivedShare) {
 		err := s.rejectReceivedShare(ctx, receivedShare)
 		if err != nil {
 			return &provider.DeleteResponse{
@@ -867,6 +867,12 @@ func (s *service) ListContainer(ctx context.Context, req *provider.ListContainer
 				StorageId: utils.ShareStorageProviderID,
 				SpaceId:   utils.ShareStorageSpaceID,
 				OpaqueId:  share.GetShare().GetId().GetOpaqueId(),
+			}
+			// overwrite parent id with the share jail root
+			info.ParentId = &provider.ResourceId{
+				StorageId: utils.ShareStorageProviderID,
+				SpaceId:   utils.ShareStorageSpaceID,
+				OpaqueId:  utils.ShareStorageSpaceID,
 			}
 			info.Path = filepath.Base(share.MountPoint.Path)
 			info.Name = info.Path
@@ -1335,6 +1341,16 @@ func isRename(s, d *provider.Reference) bool {
 		(isShareJailRoot(s.ResourceId) && len(strings.SplitN(s.Path, "/", 3)) == 2)) &&
 		// and if the destination is the share jail a single path segment, e.g. './new'
 		isShareJailRoot(d.ResourceId) && len(strings.SplitN(d.Path, "/", 3)) == 2
+}
+
+// isShareRoot checks if the reference points at the root of the received share,
+// either by the share id with the path "." or by its mount point relative to the share jail, e.g. './renamed'
+func isShareRoot(ref *provider.Reference, s *collaboration.ReceivedShare) bool {
+	if isShareJailChild(ref.ResourceId) {
+		return ref.Path == "."
+	}
+	return isShareJailRoot(ref.ResourceId) &&
+		filepath.Clean(strings.TrimPrefix(ref.Path, "./")) == filepath.Clean(strings.TrimPrefix(s.GetMountPoint().GetPath(), "./"))
 }
 
 func isShareJailChild(id *provider.ResourceId) bool {

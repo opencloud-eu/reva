@@ -28,8 +28,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	collaboration "github.com/cs3org/go-cs3apis/cs3/sharing/collaboration/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/share/manager/jsoncs3/providercache"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/metadata"
+	"github.com/opencloud-eu/reva/v3/pkg/share/manager/jsoncs3/providercache"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/metadata"
 )
 
 var _ = Describe("Cache", func() {
@@ -71,6 +71,50 @@ var _ = Describe("Cache", func() {
 		if tmpdir != "" {
 			os.RemoveAll(tmpdir)
 		}
+	})
+
+	Describe("ListSpace", func() {
+		Context("when no cache file exists yet", func() {
+			It("creates the cache file on first call", func() {
+				_, err := c.ListSpace(ctx, storageID, spaceID)
+				Expect(err).ToNot(HaveOccurred())
+
+				_, err = os.Stat(filepath.Join(tmpdir, "storages", storageID, spaceID+".json"))
+				Expect(err).ToNot(HaveOccurred())
+			})
+
+			It("sets an etag after the first call", func() {
+				_, err := c.ListSpace(ctx, storageID, spaceID)
+				Expect(err).ToNot(HaveOccurred())
+
+				spaces, ok := c.Providers.Load(storageID)
+				Expect(ok).To(BeTrue())
+				space, ok := spaces.Spaces.Load(spaceID)
+				Expect(ok).To(BeTrue())
+				Expect(space.Etag).ToNot(BeEmpty())
+			})
+
+			It("returns empty shares", func() {
+				shares, err := c.ListSpace(ctx, storageID, spaceID)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(shares.Shares).To(BeEmpty())
+			})
+
+			It("does not upload again on second call", func() {
+				_, err := c.ListSpace(ctx, storageID, spaceID)
+				Expect(err).ToNot(HaveOccurred())
+
+				spaces, _ := c.Providers.Load(storageID)
+				space, _ := spaces.Spaces.Load(spaceID)
+				etagAfterFirst := space.Etag
+
+				_, err = c.ListSpace(ctx, storageID, spaceID)
+				Expect(err).ToNot(HaveOccurred())
+
+				space, _ = spaces.Spaces.Load(spaceID)
+				Expect(space.Etag).To(Equal(etagAfterFirst))
+			})
+		})
 	})
 
 	Describe("Add", func() {

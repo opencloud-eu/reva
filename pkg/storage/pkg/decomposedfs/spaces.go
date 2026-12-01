@@ -38,22 +38,23 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	"github.com/google/uuid"
-	"github.com/opencloud-eu/reva/v2/internal/grpc/services/storageprovider"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	ocsconv "github.com/opencloud-eu/reva/v2/pkg/conversions"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	sdk "github.com/opencloud-eu/reva/v2/pkg/sdk/common"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/lookup"
-	dfslookup "github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/lookup"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata/prefixes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/permissions"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/templates"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/internal/grpc/services/storageprovider"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	ocsconv "github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	sdk "github.com/opencloud-eu/reva/v3/pkg/sdk/common"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/lookup"
+	dfslookup "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/lookup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/templates"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
 	"github.com/vmihailenco/msgpack/v5"
 	"golang.org/x/sync/errgroup"
@@ -310,7 +311,8 @@ func (fs *Decomposedfs) ListStorageSpaces(ctx context.Context, filter []*provide
 		return nil, errtypes.PermissionDenied(fmt.Sprintf("user %s is not allowed to list spaces of other users", authenticatedUserID))
 	}
 
-	checkNodePermissions := fs.MustCheckNodePermissions(ctx, unrestricted)
+	checkProjectNodePermissions := fs.MustCheckNodePermissions(ctx, unrestricted)
+	checkPersonalNodePermissions := fs.mustCheckPersonalNodePermissions(ctx, unrestricted)
 
 	spaces := []*provider.StorageSpace{}
 	// build the glob path, eg.
@@ -329,7 +331,7 @@ func (fs *Decomposedfs) ListStorageSpaces(ctx context.Context, filter []*provide
 			// return empty list
 			return spaces, nil
 		}
-		space, err := fs.StorageSpaceFromNode(ctx, n, checkNodePermissions)
+		space, err := fs.storageSpaceFromNode(ctx, n, checkProjectNodePermissions, checkPersonalNodePermissions)
 		if err != nil {
 			return nil, err
 		}
@@ -483,7 +485,7 @@ func (fs *Decomposedfs) ListStorageSpaces(ctx context.Context, filter []*provide
 					continue
 				}
 
-				space, err := fs.StorageSpaceFromNode(ctx, n, checkNodePermissions)
+				space, err := fs.storageSpaceFromNode(ctx, n, checkProjectNodePermissions, checkPersonalNodePermissions)
 				if err != nil {
 					switch err.(type) {
 					case errtypes.IsPermissionDenied:
@@ -548,7 +550,7 @@ func (fs *Decomposedfs) ListStorageSpaces(ctx context.Context, filter []*provide
 			return nil, err
 		}
 		if n.Exists {
-			space, err := fs.StorageSpaceFromNode(ctx, n, checkNodePermissions)
+			space, err := fs.storageSpaceFromNode(ctx, n, checkProjectNodePermissions, checkPersonalNodePermissions)
 			if err != nil {
 				return nil, err
 			}
@@ -587,14 +589,42 @@ func (fs *Decomposedfs) UserIDToUserAndGroups(ctx context.Context, userid *userv
 // MustCheckNodePermissions checks if permission checks are needed to be performed when user requests spaces
 func (fs *Decomposedfs) MustCheckNodePermissions(ctx context.Context, unrestricted bool) bool {
 	// canListAllSpaces indicates if the user has the permission from the global user role
-	canListAllSpaces := fs.p.ListAllSpaces(ctx)
+	// and requests all spaces
+	canListAllSpaces := unrestricted && fs.p.ListAllSpaces(ctx)
 	// unrestricted is the param which indicates if the user wants to list all spaces or only the spaces he is part of
 	// if a user lists all spaces unrestricted and doesn't have the permissions from the role, we need to check
 	// the nodePermissions and this will return a spaces list where the user has access to
 	// we can only skip the NodePermissions check if both values are true
-	if canListAllSpaces && unrestricted {
+	if canListAllSpaces {
 		return false
 	}
+	return true
+}
+
+// canListAllSpaces returns true when the user is allowed to list all spaces of the given node's type
+func (fs *Decomposedfs) canListAllSpaces(ctx context.Context, n *node.Node) bool {
+	if n.SpaceRoot == nil {
+		return false
+	}
+
+	spaceType, err := n.SpaceRoot.XattrString(ctx, prefixes.SpaceTypeAttr)
+	if err != nil {
+		return false
+	}
+
+	if spaceType == _spaceTypePersonal {
+		return fs.p.ListAllPersonalSpaces(ctx)
+	}
+
+	return fs.p.ListAllSpaces(ctx)
+}
+
+// mustCheckPersonalNodePermissions is the Drives.ListPersonal counterpart of MustCheckNodePermissions.
+func (fs *Decomposedfs) mustCheckPersonalNodePermissions(ctx context.Context, unrestricted bool) bool {
+	if unrestricted && fs.p.ListAllPersonalSpaces(ctx) {
+		return false
+	}
+
 	return true
 }
 
@@ -668,6 +698,14 @@ func (fs *Decomposedfs) UpdateStorageSpace(ctx context.Context, req *provider.Up
 			Status: &v1beta11.Status{Code: v1beta11.Code_CODE_NOT_FOUND},
 		}, nil
 	}
+	setAuditSpace(ctx, spaceNode)
+
+	spaceType, err := spaceNode.SpaceRoot.XattrString(ctx, prefixes.SpaceTypeAttr)
+	if err != nil {
+		return &provider.UpdateStorageSpaceResponse{
+			Status: &v1beta11.Status{Code: v1beta11.Code_CODE_INTERNAL, Message: "space has no type"},
+		}, nil
+	}
 
 	sp, err := fs.p.AssemblePermissions(ctx, spaceNode)
 	if err != nil {
@@ -677,7 +715,7 @@ func (fs *Decomposedfs) UpdateStorageSpace(ctx context.Context, req *provider.Up
 
 	}
 
-	if !restore && len(metadata) == 0 && !permissions.IsViewer(sp) {
+	if !restore && len(metadata) == 0 && !permissions.IsSpaceViewer(sp) {
 		// you may land here when making an update request without changes
 		// check if user has access to the drive before continuing
 		return &provider.UpdateStorageSpaceResponse{
@@ -685,48 +723,64 @@ func (fs *Decomposedfs) UpdateStorageSpace(ctx context.Context, req *provider.Up
 		}, nil
 	}
 
-	if !permissions.IsManager(sp) {
+	if !permissions.IsSpaceManager(sp) {
 		// We are not a space manager. We need to check for additional permissions.
 		k := []string{prefixes.NameAttr, prefixes.SpaceDescriptionAttr, prefixes.SpaceContentTypeAttr}
-		if !permissions.IsEditor(sp) {
+		if !permissions.IsSpaceEditor(sp) {
 			k = append(k, prefixes.SpaceReadmeAttr, prefixes.SpaceAliasAttr, prefixes.SpaceImageAttr)
 		}
 
-		if mapHasKey(metadata, k...) && !fs.p.ManageSpaceProperties(ctx, spaceID) {
-			return &provider.UpdateStorageSpaceResponse{
-				Status: &v1beta11.Status{Code: v1beta11.Code_CODE_PERMISSION_DENIED},
-			}, nil
+		if mapHasKey(metadata, k...) {
+			if !fs.p.ManageSpaceProperties(ctx, spaceID, spaceType) {
+				return &provider.UpdateStorageSpaceResponse{
+					Status: &v1beta11.Status{Code: v1beta11.Code_CODE_PERMISSION_DENIED},
+				}, nil
+			}
 		}
 
-		if restore && !fs.p.SpaceAbility(ctx, spaceID) {
-			return &provider.UpdateStorageSpaceResponse{
-				Status: &v1beta11.Status{Code: v1beta11.Code_CODE_NOT_FOUND},
-			}, nil
+		if restore {
+			if !fs.p.RestoreSpace(ctx, spaceID, spaceType) {
+				return &provider.UpdateStorageSpaceResponse{
+					Status: &v1beta11.Status{Code: v1beta11.Code_CODE_NOT_FOUND},
+				}, nil
+			}
 		}
 	}
 
 	if mapHasKey(metadata, prefixes.QuotaAttr) {
-		typ, err := spaceNode.SpaceRoot.Xattr(ctx, prefixes.SpaceTypeAttr)
-		if err != nil {
-			return &provider.UpdateStorageSpaceResponse{
-				Status: &v1beta11.Status{
-					Code:    v1beta11.Code_CODE_INTERNAL,
-					Message: "space has no type",
-				},
-			}, nil
-		}
-
-		if !fs.p.SetSpaceQuota(ctx, spaceID, string(typ)) {
+		if !fs.p.SetSpaceQuota(ctx, spaceID, spaceType) {
 			return &provider.UpdateStorageSpaceResponse{
 				Status: &v1beta11.Status{Code: v1beta11.Code_CODE_PERMISSION_DENIED},
 			}, nil
 		}
 	}
+
+	// capture old image id to delete it after successful update
+	var oldImageID string
+	if v, e := spaceNode.XattrString(ctx, prefixes.SpaceImageAttr); e == nil {
+		oldImageID = v
+	}
+
 	metadata[prefixes.TreeMTimeAttr] = []byte(time.Now().UTC().Format(time.RFC3339Nano))
 
 	err = spaceNode.SetXattrsWithContext(ctx, metadata)
 	if err != nil {
 		return nil, err
+	}
+
+	// housekeeping: if the space image is being updated, remove the old one
+	if newImageID, ok := metadata[prefixes.SpaceImageAttr]; ok {
+		if oldImageID != "" && oldImageID != string(newImageID) {
+			delRef := &provider.Reference{
+				ResourceId: &provider.ResourceId{
+					SpaceId:  spaceID,
+					OpaqueId: oldImageID,
+				},
+			}
+			// delete old image after new image was successfully set
+			_, _ = fs.Delete(ctx, delRef)
+			// silently ignore failed deletion
+		}
 	}
 
 	if restore {
@@ -748,7 +802,7 @@ func (fs *Decomposedfs) UpdateStorageSpace(ctx context.Context, req *provider.Up
 }
 
 // DeleteStorageSpace deletes a storage space
-func (fs *Decomposedfs) DeleteStorageSpace(ctx context.Context, req *provider.DeleteStorageSpaceRequest) error {
+func (fs *Decomposedfs) DeleteStorageSpace(ctx context.Context, req *provider.DeleteStorageSpaceRequest) (*storage.DeleteStorageSpaceResult, error) {
 	opaque := req.Opaque
 	var purge bool
 	if opaque != nil {
@@ -757,33 +811,68 @@ func (fs *Decomposedfs) DeleteStorageSpace(ctx context.Context, req *provider.De
 
 	_, spaceID, _, err := storagespace.SplitID(req.GetId().GetOpaqueId())
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	n, err := node.ReadNode(ctx, fs.lu, spaceID, spaceID, "", true, nil, false) // permission to read disabled space is checked later
 	if err != nil {
-		return err
+		return nil, err
 	}
+	if !n.Exists {
+		return nil, errtypes.NotFound(spaceID)
+	}
+	setAuditSpace(ctx, n)
 
 	st, err := n.SpaceRoot.XattrString(ctx, prefixes.SpaceTypeAttr)
 	if err != nil {
-		return errtypes.InternalError(fmt.Sprintf("space %s does not have a spacetype, possible corrupt decompsedfs", n.GetID()))
+		return nil, errtypes.InternalError(fmt.Sprintf("space %s does not have a spacetype, possible corrupt decompsedfs", n.GetID()))
 	}
 
 	if err := canDeleteSpace(ctx, spaceID, st, purge, n, fs.p); err != nil {
-		return err
+		return nil, err
 	}
 	if purge {
 		if !n.IsDisabled(ctx) {
-			return errtypes.NewErrtypeFromStatus(status.NewInvalid(ctx, "can't purge enabled space"))
+			return nil, errtypes.NewErrtypeFromStatus(status.NewInvalid(ctx, "can't purge enabled space"))
+		}
+
+		// capture what the SpaceDeleted event needs before any destructive work
+		spaceName, _ := n.SpaceRoot.XattrString(ctx, prefixes.SpaceNameAttr)
+		grants, err := n.ListGrants(ctx)
+		if err != nil {
+			return nil, err
+		}
+		finalMembers, err := activeMembers(grants)
+		if err != nil {
+			return nil, err
+		}
+
+		// delete the blobs of all nodes first, so that a failed purge can be retried
+		// https://github.com/opencloud-eu/opencloud/issues/1865
+		// NOTE: This isn't needed when no s3 is used, but we can't differentiate that here...
+		spaceRoot := fs.lu.InternalSpaceRoot(spaceID)
+		if spaceRoot != "" {
+			err := filepath.Walk(spaceRoot, func(path string, info os.FileInfo, err error) error {
+				// skip child symlinks, e.g. of a user file named backup.mpk
+				if err == nil && info.Mode().IsRegular() && filepath.Ext(path) == ".mpk" {
+					err = fs.deleteBlobOf(ctx, spaceID, path)
+				}
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		spaceType, err := n.XattrString(ctx, prefixes.SpaceTypeAttr)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := fs.spaceTypeIndex.Remove(spaceType, spaceID); err != nil {
-			return err
+			return nil, err
 		}
 
 		// the by-type index is handled above; also remove the space from the user
@@ -799,10 +888,6 @@ func (fs *Decomposedfs) DeleteStorageSpace(ctx context.Context, req *provider.De
 			if err := fs.userSpaceIndex.Remove(ownerID, spaceID); err != nil {
 				sublog.Error().Err(err).Msg("could not remove owner from user index")
 			}
-		}
-		grants, err := n.ListGrants(ctx)
-		if err != nil {
-			sublog.Error().Err(err).Msg("could not list grants")
 		}
 		for _, g := range grants {
 			switch g.Grantee.Type {
@@ -829,65 +914,22 @@ func (fs *Decomposedfs) DeleteStorageSpace(ctx context.Context, req *provider.De
 
 		// invalidate cache
 		if err := fs.lu.MetadataBackend().Purge(ctx, n); err != nil {
-			return err
+			return nil, err
 		}
 
 		root := n.InternalPath()
 
-		// walkfn will delete the blob if the node has one
-		walkfn := func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-
-			if filepath.Ext(path) != ".mpk" {
-				return nil
-			}
-
-			b, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-
-			m := map[string][]byte{}
-			if err := msgpack.Unmarshal(b, &m); err != nil {
-				return err
-			}
-
-			bid := m["user.oc.blobid"]
-			if string(bid) == "" {
-				return nil
-			}
-
-			if err := fs.tp.DeleteBlob(&node.Node{
-				BaseNode: node.BaseNode{SpaceID: spaceID},
-				BlobID:   string(bid),
-			}); err != nil {
-				return err
-			}
-
-			// remove .mpk file so subsequent attempts will not try to delete the blob again
-			return os.Remove(path)
-		}
-
-		// This is deletes all blobs of the space
-		// NOTE: This isn't needed when no s3 is used, but we can't differentiate that here...
-		if err := filepath.Walk(root, walkfn); err != nil {
-			return err
-		}
-
 		// remove space metadata
-		spaceRoot := fs.lu.InternalSpaceRoot(spaceID)
 		if spaceRoot != "" {
 			if err := removeSpaceRoot(spaceRoot); err != nil {
-				return err
+				return nil, err
 			}
 		}
 
 		// invalidate id in cache
 		if l, ok := fs.lu.(*lookup.Lookup); ok {
 			if err := l.IDCache.DeleteByPath(ctx, root); err != nil {
-				return err
+				return nil, err
 			}
 		}
 
@@ -895,12 +937,52 @@ func (fs *Decomposedfs) DeleteStorageSpace(ctx context.Context, req *provider.De
 		// Note that this will fail when there are other spaceids starting with the same two digits.
 		_ = os.Remove(filepath.Dir(root))
 
-		return nil
+		return &storage.DeleteStorageSpaceResult{
+			SpaceName:    spaceName,
+			FinalMembers: finalMembers,
+		}, nil
 	}
 
 	// mark as disabled by writing a dtime attribute
 	dtime := time.Now()
-	return n.SetDTime(ctx, &dtime)
+	if err := n.SetDTime(ctx, &dtime); err != nil {
+		return nil, err
+	}
+	return &storage.DeleteStorageSpaceResult{}, nil
+}
+
+// activeMembers returns the permissions of all user and group grants that
+// have not expired, keyed by grantee opaque id. Expired grants are skipped,
+// they are removed together with the space.
+func activeMembers(grants []*provider.Grant) (map[string]provider.ResourcePermissions, error) {
+	tmp := make(map[string]*provider.ResourcePermissions, len(grants))
+	for _, g := range grants {
+		var id string
+		switch g.Grantee.Type {
+		case provider.GranteeType_GRANTEE_TYPE_USER:
+			id = g.Grantee.GetUserId().GetOpaqueId()
+		case provider.GranteeType_GRANTEE_TYPE_GROUP:
+			id = g.Grantee.GetGroupId().GetOpaqueId()
+		default:
+			continue
+		}
+		if g.Expiration != nil && isGrantExpired(g) {
+			continue
+		}
+		tmp[id] = g.Permissions
+	}
+
+	// round trip through json to get value types without copying the
+	// protobuf internals (and their mutex)
+	b, err := json.Marshal(tmp)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]provider.ResourcePermissions, len(tmp))
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // the value of `target` depends on the implementation:
@@ -950,7 +1032,22 @@ func (fs *Decomposedfs) linkStorageSpaceType(ctx context.Context, spaceType, spa
 }
 
 func (fs *Decomposedfs) StorageSpaceFromNode(ctx context.Context, n *node.Node, checkPermissions bool) (*provider.StorageSpace, error) {
+	return fs.storageSpaceFromNode(ctx, n, checkPermissions, checkPermissions)
+}
+
+func (fs *Decomposedfs) storageSpaceFromNode(ctx context.Context, n *node.Node, checkProjectNodePermissions, checkPersonalNodePermissions bool) (*provider.StorageSpace, error) {
 	user := ctxpkg.ContextMustGetUser(ctx)
+
+	spaceType, err := n.SpaceRoot.XattrString(ctx, prefixes.SpaceTypeAttr)
+	if err != nil {
+		return nil, errtypes.InternalError(fmt.Sprintf("space %s does not have a type attribute", n.GetID()))
+	}
+
+	checkPermissions := checkProjectNodePermissions
+	if spaceType == _spaceTypePersonal {
+		checkPermissions = checkPersonalNodePermissions
+	}
+
 	if checkPermissions {
 		rp, err := fs.p.AssemblePermissions(ctx, n)
 		switch {
@@ -962,7 +1059,7 @@ func (fs *Decomposedfs) StorageSpaceFromNode(ctx context.Context, n *node.Node, 
 
 		if n.SpaceRoot.IsDisabled(ctx) {
 			rp, err := fs.p.AssemblePermissions(ctx, n)
-			if err != nil || !permissions.IsManager(rp) {
+			if err != nil || !permissions.IsSpaceManager(rp) {
 				return nil, errtypes.PermissionDenied(fmt.Sprintf("user %s is not allowed to list deleted spaces %s", user.Username, n.GetID()))
 			}
 		}
@@ -970,7 +1067,6 @@ func (fs *Decomposedfs) StorageSpaceFromNode(ctx context.Context, n *node.Node, 
 
 	sublog := appctx.GetLogger(ctx).With().Str("spaceid", n.GetSpaceID()).Logger()
 
-	var err error
 	// TODO apply more filters
 	var sname string
 	if sname, err = n.SpaceRoot.XattrString(ctx, prefixes.SpaceNameAttr); err != nil {
@@ -1095,14 +1191,9 @@ func (fs *Decomposedfs) StorageSpaceFromNode(ctx context.Context, n *node.Node, 
 			SpaceId:  n.SpaceRoot.GetSpaceID(),
 			OpaqueId: n.SpaceRoot.GetID(),
 		},
-		Name: sname,
-		// SpaceType is read from xattr below
+		Name:      sname,
+		SpaceType: spaceType,
 		// Mtime is set either as node.tmtime or as fi.mtime below
-	}
-
-	space.SpaceType, err = n.SpaceRoot.XattrString(ctx, prefixes.SpaceTypeAttr)
-	if err != nil {
-		appctx.GetLogger(ctx).Debug().Err(err).Msg("space does not have a type attribute")
 	}
 
 	if n.SpaceRoot.IsDisabled(ctx) {
@@ -1220,6 +1311,27 @@ func isGrantExpired(g *provider.Grant) bool {
 	return time.Now().After(time.Unix(int64(g.Expiration.Seconds), int64(g.Expiration.Nanos)))
 }
 
+// deleteBlobOf deletes the blob referenced by the metadata file at path, then the file itself
+func (fs *Decomposedfs) deleteBlobOf(ctx context.Context, spaceID, path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	m := map[string][]byte{}
+	if err := msgpack.Unmarshal(b, &m); err != nil {
+		appctx.GetLogger(ctx).Error().Err(err).Str("spaceid", spaceID).Str("path", path).Msg("could not parse metadata, skipping")
+		return nil
+	}
+	bid := string(m[prefixes.BlobIDAttr])
+	if bid == "" {
+		return nil
+	}
+	if err := fs.tp.DeleteBlob(&node.Node{BaseNode: node.BaseNode{SpaceID: spaceID}, BlobID: bid}); err != nil {
+		return err
+	}
+	return os.Remove(path)
+}
+
 // removeSpaceRoot moves the space root out of the way before deleting it. Concurrent requests may
 // still lock nodes of the space and recreate lock files inside it, which makes an in-place
 // RemoveAll fail with "directory not empty". Once the space root is gone they can't do that anymore.
@@ -1259,7 +1371,7 @@ func canDeleteSpace(ctx context.Context, spaceID string, typ string, purge bool,
 
 	// space managers are allowed to disable their project spaces
 	rp, err := p.AssemblePermissions(ctx, n)
-	if err == nil && !purge && permissions.IsManager(rp) {
+	if err == nil && !purge && permissions.IsSpaceManager(rp) {
 		return nil
 	}
 
@@ -1279,4 +1391,14 @@ func canDeleteSpace(ctx context.Context, spaceID string, typ string, purge bool,
 	}
 
 	return errtypes.PermissionDenied(fmt.Sprintf("user is not allowed to delete space %s", n.GetID()))
+}
+
+// setAuditSpace tells the events middleware the name of the space a call acts
+// on, before it is changed.
+func setAuditSpace(ctx context.Context, n *node.Node) {
+	if !storagespace.ContextWantsItem(ctx) {
+		return
+	}
+	name, _ := n.SpaceRoot.XattrString(ctx, prefixes.SpaceNameAttr)
+	storagespace.ContextSetItem(ctx, provider.ResourceType_RESOURCE_TYPE_CONTAINER, &provider.ResourceId{SpaceId: n.SpaceID, OpaqueId: n.SpaceID}, name)
 }

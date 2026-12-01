@@ -25,12 +25,9 @@ import (
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	tusd "github.com/tus/tusd/v2/pkg/handler"
 
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/decomposedfs/upload"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
 )
 
 // UnHook is a function that is called after the actual method is executed.
@@ -59,58 +56,25 @@ func (fs *FS) WithDisabledSpaces() storage.FS {
 	return &f
 }
 
-// ListUploadSessions returns the upload sessions matching the given filter
-func (f *FS) ListUploadSessions(ctx context.Context, filter storage.UploadSessionFilter) ([]storage.UploadSession, error) {
-	return f.next.(storage.UploadSessionLister).ListUploadSessions(ctx, filter)
+// IsOrphaned reports whether the referenced resource exists but its metadata is unreadable.
+func (f *FS) IsOrphaned(ctx context.Context, ref *provider.Reference) bool {
+	return f.next.(storage.OrphanChecker).IsOrphaned(ctx, ref)
 }
 
-// ResolveUpload resolves a finished upload to the resource it produced, read as the upload's
-// executant. It is best effort: if the wrapped storage does not resolve uploads it returns
-// NotSupported rather than panicking, so the tus finalize falls back to no headers.
-func (f *FS) ResolveUpload(ctx context.Context, info tusd.FileInfo) (*provider.ResourceInfo, context.Context, error) {
-	r, ok := f.next.(storage.UploadSessionResolver)
-	if !ok {
-		return nil, ctx, errtypes.NotSupported("storage does not resolve upload sessions")
+// PrepareCreatesNode reports whether the wrapped driver's PrepareUpload creates a
+// new file's node.
+func (f *FS) PrepareCreatesNode() bool {
+	nc, ok := f.next.(storage.NodeCreator)
+	return ok && nc.PrepareCreatesNode()
+}
+
+// HandleUploadFinished passes the end of an upload on to the wrapped driver, if it
+// handles it, see storage.UploadFinishedHandler.
+func (f *FS) HandleUploadFinished(ctx context.Context, ref *provider.Reference, sessionID string, versionCreated bool) {
+	if h, ok := f.next.(storage.UploadFinishedHandler); ok {
+		h.HandleUploadFinished(ctx, ref, sessionID, versionCreated)
 	}
-	return r.ResolveUpload(ctx, info)
 }
-
-// UseIn tells the tus upload middleware which extensions it supports.
-func (f *FS) UseIn(composer *tusd.StoreComposer) {
-	f.next.(storage.ComposableFS).UseIn(composer)
-}
-
-// NewUpload returns a new tus Upload instance
-func (f *FS) NewUpload(ctx context.Context, info tusd.FileInfo) (upload tusd.Upload, err error) {
-	return f.next.(tusd.DataStore).NewUpload(ctx, info)
-}
-
-// NewUpload returns a new tus Upload instance
-func (f *FS) GetUpload(ctx context.Context, id string) (upload tusd.Upload, err error) {
-	return f.next.(tusd.DataStore).GetUpload(ctx, id)
-}
-
-// AsTerminatableUpload returns a TerminatableUpload
-// To implement the termination extension as specified in https://tus.io/protocols/resumable-upload.html#termination
-// the storage needs to implement AsTerminatableUpload
-func (f *FS) AsTerminatableUpload(up tusd.Upload) tusd.TerminatableUpload {
-	return up.(*upload.OcisSession)
-}
-
-// AsLengthDeclarableUpload returns a LengthDeclarableUpload
-// To implement the creation-defer-length extension as specified in https://tus.io/protocols/resumable-upload.html#creation
-// the storage needs to implement AsLengthDeclarableUpload
-func (f *FS) AsLengthDeclarableUpload(up tusd.Upload) tusd.LengthDeclarableUpload {
-	return up.(*upload.OcisSession)
-}
-
-// AsConcatableUpload returns a ConcatableUpload
-// To implement the concatenation extension as specified in https://tus.io/protocols/resumable-upload.html#concatenation
-// the storage needs to implement AsConcatableUpload
-func (f *FS) AsConcatableUpload(up tusd.Upload) tusd.ConcatableUpload {
-	return up.(*upload.OcisSession)
-}
-
 func (f *FS) GetHome(ctx context.Context) (string, error) {
 	var (
 		err     error
@@ -165,7 +129,7 @@ func (f *FS) CreateHome(ctx context.Context) error {
 	return res0
 }
 
-func (f *FS) CreateDir(ctx context.Context, ref *provider.Reference) error {
+func (f *FS) CreateDir(ctx context.Context, ref *provider.Reference) (*storage.CreateDirResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -174,25 +138,25 @@ func (f *FS) CreateDir(ctx context.Context, ref *provider.Reference) error {
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("CreateDir", ctx, ref.GetResourceId().GetSpaceId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.CreateDir(ctx, ref)
+	result, err := f.next.CreateDir(ctx, ref)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return result, err
 }
 
-func (f *FS) TouchFile(ctx context.Context, ref *provider.Reference, markprocessing bool, mtime string) error {
+func (f *FS) TouchFile(ctx context.Context, ref *provider.Reference, markprocessing bool, mtime string) (*storage.TouchFileResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -201,25 +165,25 @@ func (f *FS) TouchFile(ctx context.Context, ref *provider.Reference, markprocess
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("TouchFile", ctx, ref.GetResourceId().GetSpaceId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.TouchFile(ctx, ref, markprocessing, mtime)
+	result, err := f.next.TouchFile(ctx, ref, markprocessing, mtime)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return result, err
 }
 
-func (f *FS) Delete(ctx context.Context, ref *provider.Reference) error {
+func (f *FS) Delete(ctx context.Context, ref *provider.Reference) (*storage.DeleteResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -228,22 +192,22 @@ func (f *FS) Delete(ctx context.Context, ref *provider.Reference) error {
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("Delete", ctx, ref.GetResourceId().GetSpaceId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.Delete(ctx, ref)
+	res0, err := f.next.Delete(ctx, ref)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return res0, err
 }
 
 func (f *FS) Move(ctx context.Context, oldRef, newRef *provider.Reference) (*storage.MoveResult, error) {
@@ -327,60 +291,6 @@ func (f *FS) ListFolder(ctx context.Context, ref *provider.Reference, mdKeys, fi
 	return res0, res1
 }
 
-func (f *FS) InitiateUpload(ctx context.Context, ref *provider.Reference, uploadLength int64, metadata map[string]string) (map[string]string, error) {
-	var (
-		err     error
-		unhook  UnHook
-		unhooks []UnHook
-	)
-	for _, hook := range f.hooks {
-		ctx, unhook, err = hook("InitiateUpload", ctx, ref.GetResourceId().GetSpaceId())
-		if err != nil {
-			return nil, err
-		}
-		if unhook != nil {
-			unhooks = append(unhooks, unhook)
-		}
-	}
-
-	res0, res1 := f.next.InitiateUpload(ctx, ref, uploadLength, metadata)
-
-	for _, unhook := range unhooks {
-		if err := unhook(); err != nil {
-			return nil, err
-		}
-	}
-
-	return res0, res1
-}
-
-func (f *FS) Upload(ctx context.Context, req storage.UploadRequest, uploadFunc storage.UploadFinishedFunc) (*provider.ResourceInfo, error) {
-	var (
-		err     error
-		unhook  UnHook
-		unhooks []UnHook
-	)
-	for _, hook := range f.hooks {
-		ctx, unhook, err = hook("Upload", ctx, req.Ref.GetResourceId().GetSpaceId())
-		if err != nil {
-			return &provider.ResourceInfo{}, err
-		}
-		if unhook != nil {
-			unhooks = append(unhooks, unhook)
-		}
-	}
-
-	res0, res1 := f.next.Upload(ctx, req, uploadFunc)
-
-	for _, unhook := range unhooks {
-		if err := unhook(); err != nil {
-			return &provider.ResourceInfo{}, err
-		}
-	}
-
-	return res0, res1
-}
-
 func (f *FS) MarkProcessing(ctx context.Context, ref *provider.Reference, processing bool, sessionID string) error {
 	var (
 		err     error
@@ -433,6 +343,37 @@ func (f *FS) CommitUpload(ctx context.Context, ref *provider.Reference, sessionI
 	}
 
 	return err
+}
+
+func (f *FS) PrepareUpload(ctx context.Context, ref *provider.Reference, sessionID string, info storage.UploadInfo) (*storage.PrepareUploadResult, error) {
+	var (
+		err     error
+		unhook  UnHook
+		unhooks []UnHook
+	)
+	for _, hook := range f.hooks {
+		ctx, unhook, err = hook("PrepareUpload", ctx, ref.GetResourceId().GetSpaceId())
+		if err != nil {
+			return nil, err
+		}
+		if unhook != nil {
+			unhooks = append(unhooks, unhook)
+		}
+	}
+
+	res, err := f.next.PrepareUpload(ctx, ref, sessionID, info)
+
+	for _, unhook := range unhooks {
+		if uerr := unhook(); uerr != nil {
+			return nil, uerr
+		}
+	}
+
+	return res, err
+}
+
+func (f *FS) RollbackUpload(ctx context.Context, ref *provider.Reference, sessionID string, info storage.RollbackInfo) error {
+	return f.next.RollbackUpload(ctx, ref, sessionID, info)
 }
 
 func (f *FS) Download(ctx context.Context, ref *provider.Reference, openReaderFunc func(md *provider.ResourceInfo) bool) (*provider.ResourceInfo, io.ReadCloser, error) {
@@ -516,7 +457,7 @@ func (f *FS) DownloadRevision(ctx context.Context, ref *provider.Reference, key 
 	return res0, res1, res2
 }
 
-func (f *FS) RestoreRevision(ctx context.Context, ref *provider.Reference, key string) error {
+func (f *FS) RestoreRevision(ctx context.Context, ref *provider.Reference, key string) (*storage.RestoreRevisionResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -525,22 +466,22 @@ func (f *FS) RestoreRevision(ctx context.Context, ref *provider.Reference, key s
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("RestoreRevision", ctx, ref.GetResourceId().GetSpaceId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.RestoreRevision(ctx, ref, key)
+	result, err := f.next.RestoreRevision(ctx, ref, key)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return result, err
 }
 
 func (f *FS) ListRecycle(ctx context.Context, ref *provider.Reference, key, relativePath string) ([]*provider.RecycleItem, error) {
@@ -570,7 +511,7 @@ func (f *FS) ListRecycle(ctx context.Context, ref *provider.Reference, key, rela
 	return res0, res1
 }
 
-func (f *FS) RestoreRecycleItem(ctx context.Context, ref *provider.Reference, key, relativePath string, restoreRef *provider.Reference) error {
+func (f *FS) RestoreRecycleItem(ctx context.Context, ref *provider.Reference, key, relativePath string, restoreRef *provider.Reference) (*storage.RestoreRecycleItemResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -579,22 +520,22 @@ func (f *FS) RestoreRecycleItem(ctx context.Context, ref *provider.Reference, ke
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("RestoreRecycleItem", ctx, ref.GetResourceId().GetSpaceId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.RestoreRecycleItem(ctx, ref, key, relativePath, restoreRef)
+	result, err := f.next.RestoreRecycleItem(ctx, ref, key, relativePath, restoreRef)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return result, err
 }
 
 func (f *FS) PurgeRecycleItem(ctx context.Context, ref *provider.Reference, key, relativePath string) error {
@@ -890,7 +831,7 @@ func (f *FS) Shutdown(ctx context.Context) error {
 	return res0
 }
 
-func (f *FS) SetArbitraryMetadata(ctx context.Context, ref *provider.Reference, md *provider.ArbitraryMetadata) error {
+func (f *FS) SetArbitraryMetadata(ctx context.Context, ref *provider.Reference, md *provider.ArbitraryMetadata) (*storage.MetadataResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -899,25 +840,25 @@ func (f *FS) SetArbitraryMetadata(ctx context.Context, ref *provider.Reference, 
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("SetArbitraryMetadata", ctx, ref.GetResourceId().GetSpaceId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.SetArbitraryMetadata(ctx, ref, md)
+	res0, res1 := f.next.SetArbitraryMetadata(ctx, ref, md)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return res0, res1
 }
 
-func (f *FS) UnsetArbitraryMetadata(ctx context.Context, ref *provider.Reference, keys []string) error {
+func (f *FS) UnsetArbitraryMetadata(ctx context.Context, ref *provider.Reference, keys []string) (*storage.MetadataResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -926,25 +867,25 @@ func (f *FS) UnsetArbitraryMetadata(ctx context.Context, ref *provider.Reference
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("UnsetArbitraryMetadata", ctx, ref.GetResourceId().GetSpaceId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.UnsetArbitraryMetadata(ctx, ref, keys)
+	res0, res1 := f.next.UnsetArbitraryMetadata(ctx, ref, keys)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return res0, res1
 }
 
-func (f *FS) SetLock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) error {
+func (f *FS) SetLock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) (*storage.SetLockResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -953,22 +894,22 @@ func (f *FS) SetLock(ctx context.Context, ref *provider.Reference, lock *provide
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("SetLock", ctx, ref.GetResourceId().GetSpaceId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.SetLock(ctx, ref, lock)
+	result, err := f.next.SetLock(ctx, ref, lock)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return result, err
 }
 
 func (f *FS) GetLock(ctx context.Context, ref *provider.Reference) (*provider.Lock, error) {
@@ -1025,7 +966,7 @@ func (f *FS) RefreshLock(ctx context.Context, ref *provider.Reference, lock *pro
 	return res0
 }
 
-func (f *FS) Unlock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) error {
+func (f *FS) Unlock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) (*storage.UnlockResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -1034,22 +975,22 @@ func (f *FS) Unlock(ctx context.Context, ref *provider.Reference, lock *provider
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("Unlock", ctx, ref.GetResourceId().GetSpaceId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.Unlock(ctx, ref, lock)
+	result, err := f.next.Unlock(ctx, ref, lock)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return result, err
 }
 
 func (f *FS) ListStorageSpaces(ctx context.Context, filter []*provider.ListStorageSpacesRequest_Filter, unrestricted bool) ([]*provider.StorageSpace, error) {
@@ -1136,7 +1077,7 @@ func (f *FS) UpdateStorageSpace(ctx context.Context, req *provider.UpdateStorage
 	return res0, res1
 }
 
-func (f *FS) DeleteStorageSpace(ctx context.Context, req *provider.DeleteStorageSpaceRequest) error {
+func (f *FS) DeleteStorageSpace(ctx context.Context, req *provider.DeleteStorageSpaceRequest) (*storage.DeleteStorageSpaceResult, error) {
 	var (
 		err     error
 		unhook  UnHook
@@ -1145,22 +1086,22 @@ func (f *FS) DeleteStorageSpace(ctx context.Context, req *provider.DeleteStorage
 	for _, hook := range f.hooks {
 		ctx, unhook, err = hook("DeleteStorageSpace", ctx, req.GetId().GetOpaqueId())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if unhook != nil {
 			unhooks = append(unhooks, unhook)
 		}
 	}
 
-	res0 := f.next.DeleteStorageSpace(ctx, req)
+	res0, err := f.next.DeleteStorageSpace(ctx, req)
 
 	for _, unhook := range unhooks {
 		if err := unhook(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return res0
+	return res0, err
 }
 
 func (f *FS) AddLabel(ctx context.Context, ref *provider.Reference, userID *userpb.UserId, label string) error {

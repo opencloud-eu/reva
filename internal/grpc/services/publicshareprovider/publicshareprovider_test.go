@@ -12,17 +12,18 @@ import (
 	providerpb "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/opencloud-eu/reva/v2/internal/grpc/services/publicshareprovider"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/permission"
-	"github.com/opencloud-eu/reva/v2/pkg/publicshare"
-	"github.com/opencloud-eu/reva/v2/pkg/publicshare/manager/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/publicshare/mocks"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
-	cs3mocks "github.com/opencloud-eu/reva/v2/tests/cs3mocks/mocks"
+	"github.com/opencloud-eu/reva/v3/internal/grpc/services/publicshareprovider"
+	"github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/permission"
+	"github.com/opencloud-eu/reva/v3/pkg/publicshare"
+	"github.com/opencloud-eu/reva/v3/pkg/publicshare/manager/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/publicshare/mocks"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
+	cs3mocks "github.com/opencloud-eu/reva/v3/tests/cs3mocks/mocks"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/mock"
 	"google.golang.org/grpc"
@@ -729,6 +730,129 @@ var _ = Describe("PublicShareProvider", func() {
 			Expect(res.GetStatus().GetMessage()).To(Equal("error persisting public share:transport error"))
 		})
 	})
+	Describe("Listing PublicShares", func() {
+		It("returns the shares", func() {
+			manager.
+				EXPECT().
+				ListPublicShares(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return([]*link.PublicShare{{Id: &link.PublicShareId{OpaqueId: "share-id"}}}, nil)
+
+			res, err := provider.ListPublicShares(ctx, &link.ListPublicSharesRequest{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(res.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_OK))
+			Expect(res.GetShare()).To(HaveLen(1))
+		})
+		It("does not fail when the share manager reports an already exists error", func() {
+			manager.
+				EXPECT().
+				ListPublicShares(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(nil, errtypes.AlreadyExists("user service-user does not have access to metadata space jsoncs3-public-share-manager-metadata, but it exists"))
+
+			res, err := provider.ListPublicShares(ctx, &link.ListPublicSharesRequest{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(res.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_OK))
+			Expect(res.GetShare()).To(BeEmpty())
+		})
+		It("returns internal server error with the error message when the share manager fails", func() {
+			manager.
+				EXPECT().
+				ListPublicShares(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(nil, errors.New("transport error"))
+
+			res, err := provider.ListPublicShares(ctx, &link.ListPublicSharesRequest{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(res.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_INTERNAL))
+			Expect(res.GetStatus().GetMessage()).To(Equal("transport error"))
+		})
+	})
+	Describe("with new public links disabled", func() {
+		var internalLink, viewerLink *link.PublicShare
+
+		BeforeEach(func() {
+			revaConfig["disable_new_public_links"] = true
+			var err error
+			provider, err = createPublicShareProvider(revaConfig, gatewaySelector, manager)
+			Expect(err).ToNot(HaveOccurred())
+
+			gatewayClient.EXPECT().Stat(mock.Anything, mock.Anything).Return(statResourceResponse, nil).Maybe()
+
+			internalLink = &link.PublicShare{
+				Id:          &link.PublicShareId{OpaqueId: "share-id"},
+				Permissions: &link.PublicSharePermissions{Permissions: &providerpb.ResourcePermissions{}},
+				Creator:     user.GetId(),
+			}
+			viewerLink = &link.PublicShare{
+				Id:          &link.PublicShareId{OpaqueId: "share-id"},
+				Permissions: &link.PublicSharePermissions{Permissions: conversions.NewViewerRole().CS3ResourcePermissions()},
+				Creator:     user.GetId(),
+			}
+		})
+
+		updateRequest := func(permissions *providerpb.ResourcePermissions) *link.UpdatePublicShareRequest {
+			return &link.UpdatePublicShareRequest{
+				Update: &link.UpdatePublicShareRequest_Update{
+					Type:  link.UpdatePublicShareRequest_Update_TYPE_PERMISSIONS,
+					Grant: &link.Grant{Permissions: &link.PublicSharePermissions{Permissions: permissions}},
+				},
+				Ref: &link.PublicShareReference{
+					Spec: &link.PublicShareReference_Id{Id: &link.PublicShareId{OpaqueId: "share-id"}},
+				},
+			}
+		}
+
+		It("rejects creating a public link", func() {
+			res, err := provider.CreatePublicShare(ctx, &link.CreatePublicShareRequest{
+				ResourceInfo: &providerpb.ResourceInfo{Path: "./NewFolder/file.txt"},
+				Grant: &link.Grant{
+					Permissions: &link.PublicSharePermissions{Permissions: linkPermissions},
+					Password:    "SecretPassw0rd!",
+				},
+			})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(res.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_PERMISSION_DENIED))
+			manager.AssertNotCalled(GinkgoT(), "CreatePublicShare", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+
+		It("still creates internal links", func() {
+			manager.EXPECT().
+				CreatePublicShare(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(internalLink, nil)
+
+			res, err := provider.CreatePublicShare(ctx, &link.CreatePublicShareRequest{
+				ResourceInfo: &providerpb.ResourceInfo{Path: "./NewFolder/file.txt"},
+				Grant: &link.Grant{
+					Permissions: &link.PublicSharePermissions{Permissions: &providerpb.ResourcePermissions{}},
+				},
+			})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(res.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_OK))
+		})
+
+		It("rejects turning an internal link into a public link", func() {
+			manager.EXPECT().
+				GetPublicShare(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Once().Return(internalLink, nil)
+
+			res, err := provider.UpdatePublicShare(ctx, updateRequest(conversions.NewViewerRole().CS3ResourcePermissions()))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(res.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_PERMISSION_DENIED))
+			manager.AssertNotCalled(GinkgoT(), "UpdatePublicShare", mock.Anything, mock.Anything, mock.Anything)
+		})
+
+		It("still downgrades a public link to an internal link", func() {
+			manager.EXPECT().
+				GetPublicShare(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Once().Return(viewerLink, nil)
+			manager.EXPECT().
+				UpdatePublicShare(mock.Anything, mock.Anything, mock.Anything).
+				Once().Return(internalLink, nil)
+
+			res, err := provider.UpdatePublicShare(ctx, updateRequest(&providerpb.ResourcePermissions{}))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(res.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_OK))
+		})
+	})
+
 	Describe("Removing a PublicShare", func() {
 		BeforeEach(func() {
 			createdLink.Id = &link.PublicShareId{

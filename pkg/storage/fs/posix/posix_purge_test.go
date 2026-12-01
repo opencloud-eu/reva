@@ -12,9 +12,9 @@ import (
 	rpcv1beta1 "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typesv1beta1 "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/lookup"
-	posixhelpers "github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/testhelpers"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/lookup"
+	posixhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
 	"github.com/stretchr/testify/mock"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -64,9 +64,9 @@ var _ = Describe("Purging a space", func() {
 				return &provider.Reference{ResourceId: root, Path: path}
 			}
 			for d := range dirs {
-				Expect(env.Fs.CreateDir(env.Ctx, ref(fmt.Sprintf("./d%d", d)))).To(Succeed())
+				Expect(env.Fs.CreateDir(env.Ctx, ref(fmt.Sprintf("./d%d", d)))).Error().To(Succeed())
 				for f := range files {
-					Expect(env.Fs.TouchFile(env.Ctx, ref(fmt.Sprintf("./d%d/f%d", d, f)), false, "")).To(Succeed())
+					Expect(env.Fs.TouchFile(env.Ctx, ref(fmt.Sprintf("./d%d/f%d", d, f)), false, "")).Error().To(Succeed())
 				}
 			}
 
@@ -91,8 +91,8 @@ var _ = Describe("Purging a space", func() {
 				})
 			}
 
-			Expect(env.Fs.DeleteStorageSpace(env.Ctx, &provider.DeleteStorageSpaceRequest{Id: spaceID})).To(Succeed())
-			err = env.Fs.DeleteStorageSpace(env.Ctx, &provider.DeleteStorageSpaceRequest{
+			Expect(env.Fs.DeleteStorageSpace(env.Ctx, &provider.DeleteStorageSpaceRequest{Id: spaceID})).Error().To(Succeed())
+			_, err = env.Fs.DeleteStorageSpace(env.Ctx, &provider.DeleteStorageSpaceRequest{
 				Id: spaceID,
 				Opaque: &typesv1beta1.Opaque{Map: map[string]*typesv1beta1.OpaqueEntry{
 					"purge": {Decoder: "plain", Value: []byte("true")},

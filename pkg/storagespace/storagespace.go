@@ -23,13 +23,24 @@ import (
 	"strings"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
 )
 
 const (
 	_idDelimiter        string = "!"
 	_storageIDDelimiter string = "$"
+)
+
+// The types of the spaces that hold files, see provider.StorageSpace.SpaceType. Other types, e.g.
+// "mountpoint" or "virtual", are views onto files in such spaces, which the providers of shares
+// and public links make up.
+const (
+	// TypePersonal is the type of the personal space of a user.
+	TypePersonal = "personal"
+	// TypeProject is the type of a space that space managers create, e.g. for a team or a
+	// project, and share with its members.
+	TypeProject = "project"
 )
 
 var (

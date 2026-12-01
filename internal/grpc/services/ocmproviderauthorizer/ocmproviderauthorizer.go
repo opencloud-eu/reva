@@ -23,11 +23,11 @@ import (
 
 	ocmprovider "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
 	"github.com/go-viper/mapstructure/v2"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/ocm/provider"
-	"github.com/opencloud-eu/reva/v2/pkg/ocm/provider/authorizer/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/provider"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/provider/authorizer/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
@@ -109,7 +109,7 @@ func (s *service) GetInfoByDomain(ctx context.Context, req *ocmprovider.GetInfoB
 	domainInfo, err := s.pa.GetInfoByDomain(ctx, req.Domain)
 	if err != nil {
 		return &ocmprovider.GetInfoByDomainResponse{
-			Status: status.NewInternal(ctx, "error getting provider info"),
+			Status: status.NewInternal(ctx, "error getting provider info: "+err.Error()),
 		}, nil
 	}
 

@@ -31,14 +31,14 @@ import (
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/lookup"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata/prefixes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/tree"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/lookup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/tree"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
 )
 
 type DecomposedfsTrashbin struct {
@@ -361,8 +361,13 @@ func (tb *DecomposedfsTrashbin) RestoreRecycleItem(ctx context.Context, spaceID 
 
 	rn, parent, restoreFunc, err := tb.fs.tp.(*tree.Tree).RestoreRecycleItemFunc(ctx, spaceID, key, relativePath, targetNode)
 	if err != nil {
+		if errors.Is(err, iofs.ErrNotExist) {
+			return nil, errtypes.NotFound(key)
+		}
 		return nil, err
 	}
+	setAuditItem(ctx, rn)
+	tb.setAuditOrigin(ctx, spaceID, key, relativePath)
 
 	// check permissions of deleted node
 	rp, err := tb.fs.p.AssembleTrashPermissions(ctx, rn)
@@ -375,9 +380,6 @@ func (tb *DecomposedfsTrashbin) RestoreRecycleItem(ctx context.Context, spaceID 
 		}
 		return nil, errtypes.NotFound(key)
 	}
-
-	// Set space owner in context
-	storagespace.ContextSendSpaceOwnerID(ctx, rn.SpaceOwnerOrManager(ctx))
 
 	// check we can write to the parent of the restore reference
 	pp, err := tb.fs.p.AssemblePermissions(ctx, parent)
@@ -408,6 +410,8 @@ func (tb *DecomposedfsTrashbin) PurgeRecycleItem(ctx context.Context, spaceID, k
 		}
 		return err
 	}
+	setAuditItem(ctx, rn)
+	tb.setAuditOrigin(ctx, spaceID, key, relativePath)
 
 	// check permissions of deleted node
 	rp, err := tb.fs.p.AssembleTrashPermissions(ctx, rn)
@@ -472,4 +476,15 @@ func (fs *DecomposedfsTrashbin) IsEmpty(ctx context.Context, spaceID string) boo
 	}
 	// if we cannot read the trash, we assume there are no trashed items
 	return true
+}
+
+// setAuditOrigin tells the events middleware where a trashed item was
+// before it was deleted.
+func (tb *DecomposedfsTrashbin) setAuditOrigin(ctx context.Context, spaceID, key, relativePath string) {
+	if !storagespace.ContextWantsItem(ctx) {
+		return
+	}
+	if origin, err := tb.fs.tp.(*tree.Tree).RecycleItemOrigin(ctx, spaceID, key, relativePath); err == nil {
+		storagespace.ContextSetItemPath(ctx, origin)
+	}
 }

@@ -32,21 +32,22 @@ import (
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	"github.com/go-viper/mapstructure/v2"
-	"github.com/opencloud-eu/reva/v2/internal/http/interceptors/auth/credential/registry"
-	tokenregistry "github.com/opencloud-eu/reva/v2/internal/http/interceptors/auth/token/registry"
-	tokenwriterregistry "github.com/opencloud-eu/reva/v2/internal/http/interceptors/auth/tokenwriter/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	"github.com/opencloud-eu/reva/v2/pkg/auth"
-	"github.com/opencloud-eu/reva/v2/pkg/auth/scope"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/rhttp/global"
-	"github.com/opencloud-eu/reva/v2/pkg/sharedconf"
-	"github.com/opencloud-eu/reva/v2/pkg/token"
-	tokenmgr "github.com/opencloud-eu/reva/v2/pkg/token/manager/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/internal/http/interceptors/auth/credential/registry"
+	tokenregistry "github.com/opencloud-eu/reva/v3/internal/http/interceptors/auth/token/registry"
+	tokenwriterregistry "github.com/opencloud-eu/reva/v3/internal/http/interceptors/auth/tokenwriter/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/audit"
+	"github.com/opencloud-eu/reva/v3/pkg/auth"
+	"github.com/opencloud-eu/reva/v3/pkg/auth/scope"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/rhttp/global"
+	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
+	"github.com/opencloud-eu/reva/v3/pkg/token"
+	tokenmgr "github.com/opencloud-eu/reva/v3/pkg/token/manager/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
@@ -194,6 +195,12 @@ func New(m map[string]interface{}, unprotected []string, tp trace.TracerProvider
 			if utils.Skip(r.URL.Path, unprotected) {
 				log.Info().Msg("skipping auth check for: " + r.URL.Path)
 				isUnprotectedEndpoint = true
+			}
+
+			// unprotected endpoints need the audit context as well, e.g.
+			// public-files authenticates the public link itself
+			if v := r.Header.Get(audit.Header); v != "" {
+				r = r.WithContext(audit.ContextSetRequest(r.Context(), audit.ParseRequestContext(v)))
 			}
 
 			ctx, err := authenticateUser(w, r, conf, tokenStrategyChain, tokenManager, tokenWriter, credChain, isUnprotectedEndpoint)

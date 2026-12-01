@@ -26,7 +26,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,24 +44,28 @@ import (
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/events"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/idcache"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/ignore"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/lookup"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/options"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/trashbin"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/tree/assimilation"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/watcher/natswatcher"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata/prefixes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/permissions"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/tree/propagator"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/usermapper"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/templates"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/events"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/idcache"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/ignore"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/lookup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/options"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/trashbin"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/tree/assimilation"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/watcher/natswatcher"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/revisioncleanup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/tree/propagator"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/usermapper"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/templates"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 )
 
 var (
@@ -69,7 +76,7 @@ var (
 )
 
 func init() {
-	tracer = otel.Tracer("github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/tree")
+	tracer = otel.Tracer("github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/tree")
 }
 
 // Blobstore defines an interface for storing blobs in a blobstore
@@ -116,6 +123,9 @@ type Tree struct {
 	// files that failed to assimilate, keyed by path, see updateFile()
 	assimilationFailures *assimilation.Failures
 
+	// deletes old revisions after a change on disk created a new one, disabled without a strategy
+	revisionsCleanup *revisioncleanup.Service
+
 	es  events.Stream
 	log *zerolog.Logger
 }
@@ -148,6 +158,24 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 	}
 	t.idResolver = t.lookup
 	t.assimilateFunc = t.assimilate
+	// The tree creates the revision cleanup itself, as assimilation needs it for
+	// revisions created from changes on disk, and the watcher started below may
+	// assimilate right away. posix.New passes the same instance (with the same background
+	// workers) on to Decomposedfs through the aspects (see RevisionsCleanup), which also
+	// stops the workers on Shutdown. An invalid strategy or invalid async settings fail
+	// startup rather than silently keeping or deleting revisions the admin did not expect.
+	revisionsCleanup, err := revisioncleanup.NewServiceFromOptions(&o.Options, t.lookup, t, log)
+	if err != nil {
+		return nil, errors.Wrap(err, "tree: invalid revisions cleanup configuration")
+	}
+	t.revisionsCleanup = revisionsCleanup
+	// stop its workers again if the tree can't be set up after all
+	started := false
+	defer func() {
+		if !started {
+			_ = revisionsCleanup.Shutdown(context.Background())
+		}
+	}()
 	if err := t.checkStorage(); err != nil {
 		return nil, errors.Wrap(err, "tree: unfit storage '"+o.Root+"'")
 	}
@@ -219,6 +247,7 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 		}()
 	}
 
+	started = true
 	return t, nil
 }
 
@@ -356,7 +385,11 @@ func (t *Tree) TouchFile(ctx context.Context, n *node.Node, markprocessing bool,
 	parentPath := n.ParentPath()
 	nodePath := filepath.Join(parentPath, n.Name)
 
-	// lock the meta file
+	// the lock file is named after the id, and the watcher waits for this lock once the file
+	// shows up with its id
+	if n.ID == "" {
+		n.ID = uuid.New().String()
+	}
 	unlock, err := t.lookup.MetadataBackend().Lock(n)
 	if err != nil {
 		return err
@@ -365,26 +398,20 @@ func (t *Tree) TouchFile(ctx context.Context, n *node.Node, markprocessing bool,
 		_ = unlock()
 	}()
 
-	if n.ID == "" {
-		n.ID = uuid.New().String()
-	}
 	n.SetType(provider.ResourceType_RESOURCE_TYPE_FILE)
-
-	// Set id in cache
-	if err := t.lookup.CacheID(context.Background(), n.SpaceID, n.ID, nodePath); err != nil {
-		t.log.Error().Err(err).Str("spaceID", n.SpaceID).Str("id", n.ID).Str("path", nodePath).Msg("could not cache id")
-	}
 
 	if err := os.MkdirAll(filepath.Dir(nodePath), 0700); err != nil {
 		return errors.Wrap(err, "posixfs: error creating node")
 	}
-	f, err := os.Create(nodePath)
+	fi, err := t.createFileNode(n, nodePath)
 	if err != nil {
-		return errors.Wrap(err, "posixfs: error creating node")
+		return err
 	}
-	defer func() {
-		_ = f.Close()
-	}()
+
+	// cached only now that the name is ours, so a losing touch cannot point it at its id
+	if err := t.lookup.CacheID(context.Background(), n.SpaceID, n.ID, nodePath); err != nil {
+		t.log.Error().Err(err).Str("spaceID", n.SpaceID).Str("id", n.ID).Str("path", nodePath).Msg("could not cache id")
+	}
 
 	attributes := n.NodeMetadata(ctx)
 	attributes[prefixes.IDAttr] = []byte(n.ID)
@@ -401,12 +428,7 @@ func (t *Tree) TouchFile(ctx context.Context, n *node.Node, markprocessing bool,
 			return err
 		}
 	} else {
-		fi, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		mtime := fi.ModTime()
-		attributes[prefixes.MTimeAttr] = []byte(mtime.UTC().Format(time.RFC3339Nano))
+		attributes[prefixes.MTimeAttr] = []byte(fi.ModTime().UTC().Format(time.RFC3339Nano))
 	}
 
 	err = n.SetXattrsWithContext(ctx, attributes)
@@ -414,6 +436,9 @@ func (t *Tree) TouchFile(ctx context.Context, n *node.Node, markprocessing bool,
 		return err
 	}
 
+	if storage.SkipTouchPropagation(ctx) {
+		return nil
+	}
 	return t.Propagate(ctx, n, 0)
 }
 
@@ -548,6 +573,26 @@ func (t *Tree) Move(ctx context.Context, oldNode *node.Node, newNode *node.Node)
 
 // ListFolder lists the content of a folder node
 func (t *Tree) ListFolder(ctx context.Context, n *node.Node) ([]*node.Node, error) {
+	return t.listFolder(ctx, n, true)
+}
+
+var _ revisioncleanup.Walker = (*Tree)(nil)
+
+// ListFolderKnownUnchecked lists the children of n that are known to the storage, for
+// maintenance, see revisioncleanup.Walker. Known children are the files and folders the storage
+// has registered (assimilated), i.e. whose path resolves to a node id in the id cache. Unknown
+// ones exist on disk but are not registered yet, e.g. files just created on disk directly.
+// Unlike ListFolder, it checks no permissions, and it skips the unknown children instead of
+// assimilating them, so that it changes nothing: they are missing from its result until they
+// are assimilated, e.g. by the watcher or the next ListFolder.
+func (t *Tree) ListFolderKnownUnchecked(ctx context.Context, n *node.Node) ([]*node.Node, error) {
+	return t.listFolder(ctx, n, false)
+}
+
+// listFolder lists the children of n. For users, it leaves out the ones denied to the user
+// in ctx and assimilates the ones not known yet; otherwise, for maintenance, it lists all
+// known children, see ListFolderKnownUnchecked.
+func (t *Tree) listFolder(ctx context.Context, n *node.Node, forUser bool) ([]*node.Node, error) {
 	ctx, span := tracer.Start(ctx, "ListFolder")
 	defer span.End()
 	dir := n.InternalPath()
@@ -600,7 +645,17 @@ func (t *Tree) ListFolder(ctx context.Context, n *node.Node) ([]*node.Node, erro
 
 	// Spawn workers that'll concurrently work the queue
 	for i := 0; i < numWorkers; i++ {
-		g.Go(func() error {
+		g.Go(func() (err error) {
+			// The workers run in goroutines of their own, out of reach of the recovery of the
+			// gRPC interceptors: a panic here would end the whole process, as it did in
+			// https://github.com/opencloud-eu/reva/issues/1073. Fail the listing instead.
+			defer func() {
+				if r := recover(); r != nil {
+					t.log.Error().Str("dir", dir).Interface("panic", r).Str("stack", string(debug.Stack())).Msg("panic while listing a directory")
+					err = fmt.Errorf("tree: panic while listing %s: %v", dir, r)
+				}
+			}()
+
 			// switch user if necessary
 			spaceGID, ok := ctx.Value(decomposedfs.CtxKeySpaceGID).(uint32)
 			if ok {
@@ -623,8 +678,21 @@ func (t *Tree) ListFolder(ctx context.Context, n *node.Node) ([]*node.Node, erro
 						// silently turned into an assimilation attempt.
 						return errors.Wrap(err, "tree: error resolving ids for "+path)
 					}
+					if !forUser {
+						// A listing for maintenance (ListFolderKnownUnchecked, e.g. the walk of the
+						// on-demand revision cleanup) must not change anything, so it skips the
+						// item instead of assimilating it. Assimilation registers the item, with a
+						// new id and metadata, and with enable_fs_revisions it can even create a
+						// revision (e.g. for a file whose id is missing from the id cache) and run
+						// the revision cleanup with the driver's own strategy, which a dry run must
+						// not do either. The item has no revisions the storage knows of yet, so
+						// there is nothing to clean up; it is listed once it has been assimilated,
+						// e.g. by the watcher, a scan or a listing for a user.
+						t.log.Debug().Str("path", path).Msg("skipping an item that is unknown to the storage (not assimilated yet)")
+						continue
+					}
 					// we don't know about this node yet, assimilate it on the fly
-					t.log.Info().Err(err).Str("path", path).Msg("encountered unknown entity while listing the directory. Assimilate.")
+					t.log.Info().Err(err).Str("path", path).Msg("encountered an item unknown to the storage while listing the directory, assimilating it")
 					err = t.assimilateFunc(scanItem{Path: path})
 					if err != nil {
 						t.log.Error().Err(err).Str("path", path).Msg("failed to assimilate node")
@@ -643,8 +711,10 @@ func (t *Tree) ListFolder(ctx context.Context, n *node.Node) ([]*node.Node, erro
 					continue
 				}
 
-				// prevent listing denied resources
-				if !child.IsDenied(ctx) {
+				// prevent listing denied resources, for users only: a listing for maintenance
+				// (ListFolderKnownUnchecked) has no user in the context, IsDenied would panic
+				// without one, and it must see all children, also the ones denied to users
+				if !forUser || !child.IsDenied(ctx) {
 					if child.SpaceRoot == nil {
 						child.SpaceRoot = n.SpaceRoot
 					}
@@ -770,6 +840,36 @@ func (t *Tree) DeleteBlob(node *node.Node) error {
 	return t.blobstore.Delete(node)
 }
 
+// RevisionsCleanup returns the revision cleanup, a disabled one without a strategy.
+// It is used to hand the same instance to Decomposedfs via aspects.Aspects, so that
+// uploads, restores and changes on disk are all cleaned up by the same strategy and
+// share the same background workers.
+func (t *Tree) RevisionsCleanup() *revisioncleanup.Service {
+	return t.revisionsCleanup
+}
+
+var _ revisioncleanup.SpaceScoper = (*Tree)(nil)
+
+// ScopeToSpace switches the current goroutine to the group of the space with use_space_groups,
+// as the space group hooks of the storage driver's middleware do for user requests, see
+// revisioncleanup.SpaceScoper. The returned context carries the group, for the goroutines that
+// listFolder starts. Without use_space_groups, it does nothing.
+func (t *Tree) ScopeToSpace(ctx context.Context, spaceID string) (context.Context, func() error, error) {
+	if !t.options.UseSpaceGroups {
+		return ctx, func() error { return nil }, nil
+	}
+	fi, err := os.Stat(t.lookup.InternalPath(spaceID, spaceID))
+	if err != nil {
+		return ctx, nil, errors.Wrapf(err, "could not stat the root of space %q", spaceID)
+	}
+	gid := fi.Sys().(*syscall.Stat_t).Gid
+	unscope, err := t.userMapper.ScopeUserByIds(-1, int(gid))
+	if err != nil {
+		return ctx, nil, errors.Wrap(err, "failed to scope user")
+	}
+	return context.WithValue(ctx, decomposedfs.CtxKeySpaceGID, gid), unscope, nil
+}
+
 // BuildSpaceIDIndexEntry returns the entry for the space id index
 func (t *Tree) BuildSpaceIDIndexEntry(spaceID string) string {
 	return spaceID
@@ -788,8 +888,12 @@ func (t *Tree) InitNewNode(ctx context.Context, n *node.Node, fsize uint64) (met
 
 	_, span := tracer.Start(ctx, "InitNewNode")
 	defer span.End()
+
+	// the node may not be cached yet, so its path comes from the parent and the name
+	nodePath := filepath.Join(n.ParentPath(), n.Name)
+
 	// create folder structure (if needed)
-	if err := os.MkdirAll(filepath.Dir(n.InternalPath()), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(nodePath), 0700); err != nil {
 		return nil, err
 	}
 
@@ -799,35 +903,97 @@ func (t *Tree) InitNewNode(ctx context.Context, n *node.Node, fsize uint64) (met
 		return nil, err
 	}
 
-	// we also need to touch the actual node file here it stores the mtime of the resource
-	h, err := os.OpenFile(n.InternalPath(), os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		if os.IsExist(err) {
-			return unlock, errtypes.AlreadyExists(n.InternalPath())
-		}
-		return unlock, err
+	if _, err := t.createFileNode(n, nodePath); err != nil {
+		// the file is not ours: leave it, and its cache entry, alone
+		releaseNewNodeLock(ctx, n, unlock)
+		return nil, err
 	}
 
-	// Set known mtime from filesystem to metadata to preven re-assimilation
+	// from here the file is ours. A failure removes it and our cache entry before
+	// unlocking, so nothing can open the node in between.
+	fail := func(err error) (metadata.UnlockFunc, error) {
+		if rErr := os.Remove(nodePath); rErr != nil {
+			t.log.Error().Err(rErr).Str("nodeid", n.ID).Msg("could not remove new node file")
+		}
+		if dErr := t.lookup.IDCache.Delete(ctx, n.SpaceID, n.ID); dErr != nil {
+			t.log.Error().Err(dErr).Str("nodeid", n.ID).Msg("could not remove new node from the id cache")
+		}
+		releaseNewNodeLock(ctx, n, unlock)
+		return nil, err
+	}
+
+	// cached only now that the name is ours, so a losing upload cannot point it at its id
+	if err := t.lookup.CacheID(ctx, n.SpaceID, n.ID, nodePath); err != nil {
+		return fail(err)
+	}
+
+	if _, err := node.CheckQuota(ctx, n.SpaceRoot, false, 0, fsize); err != nil {
+		return fail(err)
+	}
+
+	return unlock, nil
+}
+
+// createFileNode creates the file of the new node n at nodePath. The file must not show up
+// under its name without an id: the watcher would assimilate it as a new item under a lock of
+// its own, give it an id, blob id and size of its own and cache its id for the path, racing
+// the attributes the caller writes. So we create it under a temp name the watcher ignores,
+// give it its identity there and only then hardlink it to its name. Whatever scans it from
+// then on finds the id and waits for the node lock the caller holds.
+// Like O_EXCL, link() fails if the name is taken, and unlike renameat2(RENAME_NOREPLACE) it
+// works on every POSIX filesystem, NFS included. On an error nothing at nodePath is ours.
+// It returns the stat of the new file, the mtime attribute already matches it.
+func (t *Tree) createFileNode(n *node.Node, nodePath string) (os.FileInfo, error) {
+	tmpDir := filepath.Join(n.SpaceRoot.InternalPath(), blobstore.TMPDir)
+	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+		return nil, err
+	}
+	tmpPath := filepath.Join(tmpDir, ".new-"+n.ID)
+	h, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = h.Close() }()
+	// after the link only the temp name goes, the inode stays under its real name
+	defer func() {
+		if err := os.Remove(tmpPath); err != nil && !os.IsNotExist(err) {
+			t.log.Error().Err(err).Str("path", tmpPath).Msg("could not remove temp file of new node")
+		}
+	}()
+
+	// the mtime is set here as well, so the watcher's mtime check skips the file
 	fi, err := h.Stat()
 	if err != nil {
 		return nil, err
 	}
-	mtime := fi.ModTime()
-	err = n.SetXattrsWithContext(ctx, map[string][]byte{
-		prefixes.MTimeAttr: []byte(mtime.UTC().Format(time.RFC3339Nano)),
-	})
-	if err != nil {
-		t.log.Error().Err(err).Str("path", n.InternalPath()).Msg("could not set mtime attribute on new node")
+	identity := map[string]string{
+		prefixes.IDAttr:       n.ID,
+		prefixes.ParentidAttr: n.ParentID,
+		prefixes.NameAttr:     n.Name,
+		prefixes.TypeAttr:     strconv.FormatInt(int64(provider.ResourceType_RESOURCE_TYPE_FILE), 10),
+		prefixes.MTimeAttr:    fi.ModTime().UTC().Format(time.RFC3339Nano),
+	}
+	for k, v := range identity {
+		if err := xattr.FSet(h, k, []byte(v)); err != nil {
+			return nil, err
+		}
 	}
 
-	_ = h.Close()
-
-	if _, err := node.CheckQuota(ctx, n.SpaceRoot, false, 0, fsize); err != nil {
-		return unlock, err
+	if err := os.Link(tmpPath, nodePath); err != nil {
+		if os.IsExist(err) {
+			// the name only: the message reaches the client, the path is the server's
+			return nil, errtypes.AlreadyExists(n.Name)
+		}
+		return nil, err
 	}
+	return fi, nil
+}
 
-	return unlock, nil
+// releaseNewNodeLock releases the lock of a node InitNewNode failed to create.
+func releaseNewNodeLock(ctx context.Context, n *node.Node, unlock metadata.UnlockFunc) {
+	if err := unlock(); err != nil {
+		appctx.GetLogger(ctx).Error().Err(err).Str("nodeid", n.ID).Msg("could not release new node lock")
+	}
 }
 
 // TODO check if node exists?

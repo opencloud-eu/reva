@@ -32,16 +32,18 @@ import (
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/google/uuid"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/lookup"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata/prefixes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/options"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/permissions"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/tree/propagator"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/lookup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/options"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/revisioncleanup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/tree/propagator"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
 	"go-micro.dev/v4/store"
@@ -53,7 +55,7 @@ import (
 var tracer trace.Tracer
 
 func init() {
-	tracer = otel.Tracer("github.com/opencloud-eu/reva/v2/pkg/storage/utils/decomposedfs/tree")
+	tracer = otel.Tracer("github.com/opencloud-eu/reva/v3/pkg/storage/utils/decomposedfs/tree")
 }
 
 // Tree manages a hierarchical tree
@@ -67,6 +69,8 @@ type Tree struct {
 
 	idCache store.Store
 }
+
+var _ node.Tree = &Tree{}
 
 // PermissionCheckFunc defined a function used to check resource permissions
 type PermissionCheckFunc func(rp *provider.ResourcePermissions) bool
@@ -177,6 +181,9 @@ func (t *Tree) TouchFile(ctx context.Context, n *node.Node, markprocessing bool,
 		}
 	}
 
+	if storage.SkipTouchPropagation(ctx) {
+		return nil
+	}
 	return t.Propagate(ctx, n, 0)
 }
 
@@ -321,6 +328,24 @@ func (t *Tree) Move(ctx context.Context, oldNode *node.Node, newNode *node.Node)
 
 // ListFolder lists the content of a folder node
 func (t *Tree) ListFolder(ctx context.Context, n *node.Node) ([]*node.Node, error) {
+	return t.listFolder(ctx, n, true)
+}
+
+var _ revisioncleanup.Walker = (*Tree)(nil)
+
+// ListFolderKnownUnchecked lists the children of n that are known to the storage, for
+// maintenance, see revisioncleanup.Walker. Unlike ListFolder, it checks no permissions, so it
+// needs no user in the context. Known children are the files and folders the storage has
+// registered with a node id; it never assimilates (registers) unknown ones. In this tree, every
+// child is known, as all files are created through the storage, so it lists all children. The
+// distinction matters for posix, where files can be created on disk directly.
+func (t *Tree) ListFolderKnownUnchecked(ctx context.Context, n *node.Node) ([]*node.Node, error) {
+	return t.listFolder(ctx, n, false)
+}
+
+// listFolder lists the children of n, leaving out the ones denied to the user in ctx if
+// forUser.
+func (t *Tree) listFolder(ctx context.Context, n *node.Node, forUser bool) ([]*node.Node, error) {
 	ctx, span := tracer.Start(ctx, "ListFolder")
 	defer span.End()
 	dir := n.InternalPath()
@@ -391,8 +416,10 @@ func (t *Tree) ListFolder(ctx context.Context, n *node.Node) ([]*node.Node, erro
 					continue
 				}
 
-				// prevent listing denied resources
-				if !child.IsDenied(ctx) {
+				// prevent listing denied resources, for users only: a listing for maintenance
+				// (ListFolderKnownUnchecked) has no user in the context, IsDenied would panic
+				// without one, and it must see all children, also the ones denied to users
+				if !forUser || !child.IsDenied(ctx) {
 					if child.SpaceRoot == nil {
 						child.SpaceRoot = n.SpaceRoot
 					}
@@ -485,14 +512,13 @@ func (t *Tree) Delete(ctx context.Context, n *node.Node) (err error) {
 	trashPath := trashNode.InternalPath()
 	err = os.Rename(nodePath, trashPath)
 	if err != nil {
-		// To roll back changes
-		// TODO remove symlink
-		// Roll back changes
+		_ = os.Remove(trashLink)
 		_ = n.RemoveXattr(ctx, prefixes.TrashOriginAttr)
 		return
 	}
 	err = t.lookup.MetadataBackend().Rename(n, trashNode)
 	if err != nil {
+		_ = os.Remove(trashLink)
 		_ = n.RemoveXattr(ctx, prefixes.TrashOriginAttr)
 		_ = os.Rename(trashPath, nodePath)
 		return
@@ -506,10 +532,9 @@ func (t *Tree) Delete(ctx context.Context, n *node.Node) (err error) {
 
 	// finally remove the entry from the parent dir
 	if err = os.Remove(path); err != nil {
-		// To roll back changes
-		// TODO revert the rename
-		// TODO remove symlink
-		// Roll back changes
+		_ = t.lookup.MetadataBackend().Rename(trashNode, n)
+		_ = os.Rename(trashPath, nodePath)
+		_ = os.Remove(trashLink)
 		_ = n.RemoveXattr(ctx, prefixes.TrashOriginAttr)
 		return
 	}
@@ -670,15 +695,31 @@ func (t *Tree) InitNewNode(ctx context.Context, n *node.Node, fsize uint64) (met
 	h, err := os.OpenFile(n.InternalPath(), os.O_CREATE|os.O_EXCL, 0600)
 	subspan.End()
 	if err != nil {
-		return unlock, err
+		// the node file is not ours, so there is nothing of ours to remove
+		releaseNewNodeLock(ctx, n, unlock)
+		if errors.Is(err, fs.ErrExist) {
+			return nil, errtypes.AlreadyExists(n.Name)
+		}
+		return nil, err
 	}
 	h.Close()
+
+	// from here the node file is ours, but the name may not be: a failure removes the
+	// node file and leaves the name to whichever upload linked it. Removed before
+	// unlocking, so nothing can open the node in between.
+	fail := func(err error) (metadata.UnlockFunc, error) {
+		if rErr := os.Remove(n.InternalPath()); rErr != nil {
+			appctx.GetLogger(ctx).Error().Err(rErr).Str("nodeid", n.ID).Msg("could not remove new node file")
+		}
+		releaseNewNodeLock(ctx, n, unlock)
+		return nil, err
+	}
 
 	_, subspan = tracer.Start(ctx, "node.CheckQuota")
 	_, err = node.CheckQuota(ctx, n.SpaceRoot, false, 0, fsize)
 	subspan.End()
 	if err != nil {
-		return unlock, err
+		return fail(err)
 	}
 
 	// link child name to parent if it is new
@@ -694,13 +735,20 @@ func (t *Tree) InitNewNode(ctx context.Context, n *node.Node, fsize uint64) (met
 		log.Info().Err(err).Msg("initNewNode: symlink failed")
 		if errors.Is(err, fs.ErrExist) {
 			log.Info().Err(err).Msg("initNewNode: symlink already exists")
-			return unlock, errtypes.AlreadyExists(n.Name)
+			return fail(errtypes.AlreadyExists(n.Name))
 		}
-		return unlock, errors.Wrap(err, "Decomposedfs: could not symlink child entry")
+		return fail(errors.Wrap(err, "Decomposedfs: could not symlink child entry"))
 	}
 	log.Info().Msg("initNewNode: symlink created")
 
 	return unlock, nil
+}
+
+// releaseNewNodeLock releases the lock of a node InitNewNode failed to create.
+func releaseNewNodeLock(ctx context.Context, n *node.Node, unlock metadata.UnlockFunc) {
+	if err := unlock(); err != nil {
+		appctx.GetLogger(ctx).Error().Err(err).Str("nodeid", n.ID).Msg("could not release new node lock")
+	}
 }
 
 func (t *Tree) removeNode(ctx context.Context, n *node.Node) error {
@@ -865,6 +913,13 @@ var nodeIDRegep = regexp.MustCompile(`.*/nodes/([^.]*).*`)
 var nodeFullIDRegep = regexp.MustCompile(`.*/nodes/(.*)`)
 
 // TODO refactor the returned params into Node properties? would make all the path transformations go away...
+// RecycleItemOrigin returns the path in the space a trashed item had before
+// it was deleted.
+func (t *Tree) RecycleItemOrigin(ctx context.Context, spaceID, key, path string) (string, error) {
+	_, _, origin, err := t.readRecycleItem(ctx, spaceID, key, path)
+	return origin, err
+}
+
 func (t *Tree) readRecycleItem(ctx context.Context, spaceID, key, path string) (recycleNode *node.Node, trashItem string, origin string, err error) {
 	_, span := tracer.Start(ctx, "readRecycleItem")
 	defer span.End()
@@ -905,6 +960,8 @@ func (t *Tree) readRecycleItem(ctx context.Context, spaceID, key, path string) (
 
 	var attrBytes []byte
 	typeInt, err := attrs.Int64(prefixes.TypeAttr)
+	// the node is not at its usual path, so Type() can't read it later
+	recycleNode.SetType(provider.ResourceType(typeInt))
 	if provider.ResourceType(typeInt) == provider.ResourceType_RESOURCE_TYPE_FILE {
 		// lookup blobID in extended attributes
 		recycleNode.BlobID = attrs.String(prefixes.BlobIDAttr)

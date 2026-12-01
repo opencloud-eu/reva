@@ -20,6 +20,7 @@ package decomposedfs_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 
 	grouppb "github.com/cs3org/go-cs3apis/cs3/identity/group/v1beta1"
@@ -30,14 +31,17 @@ import (
 	typesv1beta1 "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/opencloud-eu/reva/v2/internal/grpc/services/storageprovider"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/spaceidindex"
-	helpers "github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/testhelpers"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/internal/grpc/services/storageprovider"
+	"github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/lookup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/spaceidindex"
+	helpers "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/testhelpers"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/stretchr/testify/mock"
 	"google.golang.org/grpc"
 )
@@ -147,7 +151,7 @@ var _ = Describe("Spaces", func() {
 				Expect(string(resp[0].Opaque.GetMap()["spaceAlias"].Value)).To(Equal("personal/username"))
 				Expect(resp[0].Name).To(Equal("username"))
 				Expect(resp[0].SpaceType).To(Equal("personal"))
-				err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{
+				_, err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{
 					Id: resp[0].GetId(),
 				})
 				Expect(err).To(HaveOccurred())
@@ -160,7 +164,7 @@ var _ = Describe("Spaces", func() {
 				Expect(string(resp[0].Opaque.GetMap()["spaceAlias"].Value)).To(Equal("personal/username"))
 				Expect(resp[0].Name).To(Equal("username"))
 				Expect(resp[0].SpaceType).To(Equal("personal"))
-				err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{
+				_, err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{
 					Id: resp[0].GetId(),
 				})
 				Expect(err).To(Not(HaveOccurred()))
@@ -173,7 +177,7 @@ var _ = Describe("Spaces", func() {
 				Expect(string(resp[0].Opaque.GetMap()["spaceAlias"].Value)).To(Equal("personal/username"))
 				Expect(resp[0].Name).To(Equal("username"))
 				Expect(resp[0].SpaceType).To(Equal("personal"))
-				err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{
+				_, err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{
 					Id: resp[0].GetId(),
 				})
 				Expect(err).To(HaveOccurred())
@@ -188,7 +192,7 @@ var _ = Describe("Spaces", func() {
 				Expect(resp.Status.Code).To(Equal(rpcv1beta1.Code_CODE_OK))
 				Expect(resp.StorageSpace).ToNot(Equal(nil))
 				spaceID := resp.StorageSpace.GetId()
-				err = env.Fs.DeleteStorageSpace(env.Ctx, &provider.DeleteStorageSpaceRequest{
+				_, err = env.Fs.DeleteStorageSpace(env.Ctx, &provider.DeleteStorageSpaceRequest{
 					Id: spaceID,
 				})
 				Expect(err).To(Not(HaveOccurred()))
@@ -206,34 +210,51 @@ var _ = Describe("Spaces", func() {
 			})
 			It("fails as a unprivileged user", func() {
 				ctx := ctxpkg.ContextSetUser(context.Background(), env.Users[1])
-				err := env.Fs.DeleteStorageSpace(ctx, delReq)
+				_, err := env.Fs.DeleteStorageSpace(ctx, delReq)
 				Expect(err).To(HaveOccurred())
 			})
 			It("fails as a user with 'delete-all-home-spaces privilege", func() {
 				ctx := ctxpkg.ContextSetUser(context.Background(), env.DeleteHomeSpacesUser)
-				err := env.Fs.DeleteStorageSpace(ctx, delReq)
+				_, err := env.Fs.DeleteStorageSpace(ctx, delReq)
 				Expect(err).To(HaveOccurred())
 			})
 			It("returns not found when a non-member disables an active space", func() {
 				resp, err := env.Fs.CreateStorageSpace(env.Ctx, &provider.CreateStorageSpaceRequest{Name: "Hidden", Type: "project"})
 				Expect(err).ToNot(HaveOccurred())
 				ctx := ctxpkg.ContextSetUser(context.Background(), env.Users[1])
-				err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{Id: resp.StorageSpace.GetId()})
+				_, err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{Id: resp.StorageSpace.GetId()})
 				Expect(err).To(BeAssignableToTypeOf(errtypes.NotFound("")))
 			})
 			It("keeps permission denied when a non-member purges a disabled space", func() {
 				ctx := ctxpkg.ContextSetUser(context.Background(), env.Users[1])
-				err := env.Fs.DeleteStorageSpace(ctx, delReq)
+				_, err := env.Fs.DeleteStorageSpace(ctx, delReq)
 				Expect(err).To(BeAssignableToTypeOf(errtypes.PermissionDenied("")))
 			})
 			It("succeeds as a user with 'delete-all-spaces privilege", func() {
 				ctx := ctxpkg.ContextSetUser(context.Background(), env.DeleteAllSpacesUser)
-				err := env.Fs.DeleteStorageSpace(ctx, delReq)
+				_, err := env.Fs.DeleteStorageSpace(ctx, delReq)
 				Expect(err).To(Not(HaveOccurred()))
+			})
+			It("returns the space name and the final members when purging", func() {
+				ctx := ctxpkg.ContextSetUser(context.Background(), env.DeleteAllSpacesUser)
+				res, err := env.Fs.DeleteStorageSpace(ctx, delReq)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res).ToNot(BeNil())
+				Expect(res.SpaceName).To(Equal("Mission to Venus"))
+				Expect(res.FinalMembers).To(HaveKey(helpers.OwnerID))
+			})
+			It("returns an empty result when disabling", func() {
+				resp, err := env.Fs.CreateStorageSpace(env.Ctx, &provider.CreateStorageSpaceRequest{Name: "Disable me", Type: "project"})
+				Expect(err).ToNot(HaveOccurred())
+				res, err := env.Fs.DeleteStorageSpace(env.Ctx, &provider.DeleteStorageSpaceRequest{Id: resp.StorageSpace.GetId()})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res).ToNot(BeNil())
+				Expect(res.SpaceName).To(BeEmpty())
+				Expect(res.FinalMembers).To(BeEmpty())
 			})
 			It("fails as a space manager", func() {
 				ctx := ctxpkg.ContextSetUser(context.Background(), env.SpaceManager)
-				err := env.Fs.DeleteStorageSpace(ctx, delReq)
+				_, err := env.Fs.DeleteStorageSpace(ctx, delReq)
 				Expect(err).To(HaveOccurred())
 			})
 			It("succeeds at disabling as a space manager", func() {
@@ -244,7 +265,7 @@ var _ = Describe("Spaces", func() {
 				resp, err := env.Fs.CreateStorageSpace(env.Ctx, &provider.CreateStorageSpaceRequest{Name: "Manager Disables", Type: "project"})
 				Expect(err).ToNot(HaveOccurred())
 				ctx := ctxpkg.ContextSetUser(context.Background(), env.SpaceManager)
-				err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{Id: resp.StorageSpace.GetId()})
+				_, err = env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{Id: resp.StorageSpace.GetId()})
 				Expect(err).To(Not(HaveOccurred()))
 			})
 			// Reproducer for opencloud-eu/opencloud#2985: purging a space must
@@ -271,7 +292,7 @@ var _ = Describe("Spaces", func() {
 				Expect(loadOwnerIndex()).To(HaveKey(spaceID))
 
 				// purge as the space admin
-				Expect(env.Fs.DeleteStorageSpace(ctx, delReq)).To(Succeed())
+				Expect(env.Fs.DeleteStorageSpace(ctx, delReq)).Error().To(Succeed())
 
 				// the by-user-id index entry must be gone after the purge
 				Expect(loadOwnerIndex()).ToNot(HaveKey(spaceID))
@@ -336,16 +357,48 @@ var _ = Describe("Spaces", func() {
 
 				// disable, then purge as the space admin
 				ctx := ctxpkg.ContextSetUser(context.Background(), env.DeleteAllSpacesUser)
-				Expect(env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{Id: sid})).To(Succeed())
+				Expect(env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{Id: sid})).Error().To(Succeed())
 				Expect(env.Fs.DeleteStorageSpace(ctx, &provider.DeleteStorageSpaceRequest{
 					Opaque: &typesv1beta1.Opaque{Map: map[string]*typesv1beta1.OpaqueEntry{"purge": {Decoder: "plain", Value: []byte("true")}}},
 					Id:     sid,
-				})).To(Succeed())
+				})).Error().To(Succeed())
 
 				// the grantee index entries must be gone after the purge
 				Expect(load("by-user-id", userGrantee)).ToNot(HaveKey(spaceID))
 				Expect(load("by-group-id", groupGrantee)).ToNot(HaveKey(spaceID))
 				Expect(load("by-mail", guestFilename)).ToNot(HaveKey(spaceID))
+			})
+			// https://github.com/opencloud-eu/opencloud/issues/1865
+			It("deletes the blobs of the nodes in the space", func() {
+				_, spaceID, _, err := storagespace.SplitID(delReq.Id.GetOpaqueId())
+				Expect(err).ToNot(HaveOccurred())
+				_, err = env.CreateTestFile("file1", "file1-blobid", spaceID, spaceID, 1)
+				Expect(err).ToNot(HaveOccurred())
+				env.Blobstore.On("Delete", mock.AnythingOfType("*node.Node")).Return(nil)
+
+				ctx := ctxpkg.ContextSetUser(context.Background(), env.DeleteAllSpacesUser)
+				Expect(env.Fs.DeleteStorageSpace(ctx, delReq)).Error().To(Succeed())
+
+				env.Blobstore.AssertCalled(GinkgoT(), "Delete", mock.MatchedBy(func(n *node.Node) bool {
+					return n.BlobID == "file1-blobid" && n.SpaceID == spaceID
+				}))
+			})
+			It("skips entries it cannot handle when deleting the blobs", func() {
+				_, spaceID, _, err := storagespace.SplitID(delReq.Id.GetOpaqueId())
+				Expect(err).ToNot(HaveOccurred())
+				_, err = env.CreateTestFile("backup.mpk", "backup-blobid", spaceID, spaceID, 1)
+				Expect(err).ToNot(HaveOccurred())
+				nodesDir := filepath.Join(env.Root, "spaces", lookup.Pathify(spaceID, 1, 2), "nodes")
+				Expect(os.WriteFile(filepath.Join(nodesDir, "broken.mpk"), []byte("not msgpack"), 0600)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(nodesDir, "empty.mpk"), nil, 0600)).To(Succeed())
+				env.Blobstore.On("Delete", mock.AnythingOfType("*node.Node")).Return(nil)
+
+				ctx := ctxpkg.ContextSetUser(context.Background(), env.DeleteAllSpacesUser)
+				Expect(env.Fs.DeleteStorageSpace(ctx, delReq)).Error().To(Succeed())
+
+				env.Blobstore.AssertCalled(GinkgoT(), "Delete", mock.MatchedBy(func(n *node.Node) bool {
+					return n.BlobID == "backup-blobid"
+				}))
 			})
 			// purging one space must remove only that space's entry: a sibling
 			// space of the same owner must stay in the by-user-id index.
@@ -366,11 +419,216 @@ var _ = Describe("Spaces", func() {
 				Expect(loadOwnerIndex()).To(HaveKey(purgedID))
 				Expect(loadOwnerIndex()).To(HaveKey(siblingID))
 				ctx := ctxpkg.ContextSetUser(context.Background(), env.DeleteAllSpacesUser)
-				Expect(env.Fs.DeleteStorageSpace(ctx, delReq)).To(Succeed())
+				Expect(env.Fs.DeleteStorageSpace(ctx, delReq)).Error().To(Succeed())
 				after := loadOwnerIndex()
 				Expect(after).ToNot(HaveKey(purgedID))
 				Expect(after).To(HaveKey(siblingID))
 			})
+		})
+	})
+
+	Describe("List spaces with personal space permissions", func() {
+		var (
+			env          *helpers.DecomposedTestEnv
+			spaceadmin   *userv1beta1.User
+			admin        *userv1beta1.User
+			adminSpace   *provider.StorageSpace
+			projectSpace *provider.StorageSpace
+
+			personalLister = &userv1beta1.User{Id: &userv1beta1.UserId{OpaqueId: "personal-lister"}}
+		)
+
+		BeforeEach(func() {
+			var err error
+			env, err = helpers.NewTestEnv(nil)
+			Expect(err).ToNot(HaveOccurred())
+
+			spaceadmin = env.Users[0]
+			admin = env.Users[1]
+
+			// space permissions granted to the users by their role
+			grantedPermissions := func(user *userv1beta1.User) []string {
+				switch user.GetId().GetOpaqueId() {
+				case spaceadmin.GetId().GetOpaqueId():
+					return []string{"Drives.Create", "Drives.List", "Drives.ReadWrite"}
+				case admin.GetId().GetOpaqueId():
+					return []string{"Drives.Create", "Drives.List", "Drives.ListPersonal", "Drives.ReadWrite", "Drives.ReadWritePersonal"}
+				case env.Owner.GetId().GetOpaqueId():
+					return []string{"Drives.Create"} // setup actor
+				case personalLister.GetId().GetOpaqueId():
+					return []string{"Drives.ListPersonal"}
+				}
+				return []string{}
+			}
+			env.PermissionsClient.On("CheckPermission", mock.Anything, mock.Anything, mock.Anything).Return(
+				func(ctx context.Context, in *cs3permissions.CheckPermissionRequest, opts ...grpc.CallOption) *cs3permissions.CheckPermissionResponse {
+					for _, permission := range grantedPermissions(ctxpkg.ContextMustGetUser(ctx)) {
+						if permission == in.Permission {
+							return &cs3permissions.CheckPermissionResponse{Status: &rpcv1beta1.Status{Code: rpcv1beta1.Code_CODE_OK}}
+						}
+					}
+					return &cs3permissions.CheckPermissionResponse{Status: &rpcv1beta1.Status{Code: rpcv1beta1.Code_CODE_PERMISSION_DENIED}}
+				},
+				nil)
+
+			env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything).Unset()
+			env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything).Return(
+				func(ctx context.Context, n *node.Node) *provider.ResourcePermissions {
+					u := ctxpkg.ContextMustGetUser(ctx)
+					switch u.GetId().GetOpaqueId() {
+					case env.Owner.GetId().GetOpaqueId():
+						return node.OwnerPermissions() // setup actor
+					case spaceadmin.GetId().GetOpaqueId(), admin.GetId().GetOpaqueId():
+						if n.GetSpaceID() == u.GetId().GetOpaqueId() {
+							return node.OwnerPermissions() // own personal space
+						}
+					}
+					return node.NoPermissions()
+				}, nil)
+
+			createSpace := func(req *provider.CreateStorageSpaceRequest) *provider.StorageSpace {
+				resp, err := env.Fs.CreateStorageSpace(env.Ctx, req)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(resp.GetStatus().GetCode()).To(Equal(rpcv1beta1.Code_CODE_OK))
+				return resp.GetStorageSpace()
+			}
+			// personal spaces of the other users, in addition to the owner's own one
+			createSpace(&provider.CreateStorageSpaceRequest{Owner: spaceadmin, Name: "spaceadmin", Type: "personal"})
+			adminSpace = createSpace(&provider.CreateStorageSpaceRequest{Owner: admin, Name: "admin", Type: "personal"})
+			projectSpace = createSpace(&provider.CreateStorageSpaceRequest{Name: "Project A", Type: "project"})
+			createSpace(&provider.CreateStorageSpaceRequest{Name: "Project B", Type: "project"})
+		})
+
+		AfterEach(func() {
+			if env != nil {
+				env.Cleanup()
+			}
+		})
+
+		spaceNames := func(spaces []*provider.StorageSpace) []string {
+			names := make([]string, 0, len(spaces))
+			for _, space := range spaces {
+				names = append(names, space.GetName())
+			}
+			return names
+		}
+
+		It("lists all project spaces but only the own personal space without Drives.ListPersonal", func() {
+			spaces, err := env.Fs.ListStorageSpaces(ctxpkg.ContextSetUser(context.Background(), spaceadmin), nil, true)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(spaceNames(spaces)).To(ConsistOf("spaceadmin", "Project A", "Project B"))
+		})
+
+		It("lists all spaces with Drives.ListPersonal", func() {
+			spaces, err := env.Fs.ListStorageSpaces(ctxpkg.ContextSetUser(context.Background(), admin), nil, true)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(spaceNames(spaces)).To(ConsistOf("username", "spaceadmin", "admin", "Project A", "Project B"))
+		})
+
+		It("only lists the own personal space when filtering by the personal space type", func() {
+			spaces, err := env.Fs.ListStorageSpaces(ctxpkg.ContextSetUser(context.Background(), spaceadmin), []*provider.ListStorageSpacesRequest_Filter{
+				{Type: provider.ListStorageSpacesRequest_Filter_TYPE_SPACE_TYPE, Term: &provider.ListStorageSpacesRequest_Filter_SpaceType{SpaceType: "personal"}},
+			}, true)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(spaceNames(spaces)).To(ConsistOf("spaceadmin"))
+			Expect(spaces[0].GetSpaceType()).To(Equal("personal"))
+		})
+
+		It("only lists the own spaces when listing restricted", func() {
+			spaces, err := env.Fs.ListStorageSpaces(ctxpkg.ContextSetUser(context.Background(), spaceadmin), nil, false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(spaceNames(spaces)).To(ConsistOf("spaceadmin"))
+		})
+
+		It("only lists the personal spaces of another user with Drives.ListPersonal", func() {
+			// the requested user's groups would normally be resolved via the gateway
+			Expect(env.Fs.UserCache.Set(admin.GetId().GetOpaqueId(), admin)).To(Succeed())
+
+			spaces, err := env.Fs.ListStorageSpaces(
+				ctxpkg.ContextSetUser(context.Background(), personalLister),
+				[]*provider.ListStorageSpacesRequest_Filter{
+					{Type: provider.ListStorageSpacesRequest_Filter_TYPE_USER, Term: &provider.ListStorageSpacesRequest_Filter_User{User: admin.GetId()}},
+				},
+				true,
+			)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(spaceNames(spaces)).To(ConsistOf("admin"))
+		})
+
+		It("does not list personal spaces without a space type when the user lacks Drives.ListPersonal", func() {
+			// simulate a space root without a type attribute: the space is still
+			// reachable through the user space index, but it cannot be classified
+			// and is therefore rejected
+			n, err := node.ReadNode(
+				context.Background(),
+				env.Lookup,
+				adminSpace.GetRoot().GetSpaceId(),
+				adminSpace.GetRoot().GetOpaqueId(),
+				"",
+				false,
+				nil,
+				false,
+			)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(n.RemoveXattr(context.Background(), prefixes.SpaceTypeAttr)).To(Succeed())
+
+			// the requested user's groups would normally be resolved via the gateway
+			Expect(env.Fs.UserCache.Set(admin.GetId().GetOpaqueId(), admin)).To(Succeed())
+
+			spaces, err := env.Fs.ListStorageSpaces(
+				ctxpkg.ContextSetUser(context.Background(), spaceadmin),
+				[]*provider.ListStorageSpacesRequest_Filter{
+					{Type: provider.ListStorageSpacesRequest_Filter_TYPE_USER, Term: &provider.ListStorageSpacesRequest_Filter_User{User: admin.GetId()}},
+				},
+				true,
+			)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(spaceNames(spaces)).To(BeEmpty())
+
+			// a direct lookup cannot classify the space either and has to fail
+			_, err = env.Fs.ListStorageSpaces(
+				ctxpkg.ContextSetUser(context.Background(), spaceadmin),
+				[]*provider.ListStorageSpacesRequest_Filter{
+					{Type: provider.ListStorageSpacesRequest_Filter_TYPE_ID, Term: &provider.ListStorageSpacesRequest_Filter_Id{Id: &provider.StorageSpaceId{OpaqueId: storagespace.FormatResourceID(adminSpace.GetRoot())}}},
+				},
+				true,
+			)
+			Expect(err).To(BeAssignableToTypeOf(errtypes.InternalError("")))
+		})
+
+		It("space admin can read the quota of a project space", func() {
+			_, _, _, err := env.Fs.GetQuota(ctxpkg.ContextSetUser(context.Background(), spaceadmin), &provider.Reference{ResourceId: projectSpace.GetRoot()})
+			Expect(err).ToNot(HaveOccurred())
+		})
+
+		It("space admin cannot read the quota of another user's personal space", func() {
+			_, _, _, err := env.Fs.GetQuota(ctxpkg.ContextSetUser(context.Background(), spaceadmin), &provider.Reference{ResourceId: env.SpaceRootRes})
+			Expect(err).To(HaveOccurred())
+			Expect(err).To(BeAssignableToTypeOf(errtypes.NotFound("")))
+		})
+
+		It("space admin cannot read the quota of a personal space without a space type", func() {
+			n, err := node.ReadNode(
+				context.Background(),
+				env.Lookup,
+				adminSpace.GetRoot().GetSpaceId(),
+				adminSpace.GetRoot().GetOpaqueId(),
+				"",
+				false,
+				nil,
+				false,
+			)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(n.RemoveXattr(context.Background(), prefixes.SpaceTypeAttr)).To(Succeed())
+
+			_, _, _, err = env.Fs.GetQuota(ctxpkg.ContextSetUser(context.Background(), spaceadmin), &provider.Reference{ResourceId: adminSpace.GetRoot()})
+			Expect(err).To(HaveOccurred())
+			Expect(err).To(BeAssignableToTypeOf(errtypes.NotFound("")))
+		})
+
+		It("admin can read the quota of another user's personal space", func() {
+			_, _, _, err := env.Fs.GetQuota(ctxpkg.ContextSetUser(context.Background(), admin), &provider.Reference{ResourceId: env.SpaceRootRes})
+			Expect(err).ToNot(HaveOccurred())
 		})
 	})
 
@@ -426,6 +684,9 @@ var _ = Describe("Spaces", func() {
 			env     *helpers.DecomposedTestEnv
 			spaceid *provider.StorageSpaceId
 
+			spaceadmin    *userv1beta1.User
+			personalSpace *provider.StorageSpaceId
+
 			manager  = &userv1beta1.User{Id: &userv1beta1.UserId{OpaqueId: "manager"}}
 			editor   = &userv1beta1.User{Id: &userv1beta1.UserId{OpaqueId: "editor"}}
 			viewer   = &userv1beta1.User{Id: &userv1beta1.UserId{OpaqueId: "viewer"}}
@@ -437,6 +698,9 @@ var _ = Describe("Spaces", func() {
 			env, err = helpers.NewTestEnv(nil)
 			Expect(err).ToNot(HaveOccurred())
 
+			spaceadmin = env.Users[0]
+			personalSpace = &provider.StorageSpaceId{OpaqueId: storagespace.FormatResourceID(env.SpaceRootRes)}
+
 			// space permissions
 			env.PermissionsClient.On("CheckPermission", mock.Anything, mock.Anything, mock.Anything).Return(
 				func(ctx context.Context, in *cs3permissions.CheckPermissionRequest, opts ...grpc.CallOption) *cs3permissions.CheckPermissionResponse {
@@ -444,6 +708,13 @@ var _ = Describe("Spaces", func() {
 					case manager.GetId().GetOpaqueId():
 						switch in.Permission {
 						case "Drives.Create":
+							return &cs3permissions.CheckPermissionResponse{Status: &rpcv1beta1.Status{Code: rpcv1beta1.Code_CODE_OK}}
+						default:
+							return &cs3permissions.CheckPermissionResponse{Status: &rpcv1beta1.Status{Code: rpcv1beta1.Code_CODE_PERMISSION_DENIED}}
+						}
+					case spaceadmin.GetId().GetOpaqueId():
+						switch in.Permission {
+						case "Drives.ReadWrite", "Drives.ReadWriteEnabled":
 							return &cs3permissions.CheckPermissionResponse{Status: &rpcv1beta1.Status{Code: rpcv1beta1.Code_CODE_OK}}
 						default:
 							return &cs3permissions.CheckPermissionResponse{Status: &rpcv1beta1.Status{Code: rpcv1beta1.Code_CODE_PERMISSION_DENIED}}
@@ -461,10 +732,12 @@ var _ = Describe("Spaces", func() {
 					switch ctxpkg.ContextMustGetUser(ctx).GetId().GetOpaqueId() {
 					case manager.GetId().GetOpaqueId():
 						return node.OwnerPermissions() // id of owner/admin
+					case env.Owner.GetId().GetOpaqueId():
+						return node.OwnerPermissions() // owner of the personal space
 					case editor.GetId().GetOpaqueId():
-						return &provider.ResourcePermissions{InitiateFileUpload: true} // mock editor
+						return conversions.NewSpaceEditorRole().CS3ResourcePermissions() // mock editor
 					case viewer.GetId().GetOpaqueId():
-						return &provider.ResourcePermissions{Stat: true} // mock viewer
+						return conversions.NewSpaceViewerRole().CS3ResourcePermissions() // mock viewer
 					default:
 						return node.NoPermissions()
 					}
@@ -481,6 +754,11 @@ var _ = Describe("Spaces", func() {
 				env.Cleanup()
 			}
 		})
+
+		disableSpace := func(u *userv1beta1.User, id *provider.StorageSpaceId) {
+			_, err := env.Fs.DeleteStorageSpace(ctxpkg.ContextSetUser(context.Background(), u), &provider.DeleteStorageSpaceRequest{Id: id})
+			Expect(err).ToNot(HaveOccurred())
+		}
 
 		DescribeTable("update project spaces",
 			func(details func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest), expectedStatusCode rpcv1beta1.Code) {
@@ -660,6 +938,135 @@ var _ = Describe("Spaces", func() {
 					}
 				},
 				rpcv1beta1.Code_CODE_NOT_FOUND,
+			),
+			Entry("SpaceAdmin can restore a project space",
+				func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest) {
+					disableSpace(manager, spaceid)
+					return spaceadmin, &provider.UpdateStorageSpaceRequest{
+						Opaque: &typesv1beta1.Opaque{
+							Map: map[string]*typesv1beta1.OpaqueEntry{
+								"restore": {
+									Decoder: "plain",
+									Value:   []byte("true"),
+								},
+							},
+						},
+						StorageSpace: &provider.StorageSpace{
+							Id: spaceid,
+						},
+					}
+				},
+				rpcv1beta1.Code_CODE_OK,
+			),
+		)
+
+		DescribeTable("update personal spaces",
+			func(details func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest), expectedStatusCode rpcv1beta1.Code) {
+				u, req := details()
+				r, err := env.Fs.UpdateStorageSpace(ctxpkg.ContextSetUser(context.Background(), u), req)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(r.Status.Code).To(Equal(expectedStatusCode))
+			},
+
+			Entry("SpaceAdmin cannot change the name of a personal space",
+				func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest) {
+					return spaceadmin, &provider.UpdateStorageSpaceRequest{
+						StorageSpace: &provider.StorageSpace{
+							Name: "new personal space name",
+							Id:   personalSpace,
+						},
+					}
+				},
+				rpcv1beta1.Code_CODE_PERMISSION_DENIED,
+			),
+			Entry("SpaceAdmin cannot change the description of a personal space",
+				func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest) {
+					return spaceadmin, &provider.UpdateStorageSpaceRequest{
+						StorageSpace: &provider.StorageSpace{
+							Id: personalSpace,
+							Opaque: &typesv1beta1.Opaque{
+								Map: map[string]*typesv1beta1.OpaqueEntry{
+									"description": {
+										Decoder: "plain",
+										Value:   []byte("new description"),
+									},
+								},
+							},
+						},
+					}
+				},
+				rpcv1beta1.Code_CODE_PERMISSION_DENIED,
+			),
+			Entry("Admin can change the name of a personal space",
+				func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest) {
+					return admin, &provider.UpdateStorageSpaceRequest{
+						StorageSpace: &provider.StorageSpace{
+							Name: "new personal space name",
+							Id:   personalSpace,
+						},
+					}
+				},
+				rpcv1beta1.Code_CODE_OK,
+			),
+			Entry("Owner can change the name of their personal space",
+				func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest) {
+					return env.Owner, &provider.UpdateStorageSpaceRequest{
+						StorageSpace: &provider.StorageSpace{
+							Name: "new personal space name",
+							Id:   personalSpace,
+						},
+					}
+				},
+				rpcv1beta1.Code_CODE_OK,
+			),
+			Entry("SpaceAdmin can change the name of a project space",
+				func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest) {
+					return spaceadmin, &provider.UpdateStorageSpaceRequest{
+						StorageSpace: &provider.StorageSpace{
+							Name: "new space name",
+							Id:   spaceid,
+						},
+					}
+				},
+				rpcv1beta1.Code_CODE_OK,
+			),
+			Entry("SpaceAdmin cannot restore a personal space",
+				func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest) {
+					disableSpace(admin, personalSpace)
+					return spaceadmin, &provider.UpdateStorageSpaceRequest{
+						Opaque: &typesv1beta1.Opaque{
+							Map: map[string]*typesv1beta1.OpaqueEntry{
+								"restore": {
+									Decoder: "plain",
+									Value:   []byte("true"),
+								},
+							},
+						},
+						StorageSpace: &provider.StorageSpace{
+							Id: personalSpace,
+						},
+					}
+				},
+				rpcv1beta1.Code_CODE_NOT_FOUND,
+			),
+			Entry("Admin can restore a personal space",
+				func() (*userv1beta1.User, *provider.UpdateStorageSpaceRequest) {
+					disableSpace(admin, personalSpace)
+					return admin, &provider.UpdateStorageSpaceRequest{
+						Opaque: &typesv1beta1.Opaque{
+							Map: map[string]*typesv1beta1.OpaqueEntry{
+								"restore": {
+									Decoder: "plain",
+									Value:   []byte("true"),
+								},
+							},
+						},
+						StorageSpace: &provider.StorageSpace{
+							Id: personalSpace,
+						},
+					}
+				},
+				rpcv1beta1.Code_CODE_OK,
 			),
 		)
 	})

@@ -19,16 +19,20 @@
 package decomposedfs_test
 
 import (
+	"path"
+
 	"context"
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	posixhelpers "github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/testhelpers"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/permissions/mocks"
-	helpers "github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/testhelpers"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	posixhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions/mocks"
+	helpers "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/testhelpers"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -61,13 +65,13 @@ var _ = Describe("Recycle", func() {
 				})
 
 				JustBeforeEach(func() {
-					err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
+					_, err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
 						ResourceId: env.GetSpaceRootRes(),
 						Path:       "/dir1/file1",
 					})
 					Expect(err).ToNot(HaveOccurred())
 
-					err = env.GetFs().Delete(env.GetCtx(), &provider.Reference{
+					_, err = env.GetFs().Delete(env.GetCtx(), &provider.Reference{
 						ResourceId: env.GetSpaceRootRes(),
 						Path:       "/dir1/subdir1",
 					})
@@ -94,11 +98,14 @@ var _ = Describe("Recycle", func() {
 					Expect(err).ToNot(HaveOccurred())
 					Expect(len(items)).To(Equal(2))
 
-					err = env.GetFs().PurgeRecycleItem(env.GetCtx(), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "")
-					Expect(err).ToNot(HaveOccurred())
-
-					err = env.GetFs().PurgeRecycleItem(env.GetCtx(), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[1].Key, "")
-					Expect(err).ToNot(HaveOccurred())
+					// the audit log learns whether a file or a folder was purged
+					for _, item := range items {
+						slot := &storagespace.ItemSlot{}
+						err = env.GetFs().PurgeRecycleItem(storagespace.ContextRegisterItemSlot(env.GetCtx(), slot), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, item.Key, "")
+						Expect(err).ToNot(HaveOccurred())
+						Expect(slot.Type).To(Equal(item.Type))
+						Expect(slot.Path).To(Equal(path.Join("/", item.GetRef().GetPath())), "the path before the deletion")
+					}
 
 					items, err = env.GetFs().ListRecycle(env.GetCtx(), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, "", "")
 					Expect(err).ToNot(HaveOccurred())
@@ -112,12 +119,31 @@ var _ = Describe("Recycle", func() {
 					Expect(err).ToNot(HaveOccurred())
 					Expect(len(items)).To(Equal(2))
 
-					err = env.GetFs().RestoreRecycleItem(env.GetCtx(), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
+					slot := &storagespace.ItemSlot{}
+					_, err = env.GetFs().RestoreRecycleItem(storagespace.ContextRegisterItemSlot(env.GetCtx(), slot), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
 					Expect(err).ToNot(HaveOccurred())
+					Expect(slot.Type).To(Equal(items[0].Type))
+					Expect(slot.Path).To(Equal(path.Join("/", items[0].GetRef().GetPath())), "the path before the deletion")
 
 					items, err = env.GetFs().ListRecycle(env.GetCtx(), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, "", "")
 					Expect(err).ToNot(HaveOccurred())
 					Expect(len(items)).To(Equal(1))
+				})
+
+				It("restoring an already restored item returns not found", func() {
+					env.GetBlobstore().On("Delete", mock.Anything).Return(nil).Times(2)
+
+					items, err := env.GetFs().ListRecycle(env.GetCtx(), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, "", "")
+					Expect(err).ToNot(HaveOccurred())
+					Expect(len(items)).To(Equal(2))
+
+					_, err = env.GetFs().RestoreRecycleItem(env.GetCtx(), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
+					Expect(err).ToNot(HaveOccurred())
+
+					_, err = env.GetFs().RestoreRecycleItem(env.GetCtx(), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
+					Expect(err).To(HaveOccurred())
+					_, ok := err.(errtypes.IsNotFound)
+					Expect(ok).To(BeTrue(), "expected errtypes.NotFound, got %T: %v", err, err)
 				})
 			})
 
@@ -160,13 +186,13 @@ var _ = Describe("Recycle", func() {
 				})
 
 				JustBeforeEach(func() {
-					err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
+					_, err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
 						ResourceId: env.GetSpaceRootRes(),
 						Path:       "/dir1/file1",
 					})
 					Expect(err).ToNot(HaveOccurred())
 
-					err = env.GetFs().Delete(ctx, &provider.Reference{
+					_, err = env.GetFs().Delete(ctx, &provider.Reference{
 						ResourceId: env.GetSpaceRootRes(),
 						Path:       "/dir1/subdir1",
 					})
@@ -231,10 +257,10 @@ var _ = Describe("Recycle", func() {
 						ctx2 = env.GetCtx()
 					}
 
-					err = env.GetFs().RestoreRecycleItem(ctx1, &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
+					_, err = env.GetFs().RestoreRecycleItem(ctx1, &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
 					Expect(err).ToNot(HaveOccurred())
 
-					err = env.GetFs().RestoreRecycleItem(ctx2, &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[1].Key, "", nil)
+					_, err = env.GetFs().RestoreRecycleItem(ctx2, &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[1].Key, "", nil)
 					Expect(err).ToNot(HaveOccurred())
 
 					items, err = env.GetFs().ListRecycle(env.GetCtx(), &provider.Reference{ResourceId: env.GetSpaceRootRes()}, "", "")
@@ -263,13 +289,13 @@ var _ = Describe("Recycle", func() {
 				})
 
 				JustBeforeEach(func() {
-					err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
+					_, err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
 						ResourceId: env.GetSpaceRootRes(),
 						Path:       "/dir1/file1",
 					})
 					Expect(err).ToNot(HaveOccurred())
 
-					err = env.GetFs().Delete(env.GetCtx(), &provider.Reference{
+					_, err = env.GetFs().Delete(env.GetCtx(), &provider.Reference{
 						ResourceId: projectID,
 						Path:       "/dir1/file1",
 					})
@@ -299,7 +325,7 @@ var _ = Describe("Recycle", func() {
 					_, err = env.CreateTestFile("largefile", "largefile-blobid", projectID.OpaqueId, projectID.SpaceId, 2000)
 					Expect(err).ToNot(HaveOccurred())
 
-					err = env.GetFs().RestoreRecycleItem(env.GetCtx(), &provider.Reference{ResourceId: projectID}, items[0].Key, "", nil)
+					_, err = env.GetFs().RestoreRecycleItem(env.GetCtx(), &provider.Reference{ResourceId: projectID}, items[0].Key, "", nil)
 					Expect(err).ToNot(HaveOccurred())
 
 					max, used, remaining, err := env.GetFs().GetQuota(env.GetCtx(), &provider.Reference{ResourceId: projectID})
@@ -346,7 +372,7 @@ var _ = Describe("Recycle", func() {
 				})
 
 				It("can list the trashbin", func() {
-					err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
+					_, err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
 						ResourceId: env.GetSpaceRootRes(),
 						Path:       "/dir1/file1",
 					})
@@ -358,7 +384,7 @@ var _ = Describe("Recycle", func() {
 				})
 
 				It("cannot delete files", func() {
-					err := env.GetFs().Delete(ctx, &provider.Reference{
+					_, err := env.GetFs().Delete(ctx, &provider.Reference{
 						ResourceId: env.GetSpaceRootRes(),
 						Path:       "/dir1/file1",
 					})
@@ -371,7 +397,7 @@ var _ = Describe("Recycle", func() {
 				})
 
 				It("cannot purge files from trashbin", func() {
-					err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
+					_, err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
 						ResourceId: env.GetSpaceRootRes(),
 						Path:       "/dir1/file1",
 					})
@@ -387,7 +413,7 @@ var _ = Describe("Recycle", func() {
 				})
 
 				It("cannot restore files from trashbin", func() {
-					err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
+					_, err := env.GetFs().Delete(env.GetCtx(), &provider.Reference{
 						ResourceId: env.GetSpaceRootRes(),
 						Path:       "/dir1/file1",
 					})
@@ -397,7 +423,7 @@ var _ = Describe("Recycle", func() {
 					Expect(err).ToNot(HaveOccurred())
 					Expect(len(items)).To(Equal(1))
 
-					err = env.GetFs().RestoreRecycleItem(ctx, &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
+					_, err = env.GetFs().RestoreRecycleItem(ctx, &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
 					Expect(err).To(HaveOccurred())
 					Expect(err.Error()).To(ContainSubstring("permission denied"))
 				})
@@ -431,14 +457,14 @@ var _ = Describe("Recycle", func() {
 			})
 
 			It("cannot delete, list, purge or restore", func() {
-				err := env.GetFs().Delete(ctx, &provider.Reference{
+				_, err := env.GetFs().Delete(ctx, &provider.Reference{
 					ResourceId: env.GetSpaceRootRes(),
 					Path:       "/dir1/file1",
 				})
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring("not found"))
 
-				err = env.GetFs().Delete(env.GetCtx(), &provider.Reference{
+				_, err = env.GetFs().Delete(env.GetCtx(), &provider.Reference{
 					ResourceId: env.GetSpaceRootRes(),
 					Path:       "/dir1/file1",
 				})
@@ -456,7 +482,7 @@ var _ = Describe("Recycle", func() {
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring("not found"))
 
-				err = env.GetFs().RestoreRecycleItem(ctx, &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
+				_, err = env.GetFs().RestoreRecycleItem(ctx, &provider.Reference{ResourceId: env.GetSpaceRootRes()}, items[0].Key, "", nil)
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring("not found"))
 			})

@@ -21,9 +21,9 @@ package capabilities
 import (
 	"net/http"
 
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocs/config"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocs/response"
-	"github.com/opencloud-eu/reva/v2/pkg/owncloud/ocs"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocs/config"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocs/response"
+	"github.com/opencloud-eu/reva/v3/pkg/owncloud/ocs"
 )
 
 // Handler renders the capability endpoint
@@ -31,6 +31,7 @@ type Handler struct {
 	c                     ocs.CapabilitiesData
 	defaultUploadProtocol string
 	userAgentChunkingMap  map[string]string
+	gatewayAddr           string
 }
 
 // Init initializes this and any contained handlers
@@ -38,6 +39,7 @@ func (h *Handler) Init(c *config.Config) {
 	h.c = c.Capabilities
 	h.defaultUploadProtocol = c.DefaultUploadProtocol
 	h.userAgentChunkingMap = c.UserAgentChunkingMap
+	h.gatewayAddr = c.GatewaySvc
 
 	// capabilities
 	if h.c.Capabilities == nil {
@@ -120,8 +122,9 @@ func (h *Handler) Init(c *config.Config) {
 	if h.c.Capabilities.Dav == nil {
 		h.c.Capabilities.Dav = &ocs.CapabilitiesDav{}
 	}
-	if h.c.Capabilities.Dav.Trashbin == "" {
-		h.c.Capabilities.Dav.Trashbin = "1.0"
+	// Trashbin is deprecated for clients, but we keep announcing it until they read the providers section.
+	if h.c.Capabilities.Dav.Trashbin == "" { //nolint:staticcheck // SA1019: still announced for older clients
+		h.c.Capabilities.Dav.Trashbin = "1.0" //nolint:staticcheck // SA1019: still announced for older clients
 	}
 	if h.c.Capabilities.Dav.Reports == nil {
 		h.c.Capabilities.Dav.Reports = []string{}
@@ -141,6 +144,9 @@ func (h *Handler) Init(c *config.Config) {
 
 	// h.c.Capabilities.FilesSharing.IsPublic.Enabled is boolean
 	h.c.Capabilities.FilesSharing.Public.Enabled = true
+	if c.DisableNewPublicLinks {
+		h.c.Capabilities.FilesSharing.Public.Enabled = false
+	}
 
 	if h.c.Capabilities.FilesSharing.Public.Password == nil {
 		h.c.Capabilities.FilesSharing.Public.Password = &ocs.CapabilitiesFilesSharingPublicPassword{}
@@ -172,6 +178,10 @@ func (h *Handler) Init(c *config.Config) {
 		h.c.Capabilities.FilesSharing.User = &ocs.CapabilitiesFilesSharingUser{}
 	}
 
+	h.c.Capabilities.FilesSharing.User.Enabled = true
+	if c.DisableNewUserShares {
+		h.c.Capabilities.FilesSharing.User.Enabled = false
+	}
 	// h.c.Capabilities.FilesSharing.User.SendMail is boolean
 
 	// h.c.Capabilities.FilesSharing.Resharing is boolean
@@ -186,6 +196,9 @@ func (h *Handler) Init(c *config.Config) {
 	}
 
 	// h.c.Capabilities.FilesSharing.UserEnumeration.Enabled is boolean
+	if c.DisableNewUserShares {
+		h.c.Capabilities.FilesSharing.UserEnumeration.Enabled = false
+	}
 	// h.c.Capabilities.FilesSharing.UserEnumeration.GroupMembersOnly is boolean
 
 	if h.c.Capabilities.FilesSharing.DefaultPermissions == 0 {
@@ -241,5 +254,10 @@ func (h *Handler) Init(c *config.Config) {
 // Handler renders the capabilities
 func (h *Handler) GetCapabilities(w http.ResponseWriter, r *http.Request) {
 	c := h.getCapabilitiesForUserAgent(r.UserAgent())
+	if providers := h.resolveProviders(r.Context()); len(providers) > 0 && c.Capabilities != nil {
+		caps := *c.Capabilities
+		caps.Providers = providers
+		c.Capabilities = &caps
+	}
 	response.WriteOCSSuccess(w, r, c)
 }

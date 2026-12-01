@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/s3utils"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/s3utils"
 )
 
 func TestNewSSEC(t *testing.T) {

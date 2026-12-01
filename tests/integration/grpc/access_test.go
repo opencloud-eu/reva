@@ -29,14 +29,14 @@ import (
 	rpcv1beta1 "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	link "github.com/cs3org/go-cs3apis/cs3/sharing/link/v1beta1"
 	storagep "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/auth/scope"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/decomposed"
-	jwt "github.com/opencloud-eu/reva/v2/pkg/token/manager/jwt"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
-	"github.com/opencloud-eu/reva/v2/tests/helpers"
+	"github.com/opencloud-eu/reva/v3/pkg/auth/scope"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/decomposed"
+	jwt "github.com/opencloud-eu/reva/v3/pkg/token/manager/jwt"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/tests/helpers"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -148,7 +148,7 @@ var _ = Describe("Access to shared resources", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(r.Status.Code).To(Equal(rpcv1beta1.Code_CODE_OK))
 
-		err = fs.CreateDir(ctx, parentPathRef)
+		_, err = fs.CreateDir(ctx, parentPathRef)
 		Expect(err).ToNot(HaveOccurred())
 		n, err := fs.GetMD(ctx, parentPathRef, []string{}, []string{})
 		Expect(err).ToNot(HaveOccurred())
@@ -157,7 +157,7 @@ var _ = Describe("Access to shared resources", func() {
 			Path:       ".",
 		}
 
-		err = fs.CreateDir(ctx, sharePathRef)
+		_, err = fs.CreateDir(ctx, sharePathRef)
 		Expect(err).ToNot(HaveOccurred())
 
 		err = helpers.Upload(ctx, fs, childPathRef, []byte("1234567890"))

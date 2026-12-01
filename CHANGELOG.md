@@ -1,5 +1,140 @@
 # Changelog
 
+## [3.0.1](https://github.com/opencloud-eu/reva/releases/tag/v3.0.1) - 2026-11-17
+
+### ❤️ Thanks to all contributors! ❤️
+
+@aduffeck
+
+### 🐛 Bug Fixes
+
+- Change module path to github.com/opencloud-eu/reva/v3 [[#1019](https://github.com/opencloud-eu/reva/pull/1019)]
+
+## [3.0.0](https://github.com/opencloud-eu/reva/releases/tag/v3.0.0) - 2026-11-17
+
+### ❤️ Thanks to all contributors! ❤️
+
+@aduffeck, @butonic, @dragonchaser, @pbleser-oc
+
+### 💥 Breaking changes
+
+- Merge Workpackages back to main [[#957](https://github.com/opencloud-eu/reva/pull/957)]
+
+### 🔒 Security
+
+- Reject node ids and revision keys that leave the space [[#1014](https://github.com/opencloud-eu/reva/pull/1014)]
+
+### ✨ Features
+
+- feat(tags): trim tags and add validation before adding them [[#1005](https://github.com/opencloud-eu/reva/pull/1005)]
+
+### 🐛 Bug Fixes
+
+- fix(publicshareprovider): do not fail listing public shares when the metadata space is not accessible [[#996](https://github.com/opencloud-eu/reva/pull/996)]
+
+### 📈 Enhancement
+
+- feat(spaces): allow managing spaces through the server [[#994](https://github.com/opencloud-eu/reva/pull/994)]
+
+## [2.52.3](https://github.com/opencloud-eu/reva/releases/tag/v2.52.3) - 2026-11-11
+
+### ❤️ Thanks to all contributors! ❤️
+
+@aduffeck, @butonic
+
+### 🐛 Bug Fixes
+
+- Fix files stuck in processing after an interrupted synchronous upload [[#976](https://github.com/opencloud-eu/reva/pull/976)]
+- storage: return typed results from write operations [[#986](https://github.com/opencloud-eu/reva/pull/986)]
+
+## [2.52.2](https://github.com/opencloud-eu/reva/releases/tag/v2.52.2) - 2026-11-10
+
+### ❤️ Thanks to all contributors! ❤️
+
+@AlexAndBear, @VicDeo, @aduffeck, @butonic, @dschmidt, @kulmann, @maki5, @pbleser-oc, @rhafer, @v-scharf
+
+### 🐛 Bug Fixes
+
+- Limit inviteAcceptDialog values to URL path or base that exactly matc… [[#924](https://github.com/opencloud-eu/reva/pull/924)]
+- fix(metrics): record the metadata lock hold time once per lock [[#979](https://github.com/opencloud-eu/reva/pull/979)]
+- fix(decomposedfs): return NotFound when restoring a missing trash item [[#982](https://github.com/opencloud-eu/reva/pull/982)]
+- fix(eventsmiddleware): read the grantee group of removed shares into the group id [[#981](https://github.com/opencloud-eu/reva/pull/981)]
+- fix(mime): map the ora extension to image/openraster [[#975](https://github.com/opencloud-eu/reva/pull/975)]
+- fix(mime): map the comic book archive extensions to their own types [[#974](https://github.com/opencloud-eu/reva/pull/974)]
+- fix(mime): map ai to application/illustrator [[#973](https://github.com/opencloud-eu/reva/pull/973)]
+- fix(mime): map the cr3 extension [[#972](https://github.com/opencloud-eu/reva/pull/972)]
+- fix(decomposedfs): delete all blobs when purging a space [[#971](https://github.com/opencloud-eu/reva/pull/971)]
+- fix(mime): map the 3mf, blend, fb2, ipynb and kra extensions [[#970](https://github.com/opencloud-eu/reva/pull/970)]
+- fix(tags): free a slot for each removed tag [[#968](https://github.com/opencloud-eu/reva/pull/968)]
+- fix(metrics): clarify the help texts of the upload session metrics [[#955](https://github.com/opencloud-eu/reva/pull/955)]
+- fix(mime): map the m4b and azw3 extensions [[#965](https://github.com/opencloud-eu/reva/pull/965)]
+- fix: escape realm in WWW-Authenticate challenges [[#920](https://github.com/opencloud-eu/reva/pull/920)]
+
+### 📦️ Dependencies
+
+- chore(deps): bump github.com/thanhpk/randstr from 1.0.6 to 1.0.7 [[#980](https://github.com/opencloud-eu/reva/pull/980)]
+- chore(deps): bump the go_modules group across 1 directory with 2 updates [[#931](https://github.com/opencloud-eu/reva/pull/931)]
+- chore(deps): bump github.com/go-playground/validator/v10 from 10.30.3 to 10.30.5 [[#826](https://github.com/opencloud-eu/reva/pull/826)]
+- chore(deps): bump github.com/go-playground/locales from 0.14.1 to 0.14.2 [[#835](https://github.com/opencloud-eu/reva/pull/835)]
+
+## [2.52.1](https://github.com/opencloud-eu/reva/releases/tag/v2.52.1) - 2026-10-27
+
+### ❤️ Thanks to all contributors! ❤️
+
+@v-scharf
+
+### 🐛 Bug Fixes
+
+- fix(sharesstorageprovider): reject a share deleted by its mount point [[#917](https://github.com/opencloud-eu/reva/pull/917)]
+
+## [2.52.0](https://github.com/opencloud-eu/reva/releases/tag/v2.52.0) - 2026-10-26
+
+### ❤️ Thanks to all contributors! ❤️
+
+@AlexAndBear, @NickWalters, @VicDeo, @aduffeck, @butonic, @dragonchaser, @dschmidt, @fschade, @junkerderprovinz, @kulmann, @maki5, @micbar, @pbleser-oc, @v-scharf
+
+### 🐛 Bug Fixes
+
+- Require parent permissions to delete or move a resource [[#916](https://github.com/opencloud-eu/reva/pull/916)]
+- fix(storageprovider): restrict possibility for sharee to remove the owner resource [[#897](https://github.com/opencloud-eu/reva/pull/897)]
+- fix: unlock the OS thread when ScopeUserByIds fails [[#899](https://github.com/opencloud-eu/reva/pull/899)]
+- fix(ocdav): send basic auth challenge for password protected links followup [[#915](https://github.com/opencloud-eu/reva/pull/915)]
+- fix(mime): normalise the extension RegisterMime is handed [[#908](https://github.com/opencloud-eu/reva/pull/908)]
+- fix(ocdav): send basic auth challenge for password protected links [[#904](https://github.com/opencloud-eu/reva/pull/904)]
+- fix(mime): map the rw2 extension [[#905](https://github.com/opencloud-eu/reva/pull/905)]
+- fix(wopi): register the zmd extension the way the mime table spells it [[#907](https://github.com/opencloud-eu/reva/pull/907)]
+- fix: do not delete the destination of a move across spaces [[#891](https://github.com/opencloud-eu/reva/pull/891)]
+- fix move return [[#892](https://github.com/opencloud-eu/reva/pull/892)]
+- fix(ocm): use a public-only client for WAYF provider discovery [[#814](https://github.com/opencloud-eu/reva/pull/814)]
+- rename the space root before purging it [[#876](https://github.com/opencloud-eu/reva/pull/876)]
+- fix(posix): retry a failed file once its ctime changes [[#809](https://github.com/opencloud-eu/reva/pull/809)]
+- fix(posix): re-assimilate moved and changed files during a scan [[#808](https://github.com/opencloud-eu/reva/pull/808)]
+- fix: add config to skip share manager migrations [[#877](https://github.com/opencloud-eu/reva/pull/877)]
+- fix: status code during share removal [[#878](https://github.com/opencloud-eu/reva/pull/878)]
+- fix: return not found when deleting unknown shares or spaces without … [[#874](https://github.com/opencloud-eu/reva/pull/874)]
+- fix(posix): keep files findable by id after their folder is renamed on disk [[#850](https://github.com/opencloud-eu/reva/pull/850)]
+- fix(posix): stop on-disk deletes and moves from resetting tree sizes to 0 [[#849](https://github.com/opencloud-eu/reva/pull/849)]
+- fix(posix): keep a handle on the blob for the copy target [[#807](https://github.com/opencloud-eu/reva/pull/807)]
+- test: wait for the DeleteRevision handler before redelivering [[#861](https://github.com/opencloud-eu/reva/pull/861)]
+- fix filedescriptor leaks [[#847](https://github.com/opencloud-eu/reva/pull/847)]
+
+### 📈 Enhancement
+
+- fix(mime): add the OOXML Visio types [[#900](https://github.com/opencloud-eu/reva/pull/900)]
+- Map .hif files to image/heif [[#911](https://github.com/opencloud-eu/reva/pull/911)]
+- feat: add default_quota to the spaces capability [[#880](https://github.com/opencloud-eu/reva/pull/880)]
+- fix(appprovider): pick a deterministic app when open with web names none [[#875](https://github.com/opencloud-eu/reva/pull/875)]
+- feat: make space2share migration repeatable [[#864](https://github.com/opencloud-eu/reva/pull/864)]
+- Harden unshare [[#856](https://github.com/opencloud-eu/reva/pull/856)]
+- feat: run decomposedfs on foreign metadata via metadata_prefix [[#859](https://github.com/opencloud-eu/reva/pull/859)]
+
+### ✅ Tests
+
+- fix: retry removing the tombstone of a purged space [[#889](https://github.com/opencloud-eu/reva/pull/889)]
+- try to remove the share migration lock on SIGTERM [[#869](https://github.com/opencloud-eu/reva/pull/869)]
+- fix: separate cronjobs for different tasks [[#868](https://github.com/opencloud-eu/reva/pull/868)]
+- fix: wait for inotify to react [[#863](https://github.com/opencloud-eu/reva/pull/863)]
+
 ## [2.51.0](https://github.com/opencloud-eu/reva/releases/tag/v2.51.0) - 2026-10-05
 
 ### ❤️ Thanks to all contributors! ❤️

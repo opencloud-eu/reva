@@ -35,17 +35,17 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	storagep "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	"github.com/opencloud-eu/opencloud/services/webdav/pkg/net"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/datagateway"
-	"github.com/opencloud-eu/reva/v2/pkg/conversions"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/ocm/share"
-	ocm "github.com/opencloud-eu/reva/v2/pkg/ocm/storage/received"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/rhttp"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/decomposed"
-	jwt "github.com/opencloud-eu/reva/v2/pkg/token/manager/jwt"
-	"github.com/opencloud-eu/reva/v2/tests/helpers"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/datagateway"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/net"
+	"github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/share"
+	ocm "github.com/opencloud-eu/reva/v3/pkg/ocm/storage/received"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/rhttp"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/decomposed"
+	jwt "github.com/opencloud-eu/reva/v3/pkg/token/manager/jwt"
+	"github.com/opencloud-eu/reva/v3/tests/helpers"
 	"github.com/pkg/errors"
 	"github.com/studio-b12/gowebdav"
 	"google.golang.org/grpc/metadata"
@@ -64,10 +64,19 @@ var (
 		InitiateFileDownload: true,
 		InitiateFileUpload:   true,
 		ListContainer:        true,
-		ListGrants:           true,
 		ListRecycle:          true,
 		RestoreRecycleItem:   true,
 		Move:                 true,
+		Stat:                 true,
+	}
+	fileEditorPermissions = &provider.ResourcePermissions{
+		GetPath:              true,
+		GetQuota:             true,
+		InitiateFileDownload: true,
+		InitiateFileUpload:   true,
+		ListContainer:        true,
+		ListRecycle:          true,
+		RestoreRecycleItem:   true,
 		Stat:                 true,
 	}
 	viewerPermissions = &provider.ResourcePermissions{
@@ -176,6 +185,7 @@ var _ = Describe("ocm share", func() {
 			{Name: "cesnethttp", Config: "ocm-share/ocm-server-cesnet-http.toml"},
 			{Name: "cernboxocmsharesauth", Config: "ocm-share/ocm-cernbox-ocmshares-authprovider.toml"},
 			{Name: "cernboxmachineauth", Config: "ocm-share/cernbox-machine-authprovider.toml"},
+			{Name: "cesnetserviceaccounts", Config: "ocm-share/cesnet-serviceaccounts-authprovider.toml"},
 		}, variables)
 		Expect(err).ToNot(HaveOccurred())
 		cernboxgw, err = pool.GetGatewayServiceClient(revads["cernboxgw"].GrpcAddress)
@@ -448,7 +458,7 @@ var _ = Describe("ocm share", func() {
 					Path:          "new-file",
 					Size:          uint64(len(data)),
 					Type:          provider.ResourceType_RESOURCE_TYPE_FILE,
-					PermissionSet: editorPermissions,
+					PermissionSet: fileEditorPermissions,
 				})
 
 				data, err = helpers.Download(ctxMarie, cesnetgw, ref)

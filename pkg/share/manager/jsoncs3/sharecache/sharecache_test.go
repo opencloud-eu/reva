@@ -27,9 +27,9 @@ import (
 	. "github.com/onsi/gomega"
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/share/manager/jsoncs3/sharecache"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/metadata"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/pkg/share/manager/jsoncs3/sharecache"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/metadata"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 )
 
 var _ = Describe("Sharecache", func() {
@@ -83,6 +83,47 @@ var _ = Describe("Sharecache", func() {
 
 				uc, _ = c.UserShares.Load(userid.SafeFilename())
 				Expect(uc.Etag).ToNot(Equal(oldEtag))
+			})
+		})
+	})
+
+	Describe("List", func() {
+		Context("when no cache file exists yet", func() {
+			It("creates the cache file on first call", func() {
+				_, err := c.List(ctx, userid)
+				Expect(err).ToNot(HaveOccurred())
+
+				_, err = os.Stat(tmpdir + "/users/" + userid.SafeFilename() + "/created.json")
+				Expect(err).ToNot(HaveOccurred())
+			})
+
+			It("sets an etag after the first call", func() {
+				_, err := c.List(ctx, userid)
+				Expect(err).ToNot(HaveOccurred())
+
+				uc, ok := c.UserShares.Load(userid.SafeFilename())
+				Expect(ok).To(BeTrue())
+				Expect(uc.Etag).ToNot(BeEmpty())
+			})
+
+			It("returns empty shares", func() {
+				shares, err := c.List(ctx, userid)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(shares).To(BeEmpty())
+			})
+
+			It("does not upload again on second call", func() {
+				_, err := c.List(ctx, userid)
+				Expect(err).ToNot(HaveOccurred())
+
+				uc, _ := c.UserShares.Load(userid.SafeFilename())
+				etagAfterFirst := uc.Etag
+
+				_, err = c.List(ctx, userid)
+				Expect(err).ToNot(HaveOccurred())
+
+				uc, _ = c.UserShares.Load(userid.SafeFilename())
+				Expect(uc.Etag).To(Equal(etagAfterFirst))
 			})
 		})
 	})

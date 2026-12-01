@@ -16,6 +16,7 @@ TESTS="basic http copymove props"
 
 TOOLCHAIN		?= $(CURDIR)/toolchain
 GOLANGCI_LINT	?= $(TOOLCHAIN)/golangci-lint
+GOLANGCI_LINT_TIMEOUT	?= 450s
 
 .PHONY: toolchain
 toolchain: $(GOLANGCI_LINT)
@@ -30,7 +31,7 @@ $(GOLANGCI_LINT):
 
 .PHONY: lint
 lint: $(GOLANGCI_LINT)
-	$(GOLANGCI_LINT) run --timeout 450s
+	$(GOLANGCI_LINT) run --timeout $(GOLANGCI_LINT_TIMEOUT)
 
 .PHONY: lint-fix
 lint-fix: $(GOLANGCI_LINT)
@@ -94,8 +95,10 @@ test-integration: build-ci
 	cd tests/integration && go test -timeout 15m -race ./...
 
 .PHONY: test-benchmark
+# The run time depends a lot on the disk of the machine: on the CI runners it
+# varies between 3 and more than 10 minutes, the default timeout of go test.
 test-benchmark:
-	cd tests/benchmark && go test
+	cd tests/benchmark && go test -timeout 30m
 
 .PHONY: litmus-test-old
 litmus-test-old: build

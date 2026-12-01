@@ -38,21 +38,23 @@ import (
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
 
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	"github.com/opencloud-eu/reva/v2/pkg/conversions"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/permission"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/share"
-	"github.com/opencloud-eu/reva/v2/pkg/share/manager/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/sharedconf"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/permission"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/share"
+	"github.com/opencloud-eu/reva/v3/pkg/share/manager/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 )
 
 const (
+	_fieldMaskPathExpiration  = "expiration"
 	_fieldMaskPathMountPoint  = "mount_point"
 	_fieldMaskPathPermissions = "permissions"
 	_fieldMaskPathState       = "state"
@@ -70,6 +72,7 @@ type config struct {
 	Drivers               map[string]map[string]interface{} `mapstructure:"drivers"`
 	GatewayAddr           string                            `mapstructure:"gateway_addr"`
 	AllowedPathsForShares []string                          `mapstructure:"allowed_paths_for_shares"`
+	DisableNewUserShares  bool                              `mapstructure:"disable_new_user_shares" docs:"false;Reject the creation of new user and group shares. Existing shares and space memberships are not affected."`
 }
 
 func (c *config) init() {
@@ -82,6 +85,7 @@ type service struct {
 	sm                    share.Manager
 	gatewaySelector       pool.Selectable[gateway.GatewayAPIClient]
 	allowedPathsForShares []*regexp.Regexp
+	disableNewUserShares  bool
 }
 
 func getShareManager(c *config, logger *zerolog.Logger) (share.Manager, error) {
@@ -142,15 +146,16 @@ func NewDefault(m map[string]any, ss *grpc.Server, logger *zerolog.Logger) (rgrp
 		return nil, err
 	}
 
-	return New(gatewaySelector, sm, allowedPathsForShares), nil
+	return New(gatewaySelector, sm, allowedPathsForShares, c.DisableNewUserShares), nil
 }
 
 // New creates a new user share provider svc
-func New(gatewaySelector pool.Selectable[gateway.GatewayAPIClient], sm share.Manager, allowedPathsForShares []*regexp.Regexp) rgrpc.Service {
+func New(gatewaySelector pool.Selectable[gateway.GatewayAPIClient], sm share.Manager, allowedPathsForShares []*regexp.Regexp, disableNewUserShares bool) rgrpc.Service {
 	service := &service{
 		sm:                    sm,
 		gatewaySelector:       gatewaySelector,
 		allowedPathsForShares: allowedPathsForShares,
+		disableNewUserShares:  disableNewUserShares,
 	}
 
 	return service
@@ -264,9 +269,19 @@ func (s *service) CreateShare(ctx context.Context, req *collaboration.CreateShar
 	isSpaceRoot := utils.IsSpaceRoot(sRes.GetInfo())
 	var noEvent bool
 
+	// space memberships are managed via shares on the space root, they are not affected
+	if s.disableNewUserShares && !isSpaceRoot {
+		return &collaboration.CreateShareResponse{
+			Status: status.NewPermissionDenied(ctx, nil, "creating new user shares is disabled"),
+		}, nil
+	}
+
 	if isSpaceRoot {
 		if sRes.GetInfo().GetSpace().GetSpaceType() == _spaceTypePersonal || sRes.GetInfo().GetSpace().GetSpaceType() == _spaceTypeVirtual {
 			return &collaboration.CreateShareResponse{Status: status.NewInvalid(ctx, "space type is not eligible for sharing")}, nil
+		}
+		if HasPartialGrantPermissions(req.GetGrant().GetPermissions().GetPermissions()) {
+			return &collaboration.CreateShareResponse{Status: status.NewInvalid(ctx, "partial grant management permissions are not allowed on space roots")}, nil
 		}
 	}
 
@@ -363,8 +378,19 @@ func HasGrantPermissions(p *provider.ResourcePermissions) bool {
 	return p.GetAddGrant() || p.GetUpdateGrant() || p.GetRemoveGrant() || p.GetDenyGrant()
 }
 
+// managerPerms is the manager bitmap a space root share needs if it carries any grant management permission
+var managerPerms = conversions.NewManagerRole().CS3ResourcePermissions()
+
+// HasPartialGrantPermissions returns true if p carries some grant management permissions
+// without being a full manager. On a space root such a share would make the grantee a
+// manager the UI does not show as one.
+func HasPartialGrantPermissions(p *provider.ResourcePermissions) bool {
+	return HasGrantPermissions(p) && !conversions.SufficientCS3Permissions(p, managerPerms)
+}
+
 // spaceRootHasRemainingManager returns true if the given resource has at least one share
-// (excluding the share with excludeShareOpaqueID) that grants both AddGrant and RemoveGrant.
+// (excluding the share with excludeShareOpaqueID) that grants both AddGrant and RemoveGrant
+// and does not expire.
 func (s *service) spaceRootHasRemainingManager(ctx context.Context, resourceID *provider.ResourceId, excludeShareOpaqueID string) (bool, error) {
 	shares, err := s.sm.ListShares(ctx, []*collaboration.Filter{
 		{
@@ -380,11 +406,32 @@ func (s *service) spaceRootHasRemainingManager(ctx context.Context, resourceID *
 			continue
 		}
 		perms := s.GetPermissions().GetPermissions()
-		if perms.GetAddGrant() && perms.GetRemoveGrant() {
+		// Expirable shares won't be computed because the space needs
+		// at least one permanent space manager.
+		if perms.GetAddGrant() && perms.GetRemoveGrant() && s.GetExpiration() == nil {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// mayRemoveLastPermanentManager reports whether an update could leave a space without a permanent
+// manager share, so the caller must verify that another one remains. That is the case when the new
+// permissions strip AddGrant or RemoveGrant, or when the share keeps the manager permissions but gets
+// an expiration, because expiring shares do not count as permanent managers.
+func mayRemoveLastPermanentManager(currentShare *collaboration.Share, newPermissions *provider.ResourcePermissions, req *collaboration.UpdateShareRequest) bool {
+	if newPermissions != nil && (!newPermissions.GetAddGrant() || !newPermissions.GetRemoveGrant()) {
+		return true
+	}
+	permissions := newPermissions
+	if permissions == nil {
+		permissions = currentShare.GetPermissions().GetPermissions()
+	}
+	expiration := currentShare.GetExpiration()
+	if slices.Contains(req.GetUpdateMask().GetPaths(), _fieldMaskPathExpiration) {
+		expiration = req.GetShare().GetExpiration()
+	}
+	return permissions.GetAddGrant() && permissions.GetRemoveGrant() && expiration != nil
 }
 
 func (s *service) RemoveShare(ctx context.Context, req *collaboration.RemoveShareRequest) (*collaboration.RemoveShareResponse, error) {
@@ -460,6 +507,7 @@ func (s *service) RemoveShare(ctx context.Context, req *collaboration.RemoveShar
 		opaque = utils.AppendJSONToOpaque(opaque, "granteegroupid", share.GetGrantee().GetGroupId())
 	}
 	opaque = utils.AppendJSONToOpaque(opaque, "shareid", share.GetId())
+	opaque = utils.AppendJSONToOpaque(opaque, "permissions", share.GetPermissions().GetPermissions())
 
 	return &collaboration.RemoveShareResponse{
 		Opaque: opaque,
@@ -517,7 +565,7 @@ func (s *service) UpdateShare(ctx context.Context, req *collaboration.UpdateShar
 	if err != nil {
 		return &collaboration.UpdateShareResponse{
 			Status: status.NewInternal(ctx, "failed check user permission to write share"),
-		}, err
+		}, nil
 	}
 	if !ok {
 		return &collaboration.UpdateShareResponse{
@@ -567,7 +615,7 @@ func (s *service) UpdateShare(ctx context.Context, req *collaboration.UpdateShar
 		log.Err(err).Interface("resource_id", req.GetShare().GetResourceId()).Msg("failed to stat resource to share")
 		return &collaboration.UpdateShareResponse{
 			Status: status.NewInternal(ctx, "failed to stat shared resource"),
-		}, err
+		}, nil
 	}
 	// the requesting user needs to be either the Owner/Creator of the share or have the UpdateGrant permissions on the Resource
 	switch {
@@ -578,7 +626,7 @@ func (s *service) UpdateShare(ctx context.Context, req *collaboration.UpdateShar
 	default:
 		return &collaboration.UpdateShareResponse{
 			Status: status.NewPermissionDenied(ctx, nil, "no permission to remove grants on shared resource"),
-		}, err
+		}, nil
 	}
 
 	// resharing is forbidden for not space roots
@@ -597,15 +645,20 @@ func (s *service) UpdateShare(ctx context.Context, req *collaboration.UpdateShar
 	} else {
 		newPermissions = req.GetField().GetPermissions().GetPermissions()
 	}
+	if utils.IsSpaceRoot(sRes.GetInfo()) && HasPartialGrantPermissions(newPermissions) {
+		return &collaboration.UpdateShareResponse{
+			Status: status.NewInvalid(ctx, "partial grant management permissions are not allowed on space roots"),
+		}, nil
+	}
 	if newPermissions != nil && !conversions.SufficientCS3Permissions(sRes.GetInfo().GetPermissionSet(), newPermissions) {
 		return &collaboration.UpdateShareResponse{
 			Status: status.NewPermissionDenied(ctx, nil, "insufficient permissions to create that kind of share"),
 		}, nil
 	}
 
-	// For space root shares, if the new permissions would strip AddGrant or RemoveGrant from this share,
-	// ensure at least one other share still has both so the space retains a manager.
-	if utils.IsSpaceRoot(sRes.GetInfo()) && newPermissions != nil && (!newPermissions.GetAddGrant() || !newPermissions.GetRemoveGrant()) {
+	// For space root shares, if the update would strip AddGrant or RemoveGrant from this share or give
+	// a manager share an expiration, ensure at least one other permanent manager share remains.
+	if utils.IsSpaceRoot(sRes.GetInfo()) && mayRemoveLastPermanentManager(currentShare, newPermissions, req) {
 		if ok, err := s.spaceRootHasRemainingManager(ctx, currentShare.GetResourceId(), currentShare.GetId().GetOpaqueId()); err != nil {
 			return &collaboration.UpdateShareResponse{
 				Status: status.NewInternal(ctx, "failed to list shares for space root"),
@@ -723,6 +776,15 @@ func (s *service) UpdateReceivedShare(ctx context.Context, req *collaboration.Up
 		}
 	}
 
+	// the audit tells an accept from a hide or a rename, which send the state
+	// the share already has
+	var opaque *typesv1beta1.Opaque
+	if storagespace.ContextWantsItem(ctx) && slices.Contains(req.GetUpdateMask().GetPaths(), _fieldMaskPathState) {
+		if prev, err := s.sm.GetReceivedShare(ctx, &collaboration.ShareReference{Spec: &collaboration.ShareReference_Id{Id: req.GetShare().GetShare().GetId()}}); err == nil {
+			opaque = utils.AppendPlainToOpaque(opaque, "previousstate", prev.GetState().String())
+		}
+	}
+
 	var uid userpb.UserId
 	_ = utils.ReadJSONFromOpaque(req.Opaque, "userid", &uid)
 	updatedShare, err := s.sm.UpdateReceivedShare(ctx, req.Share, req.UpdateMask, &uid)
@@ -731,6 +793,7 @@ func (s *service) UpdateReceivedShare(ctx context.Context, req *collaboration.Up
 		return &collaboration.UpdateReceivedShareResponse{
 			Status: status.NewOK(ctx),
 			Share:  updatedShare,
+			Opaque: opaque,
 		}, nil
 	case errtypes.NotFound:
 		return &collaboration.UpdateReceivedShareResponse{

@@ -23,11 +23,12 @@ import (
 	"os"
 
 	"github.com/nats-io/nats.go/jetstream"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/idcache"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/options"
-	posixhelpers "github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/testhelpers"
-	"github.com/opencloud-eu/reva/v2/tests/helpers"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/idcache"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/options"
+	posixhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
+	"github.com/opencloud-eu/reva/v3/tests/helpers"
 	"github.com/rs/zerolog"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -88,6 +89,42 @@ var _ = Describe("Posix", func() {
 		It("returns a new instance", func() {
 			_, err := posix.New(o, nil, idCache, historyCache, &zerolog.Logger{})
 			Expect(err).ToNot(HaveOccurred())
+		})
+
+		Context("with the xattrs metadata backend", func() {
+			BeforeEach(func() {
+				o.MetadataBackend = "xattrs"
+			})
+
+			It("rejects the configuration with an informative error", func() {
+				_, err := posix.New(o, nil, idCache, historyCache, &zerolog.Logger{})
+				Expect(err).To(HaveOccurred())
+				Expect(err).To(MatchError(ContainSubstring("xattrs")))
+				Expect(err).To(MatchError(ContainSubstring("hybrid")))
+			})
+		})
+
+		// through both wrappers, so an upload skips the TouchFile
+		It("creates a new file's node in PrepareUpload", func() {
+			fs, err := posix.New(o, nil, idCache, historyCache, &zerolog.Logger{})
+			Expect(err).ToNot(HaveOccurred())
+
+			nc, ok := fs.(storage.NodeCreator)
+			Expect(ok).To(BeTrue())
+			Expect(nc.PrepareCreatesNode()).To(BeTrue())
+		})
+	})
+
+	Describe("NewDefault", func() {
+		It("fails right away when the id cache is not nats-js-kv", func() {
+			_, err := posix.NewDefault(map[string]interface{}{
+				"root": tmpRoot,
+				"idcache": map[string]interface{}{
+					"cache_store": "redis-sentinel",
+					"cache_nodes": []string{"127.0.0.1:1/mymaster"},
+				},
+			}, nil, &zerolog.Logger{})
+			Expect(err).To(MatchError(ContainSubstring("requires a nats-js-kv id cache")))
 		})
 	})
 })

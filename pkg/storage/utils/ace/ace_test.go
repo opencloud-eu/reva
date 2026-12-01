@@ -24,8 +24,8 @@ import (
 	grouppb "github.com/cs3org/go-cs3apis/cs3/identity/group/v1beta1"
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/ace"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/ace"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"google.golang.org/protobuf/testing/protocmp"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -220,11 +220,13 @@ var _ = Describe("ACE", func() {
 
 			userGrant.Permissions.InitiateFileUpload = true
 			userGrant.Permissions.InitiateFileDownload = true
+			userGrant.Permissions.Delete = true
 			newGrant = ace.FromGrant(userGrant).Grant()
 			userGrant.Permissions.InitiateFileUpload = false
+			userGrant.Permissions.Delete = false
 			Expect(newGrant.Permissions.InitiateFileUpload).To(BeTrue())
 			Expect(newGrant.Permissions.Move).To(BeTrue())
-			Expect(newGrant.Permissions.Delete).To(BeFalse())
+			Expect(newGrant.Permissions.Delete).To(BeTrue())
 		})
 
 		It("converts a", func() {

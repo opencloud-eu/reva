@@ -24,7 +24,7 @@ import (
 	"path"
 	"time"
 
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc/metadata"
 
@@ -32,14 +32,14 @@ import (
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	rpcv1beta1 "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	storagep "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/auth/scope"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/decomposed"
-	jwt "github.com/opencloud-eu/reva/v2/pkg/token/manager/jwt"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
-	"github.com/opencloud-eu/reva/v2/tests/helpers"
+	"github.com/opencloud-eu/reva/v3/pkg/auth/scope"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/decomposed"
+	jwt "github.com/opencloud-eu/reva/v3/pkg/token/manager/jwt"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/tests/helpers"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -292,7 +292,7 @@ var _ = Describe("gateway", func() {
 				Expect(rootEtag3).ToNot(Equal(rootEtag2))
 
 				By("creating a directory")
-				err = shard1Fs.CreateDir(ctx, &storagep.Reference{ResourceId: &storagep.ResourceId{StorageId: shard1Space.Id.OpaqueId}, Path: "/newdirectory"})
+				_, err = shard1Fs.CreateDir(ctx, &storagep.Reference{ResourceId: &storagep.ResourceId{StorageId: shard1Space.Id.OpaqueId}, Path: "/newdirectory"})
 				Expect(err).ToNot(HaveOccurred())
 
 				time.Sleep(time.Second) // cache must expire
@@ -545,7 +545,7 @@ var _ = Describe("gateway", func() {
 				Expect(statRes.Info.Size).To(Equal(uint64(13)))
 
 				By("Uploading a new file into a subdir")
-				err = fs.CreateDir(ctx, &storagep.Reference{ResourceId: &rid, Path: "/newdir"})
+				_, err = fs.CreateDir(ctx, &storagep.Reference{ResourceId: &rid, Path: "/newdir"})
 				Expect(err).ToNot(HaveOccurred())
 				err = helpers.Upload(ctx, fs, &storagep.Reference{ResourceId: &rid, Path: "/newdir/newfile.txt"}, []byte("1234567890"))
 				Expect(err).ToNot(HaveOccurred())
@@ -586,7 +586,7 @@ var _ = Describe("gateway", func() {
 				Expect(statRes.Info.Size).To(Equal(uint64(13)))
 
 				By("Uploading a new file into a subdir")
-				err = embeddedFs.CreateDir(ctx, &storagep.Reference{ResourceId: &rid, Path: "/newdir"})
+				_, err = embeddedFs.CreateDir(ctx, &storagep.Reference{ResourceId: &rid, Path: "/newdir"})
 				Expect(err).ToNot(HaveOccurred())
 				err = helpers.Upload(ctx, embeddedFs, &storagep.Reference{ResourceId: &rid, Path: "/newdir/newfile.txt"}, []byte("1234567890"))
 				Expect(err).ToNot(HaveOccurred())
@@ -628,8 +628,11 @@ var _ = Describe("gateway", func() {
 				Expect(newEtag).ToNot(Equal(etag))
 
 				By("Creating a new dir")
-				err = fs.CreateDir(ctx, &storagep.Reference{ResourceId: &ssid, Path: "/newdir"})
+				writeResult, err := fs.CreateDir(ctx, &storagep.Reference{ResourceId: &ssid, Path: "/newdir"})
 				Expect(err).ToNot(HaveOccurred())
+				Expect(writeResult).ToNot(BeNil())
+				Expect(writeResult.SpaceOwner).ToNot(BeNil())
+				Expect(writeResult.SpaceOwner.OpaqueId).To(Equal(user.Id.OpaqueId))
 
 				time.Sleep(time.Second) // cache must expire
 				statRes, err = serviceClient.Stat(ctx, &storagep.StatRequest{Ref: homeRef})
@@ -672,7 +675,7 @@ var _ = Describe("gateway", func() {
 				Expect(newEtag).ToNot(Equal(etag))
 
 				By("Creating a new dir")
-				err = embeddedFs.CreateDir(ctx, &storagep.Reference{ResourceId: &essid, Path: "/newdir"})
+				_, err = embeddedFs.CreateDir(ctx, &storagep.Reference{ResourceId: &essid, Path: "/newdir"})
 				Expect(err).ToNot(HaveOccurred())
 
 				time.Sleep(time.Second) // cache must expire
@@ -705,10 +708,17 @@ var _ = Describe("gateway", func() {
 				targetRef := &storagep.Reference{ResourceId: &hssid, Path: "./destination"}
 				dstRef := &storagep.Reference{ResourceId: &hssid, Path: "./destination/source"}
 
-				err = fs.CreateDir(ctx, sourceRef)
+				writeResult, err := fs.CreateDir(ctx, sourceRef)
 				Expect(err).ToNot(HaveOccurred())
-				err = fs.CreateDir(ctx, targetRef)
+				Expect(writeResult).ToNot(BeNil())
+				Expect(writeResult.SpaceOwner).ToNot(BeNil())
+				Expect(writeResult.SpaceOwner.OpaqueId).To(Equal(user.Id.OpaqueId))
+
+				writeResult, err = fs.CreateDir(ctx, targetRef)
 				Expect(err).ToNot(HaveOccurred())
+				Expect(writeResult).ToNot(BeNil())
+				Expect(writeResult.SpaceOwner).ToNot(BeNil())
+				Expect(writeResult.SpaceOwner.OpaqueId).To(Equal(user.Id.OpaqueId))
 
 				mvRes, err := serviceClient.Move(ctx, &storagep.MoveRequest{Source: sourceRef, Destination: dstRef})
 				Expect(err).ToNot(HaveOccurred())

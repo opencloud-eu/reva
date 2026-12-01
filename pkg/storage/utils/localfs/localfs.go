@@ -34,15 +34,15 @@ import (
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/mime"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/acl"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/chunking"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/grants"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/templates"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/mime"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/acl"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/chunking"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/grants"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/templates"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
 )
 
@@ -575,15 +575,15 @@ func (fs *localfs) CreateStorageSpace(ctx context.Context, req *provider.CreateS
 	return nil, errtypes.NotSupported("unimplemented: CreateStorageSpace")
 }
 
-func (fs *localfs) SetArbitraryMetadata(ctx context.Context, ref *provider.Reference, md *provider.ArbitraryMetadata) error {
+func (fs *localfs) SetArbitraryMetadata(ctx context.Context, ref *provider.Reference, md *provider.ArbitraryMetadata) (*storage.MetadataResult, error) {
 
 	np, err := fs.resolve(ctx, ref)
 	if err != nil {
-		return errors.Wrap(err, "localfs: error resolving ref")
+		return nil, errors.Wrap(err, "localfs: error resolving ref")
 	}
 
 	if fs.isShareFolderRoot(ctx, np) {
-		return errtypes.PermissionDenied("localfs: cannot set metadata for the virtual share folder")
+		return nil, errtypes.PermissionDenied("localfs: cannot set metadata for the virtual share folder")
 	}
 
 	if fs.isShareFolderChild(ctx, np) {
@@ -595,9 +595,9 @@ func (fs *localfs) SetArbitraryMetadata(ctx context.Context, ref *provider.Refer
 	fi, err := os.Stat(np)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return errtypes.NotFound(fs.unwrap(ctx, np))
+			return nil, errtypes.NotFound(fs.unwrap(ctx, np))
 		}
-		return errors.Wrap(err, "localfs: error stating "+np)
+		return nil, errors.Wrap(err, "localfs: error stating "+np)
 	}
 
 	if md.Metadata != nil {
@@ -605,10 +605,10 @@ func (fs *localfs) SetArbitraryMetadata(ctx context.Context, ref *provider.Refer
 			if mtime, err := parseMTime(val); err == nil {
 				// updating mtime also updates atime
 				if err := os.Chtimes(np, mtime, mtime); err != nil {
-					return errors.Wrap(err, "could not set mtime")
+					return nil, errors.Wrap(err, "could not set mtime")
 				}
 			} else {
-				return errors.Wrap(err, "could not parse mtime")
+				return nil, errors.Wrap(err, "could not parse mtime")
 			}
 			delete(md.Metadata, "mtime")
 		}
@@ -618,7 +618,7 @@ func (fs *localfs) SetArbitraryMetadata(ctx context.Context, ref *provider.Refer
 			if etag != md.Metadata["etag"] {
 				err = fs.addToMetadataDB(ctx, np, "etag", etag)
 				if err != nil {
-					return errors.Wrap(err, "localfs: error adding entry to DB")
+					return nil, errors.Wrap(err, "localfs: error adding entry to DB")
 				}
 			}
 			delete(md.Metadata, "etag")
@@ -627,15 +627,15 @@ func (fs *localfs) SetArbitraryMetadata(ctx context.Context, ref *provider.Refer
 		if _, ok := md.Metadata["favorite"]; ok {
 			u, err := getUser(ctx)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if uid := u.GetId(); uid != nil {
 				usr := fmt.Sprintf("u:%s@%s", uid.GetOpaqueId(), uid.GetIdp())
 				if err = fs.addToFavoritesDB(ctx, np, usr); err != nil {
-					return errors.Wrap(err, "localfs: error adding entry to DB")
+					return nil, errors.Wrap(err, "localfs: error adding entry to DB")
 				}
 			} else {
-				return errors.Wrap(errtypes.UserRequired("userrequired"), "user has no id")
+				return nil, errors.Wrap(errtypes.UserRequired("userrequired"), "user has no id")
 			}
 			delete(md.Metadata, "favorite")
 		}
@@ -644,11 +644,11 @@ func (fs *localfs) SetArbitraryMetadata(ctx context.Context, ref *provider.Refer
 	for k, v := range md.Metadata {
 		err = fs.addToMetadataDB(ctx, np, k, v)
 		if err != nil {
-			return errors.Wrap(err, "localfs: error adding entry to DB")
+			return nil, errors.Wrap(err, "localfs: error adding entry to DB")
 		}
 	}
 
-	return fs.propagate(ctx, np)
+	return nil, fs.propagate(ctx, np)
 }
 
 func parseMTime(v string) (t time.Time, err error) {
@@ -662,15 +662,15 @@ func parseMTime(v string) (t time.Time, err error) {
 	return time.Unix(sec, nsec), err
 }
 
-func (fs *localfs) UnsetArbitraryMetadata(ctx context.Context, ref *provider.Reference, keys []string) error {
+func (fs *localfs) UnsetArbitraryMetadata(ctx context.Context, ref *provider.Reference, keys []string) (*storage.MetadataResult, error) {
 
 	np, err := fs.resolve(ctx, ref)
 	if err != nil {
-		return errors.Wrap(err, "localfs: error resolving ref")
+		return nil, errors.Wrap(err, "localfs: error resolving ref")
 	}
 
 	if fs.isShareFolderRoot(ctx, np) {
-		return errtypes.PermissionDenied("localfs: cannot set metadata for the virtual share folder")
+		return nil, errtypes.PermissionDenied("localfs: cannot set metadata for the virtual share folder")
 	}
 
 	if fs.isShareFolderChild(ctx, np) {
@@ -682,9 +682,9 @@ func (fs *localfs) UnsetArbitraryMetadata(ctx context.Context, ref *provider.Ref
 	_, err = os.Stat(np)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return errtypes.NotFound(fs.unwrap(ctx, np))
+			return nil, errtypes.NotFound(fs.unwrap(ctx, np))
 		}
-		return errors.Wrap(err, "localfs: error stating "+np)
+		return nil, errors.Wrap(err, "localfs: error stating "+np)
 	}
 
 	for _, k := range keys {
@@ -692,29 +692,29 @@ func (fs *localfs) UnsetArbitraryMetadata(ctx context.Context, ref *provider.Ref
 		case "favorite":
 			u, err := getUser(ctx)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if uid := u.GetId(); uid != nil {
 				usr := fmt.Sprintf("u:%s@%s", uid.GetOpaqueId(), uid.GetIdp())
 				if err = fs.removeFromFavoritesDB(ctx, np, usr); err != nil {
-					return errors.Wrap(err, "localfs: error removing entry from DB")
+					return nil, errors.Wrap(err, "localfs: error removing entry from DB")
 				}
 			} else {
-				return errors.Wrap(errtypes.UserRequired("userrequired"), "user has no id")
+				return nil, errors.Wrap(errtypes.UserRequired("userrequired"), "user has no id")
 			}
 		case "etag":
-			return errors.Wrap(errtypes.NotSupported("unsetting etag not supported"), "could not unset metadata")
+			return nil, errors.Wrap(errtypes.NotSupported("unsetting etag not supported"), "could not unset metadata")
 		case "mtime":
-			return errors.Wrap(errtypes.NotSupported("unsetting mtime not supported"), "could not unset metadata")
+			return nil, errors.Wrap(errtypes.NotSupported("unsetting mtime not supported"), "could not unset metadata")
 		default:
 			err = fs.removeFromMetadataDB(ctx, np, k)
 			if err != nil {
-				return errors.Wrap(err, "localfs: error adding entry to DB")
+				return nil, errors.Wrap(err, "localfs: error adding entry to DB")
 			}
 		}
 	}
 
-	return fs.propagate(ctx, np)
+	return nil, fs.propagate(ctx, np)
 }
 
 // GetLock returns an existing lock on the given reference
@@ -731,8 +731,8 @@ func (fs *localfs) RemoveLabel(ctx context.Context, ref *provider.Reference, use
 }
 
 // SetLock puts a lock on the given reference
-func (fs *localfs) SetLock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) error {
-	return errtypes.NotSupported("unimplemented")
+func (fs *localfs) SetLock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) (*storage.SetLockResult, error) {
+	return nil, errtypes.NotSupported("unimplemented")
 }
 
 // RefreshLock refreshes an existing lock on the given reference
@@ -741,8 +741,8 @@ func (fs *localfs) RefreshLock(ctx context.Context, ref *provider.Reference, loc
 }
 
 // Unlock removes an existing lock from the given reference
-func (fs *localfs) Unlock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) error {
-	return errtypes.NotSupported("unimplemented")
+func (fs *localfs) Unlock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) (*storage.UnlockResult, error) {
+	return nil, errtypes.NotSupported("unimplemented")
 }
 
 func (fs *localfs) GetHome(ctx context.Context) (string, error) {
@@ -790,45 +790,48 @@ func (fs *localfs) createHomeInternal(ctx context.Context, fn string) error {
 	return nil
 }
 
-func (fs *localfs) CreateDir(ctx context.Context, ref *provider.Reference) error {
+func (fs *localfs) CreateDir(ctx context.Context, ref *provider.Reference) (*storage.CreateDirResult, error) {
 
 	fn, err := fs.resolve(ctx, ref)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
 	if fs.isShareFolder(ctx, fn) {
-		return errtypes.PermissionDenied("localfs: cannot create folder under the share folder")
+		return nil, errtypes.PermissionDenied("localfs: cannot create folder under the share folder")
 	}
 
 	fn = fs.wrap(ctx, fn)
 	if _, err := os.Stat(fn); err == nil {
-		return errtypes.AlreadyExists(fn)
+		return nil, errtypes.AlreadyExists(fn)
 	}
 	err = os.Mkdir(fn, 0700)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return errtypes.PreconditionFailed(fn)
+			return nil, errtypes.PreconditionFailed(fn)
 		}
-		return errors.Wrap(err, "localfs: error creating dir "+fn)
+		return nil, errors.Wrap(err, "localfs: error creating dir "+fn)
 	}
 
-	return fs.propagate(ctx, path.Dir(fn))
+	if err := fs.propagate(ctx, path.Dir(fn)); err != nil {
+		return nil, err
+	}
+	return &storage.CreateDirResult{}, nil
 }
 
 // TouchFile as defined in the storage.FS interface
-func (fs *localfs) TouchFile(ctx context.Context, ref *provider.Reference, _ bool, _ string) error {
-	return fmt.Errorf("unimplemented: TouchFile")
+func (fs *localfs) TouchFile(ctx context.Context, ref *provider.Reference, _ bool, _ string) (*storage.TouchFileResult, error) {
+	return nil, fmt.Errorf("unimplemented: TouchFile")
 }
 
-func (fs *localfs) Delete(ctx context.Context, ref *provider.Reference) error {
+func (fs *localfs) Delete(ctx context.Context, ref *provider.Reference) (*storage.DeleteResult, error) {
 	fn, err := fs.resolve(ctx, ref)
 	if err != nil {
-		return errors.Wrap(err, "localfs: error resolving ref")
+		return nil, errors.Wrap(err, "localfs: error resolving ref")
 	}
 
 	if fs.isShareFolderRoot(ctx, fn) {
-		return errtypes.PermissionDenied("localfs: cannot delete the virtual share folder")
+		return nil, errtypes.PermissionDenied("localfs: cannot delete the virtual share folder")
 	}
 
 	var fp string
@@ -841,22 +844,25 @@ func (fs *localfs) Delete(ctx context.Context, ref *provider.Reference) error {
 	_, err = os.Stat(fp)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return errtypes.NotFound(fn)
+			return nil, errtypes.NotFound(fn)
 		}
-		return errors.Wrap(err, "localfs: error stating "+fp)
+		return nil, errors.Wrap(err, "localfs: error stating "+fp)
 	}
 
 	key := fmt.Sprintf("%s.d%d", path.Base(fn), time.Now().UnixNano()/int64(time.Millisecond))
 	if err := os.Rename(fp, fs.wrapRecycleBin(ctx, key)); err != nil {
-		return errors.Wrap(err, "localfs: could not delete item")
+		return nil, errors.Wrap(err, "localfs: could not delete item")
 	}
 
 	err = fs.addToRecycledDB(ctx, key, fn)
 	if err != nil {
-		return errors.Wrap(err, "localfs: error adding entry to DB")
+		return nil, errors.Wrap(err, "localfs: error adding entry to DB")
 	}
 
-	return fs.propagate(ctx, path.Dir(fp))
+	if err := fs.propagate(ctx, path.Dir(fp)); err != nil {
+		return nil, err
+	}
+	return &storage.DeleteResult{}, nil
 }
 
 func (fs *localfs) Move(ctx context.Context, oldRef, newRef *provider.Reference) (*storage.MoveResult, error) {
@@ -892,7 +898,7 @@ func (fs *localfs) Move(ctx context.Context, oldRef, newRef *provider.Reference)
 		return nil, err
 	}
 
-	return nil, nil
+	return &storage.MoveResult{}, nil
 }
 
 func (fs *localfs) moveReferences(ctx context.Context, oldName, newName string) error {
@@ -1183,14 +1189,14 @@ func (fs *localfs) DownloadRevision(ctx context.Context, ref *provider.Reference
 	return ri, r, nil
 }
 
-func (fs *localfs) RestoreRevision(ctx context.Context, ref *provider.Reference, revisionKey string) error {
+func (fs *localfs) RestoreRevision(ctx context.Context, ref *provider.Reference, revisionKey string) (*storage.RestoreRevisionResult, error) {
 	np, err := fs.resolve(ctx, ref)
 	if err != nil {
-		return errors.Wrap(err, "localfs: error resolving ref")
+		return nil, errors.Wrap(err, "localfs: error resolving ref")
 	}
 
 	if fs.isShareFolder(ctx, np) {
-		return errtypes.PermissionDenied("localfs: cannot restore revisions under the virtual share folder")
+		return nil, errtypes.PermissionDenied("localfs: cannot restore revisions under the virtual share folder")
 	}
 
 	versionsDir := fs.wrapVersions(ctx, np)
@@ -1201,24 +1207,27 @@ func (fs *localfs) RestoreRevision(ctx context.Context, ref *provider.Reference,
 	vs, err := os.Stat(vp)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return errtypes.NotFound(revisionKey)
+			return nil, errtypes.NotFound(revisionKey)
 		}
-		return errors.Wrap(err, "localfs: error stating "+vp)
+		return nil, errors.Wrap(err, "localfs: error stating "+vp)
 	}
 
 	if !vs.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", vp)
+		return nil, fmt.Errorf("%s is not a regular file", vp)
 	}
 
 	if err := fs.archiveRevision(ctx, np); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := os.Rename(vp, np); err != nil {
-		return errors.Wrap(err, "localfs: error renaming from "+vp+" to "+np)
+		return nil, errors.Wrap(err, "localfs: error renaming from "+vp+" to "+np)
 	}
 
-	return fs.propagate(ctx, np)
+	if err := fs.propagate(ctx, np); err != nil {
+		return nil, err
+	}
+	return &storage.RestoreRevisionResult{}, nil
 }
 
 func (fs *localfs) PurgeRecycleItem(ctx context.Context, ref *provider.Reference, key, relativePath string) error {
@@ -1290,16 +1299,16 @@ func (fs *localfs) ListRecycle(ctx context.Context, ref *provider.Reference, key
 	return items, nil
 }
 
-func (fs *localfs) RestoreRecycleItem(ctx context.Context, ref *provider.Reference, key, relativePath string, restoreRef *provider.Reference) error {
+func (fs *localfs) RestoreRecycleItem(ctx context.Context, ref *provider.Reference, key, relativePath string, restoreRef *provider.Reference) (*storage.RestoreRecycleItemResult, error) {
 
 	suffix := path.Ext(key)
 	if len(suffix) == 0 || !strings.HasPrefix(suffix, ".d") {
-		return errors.New("localfs: invalid trash item suffix")
+		return nil, errors.New("localfs: invalid trash item suffix")
 	}
 
 	filePath, err := fs.getRecycledEntry(ctx, key)
 	if err != nil {
-		return errors.Wrap(err, "localfs: invalid key")
+		return nil, errors.Wrap(err, "localfs: invalid key")
 	}
 
 	var localRestorePath string
@@ -1313,27 +1322,30 @@ func (fs *localfs) RestoreRecycleItem(ctx context.Context, ref *provider.Referen
 	}
 
 	if _, err = os.Stat(localRestorePath); err == nil {
-		return errors.New("localfs: can't restore - file already exists at original path")
+		return nil, errors.New("localfs: can't restore - file already exists at original path")
 	}
 
 	rp := fs.wrapRecycleBin(ctx, key)
 	if _, err = os.Stat(rp); err != nil {
 		if os.IsNotExist(err) {
-			return errtypes.NotFound(key)
+			return nil, errtypes.NotFound(key)
 		}
-		return errors.Wrap(err, "localfs: error stating "+rp)
+		return nil, errors.Wrap(err, "localfs: error stating "+rp)
 	}
 
 	if err := os.Rename(rp, localRestorePath); err != nil {
-		return errors.Wrap(err, "ocfs: could not restore item")
+		return nil, errors.Wrap(err, "ocfs: could not restore item")
 	}
 
 	err = fs.removeFromRecycledDB(ctx, key)
 	if err != nil {
-		return errors.Wrap(err, "localfs: error adding entry to DB")
+		return nil, errors.Wrap(err, "localfs: error adding entry to DB")
 	}
 
-	return fs.propagate(ctx, localRestorePath)
+	if err := fs.propagate(ctx, localRestorePath); err != nil {
+		return nil, err
+	}
+	return &storage.RestoreRecycleItemResult{}, nil
 }
 
 func (fs *localfs) ListStorageSpaces(ctx context.Context, filter []*provider.ListStorageSpacesRequest_Filter, unrestricted bool) ([]*provider.StorageSpace, error) {
@@ -1346,8 +1358,8 @@ func (fs *localfs) UpdateStorageSpace(ctx context.Context, req *provider.UpdateS
 }
 
 // DeleteStorageSpace deletes a storage space
-func (fs *localfs) DeleteStorageSpace(ctx context.Context, req *provider.DeleteStorageSpaceRequest) error {
-	return errtypes.NotSupported("delete storage space")
+func (fs *localfs) DeleteStorageSpace(ctx context.Context, req *provider.DeleteStorageSpaceRequest) (*storage.DeleteStorageSpaceResult, error) {
+	return nil, errtypes.NotSupported("delete storage space")
 }
 
 func (fs *localfs) propagate(ctx context.Context, leafPath string) error {

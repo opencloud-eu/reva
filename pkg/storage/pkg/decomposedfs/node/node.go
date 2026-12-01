@@ -38,18 +38,19 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	"github.com/google/uuid"
-	"github.com/opencloud-eu/reva/v2/internal/grpc/services/storageprovider"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/mime"
-	"github.com/opencloud-eu/reva/v2/pkg/rhttp/datatx/metrics"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/internal/goroutinelock"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata/prefixes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/ace"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/grants"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/internal/grpc/services/storageprovider"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/mime"
+	"github.com/opencloud-eu/reva/v3/pkg/rhttp/datatx/metrics"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/internal/goroutinelock"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/ace"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/grants"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
@@ -57,8 +58,12 @@ import (
 
 var tracer trace.Tracer
 
+// ErrMissingParentID is returned when a node exists on disk but has no parent id,
+// which means its metadata is gone and the node can no longer be resolved.
+var ErrMissingParentID = errtypes.InternalError("Missing parent ID on node")
+
 func init() {
-	tracer = otel.Tracer("github.com/opencloud-eu/reva/v2/pkg/storage/utils/decomposedfs/node")
+	tracer = otel.Tracer("github.com/opencloud-eu/reva/v3/pkg/storage/utils/decomposedfs/node")
 }
 
 // Define keys and values used in the node metadata
@@ -142,10 +147,34 @@ type Tree interface {
 	ResolveSpaceIDIndexEntry(spaceID string) (string, error)
 
 	CreateRevision(ctx context.Context, n *Node, version string) (string, error)
-	ListRevisions(ctx context.Context, ref *provider.Reference) ([]*provider.FileVersion, error)
-	DownloadRevision(ctx context.Context, ref *provider.Reference, revisionKey string, openReaderFunc func(md *provider.ResourceInfo) bool) (*provider.ResourceInfo, io.ReadCloser, error)
+	// ListRevisions and DownloadRevision check no permissions: Decomposedfs checks them for the
+	// requests of users, and the revision cleanup (see package revisioncleanup) lists
+	// revisions on behalf of the system, e.g. in async postprocessing, where the context has
+	// no user with suitable permissions.
+	ListRevisions(ctx context.Context, n *Node) ([]*provider.FileVersion, error)
+	// DownloadRevision gets the permissions of the user on n in rp, for the resource info.
+	DownloadRevision(ctx context.Context, n *Node, revisionKey string, rp *provider.ResourcePermissions, openReaderFunc func(md *provider.ResourceInfo) bool) (*provider.ResourceInfo, io.ReadCloser, error)
 
 	Propagate(ctx context.Context, node *Node, sizeDiff int64) (err error)
+}
+
+// ValidateRevisionKey makes sure that revisionKey denotes a revision of n.
+//
+// Callers that turn a full revision key into a version for Node.DeleteRevisionUnchecked, like
+// revisioncleanup.PurgeRevisionUnchecked, use it to guard against keys that would hit something
+// else, as Node.DeleteRevisionUnchecked does not check permissions:
+//   - a key of another node, which would delete that node's revision
+//   - the bare '<nodeid>.REV.' prefix, or the node id itself: they would turn into an
+//     empty version, for which Node.DeleteRevisionUnchecked deletes the node's *current* revision,
+//     i.e. reverts the node to its latest revision or purges the node if there is none
+//   - path separators, as the key is turned into a file path
+func ValidateRevisionKey(n *Node, revisionKey string) error {
+	if !strings.HasPrefix(revisionKey, n.ID+RevisionIDDelimiter) ||
+		len(revisionKey) == len(n.ID+RevisionIDDelimiter) ||
+		strings.ContainsAny(revisionKey, `/\`) {
+		return errtypes.BadRequest(fmt.Sprintf("invalid revision key %q for node %q", revisionKey, n.ID))
+	}
+	return nil
 }
 
 // PathLookup defines the interface for the lookup component
@@ -375,6 +404,11 @@ func LockAndReadNode(ctx context.Context, lu PathLookup, spaceID, nodeID, intern
 	ctx, span := tracer.Start(ctx, "LockAndReadNode")
 	defer span.End()
 
+	// validate before the lock file is created from the ids
+	if !IsValidID(spaceID) || !IsValidID(nodeID) {
+		return nil, nil, errtypes.NotFound(nodeID)
+	}
+
 	_, subspan := tracer.Start(ctx, "MetadataBackend.Lock")
 	bn := NewBaseNode(spaceID, nodeID, lu)
 	unlock, err := lu.MetadataBackend().Lock(bn)
@@ -400,6 +434,14 @@ func LockAndReadNode(ctx context.Context, lu PathLookup, spaceID, nodeID, intern
 	}, nil
 }
 
+// IsValidID returns false for ids that cannot be turned into a path below the
+// space root: ids containing a path separator, a NUL byte or "..". Ids are
+// opaque but come from the client, e.g. as the parent of a new file, and the
+// revision suffix after RevisionIDDelimiter is appended to the node path as is.
+func IsValidID(id string) bool {
+	return !strings.ContainsAny(id, "/\x00") && !strings.Contains(id, "..")
+}
+
 // ReadNode creates a new instance from an id and checks if it exists
 func ReadNode(ctx context.Context, lu PathLookup, spaceID, nodeID, internalPath string, canListDisabledSpace bool, spaceRoot *Node, skipParentCheck bool) (*Node, error) {
 	return readNode(ctx, lu, spaceID, nodeID, internalPath, canListDisabledSpace, spaceRoot, skipParentCheck, false)
@@ -412,6 +454,13 @@ func readNode(ctx context.Context, lu PathLookup, spaceID, nodeID, internalPath 
 	ctx, span := tracer.Start(ctx, "ReadNode")
 	defer span.End()
 	var err error
+
+	// the ids become path segments below the space root, a separator in them
+	// would make the path leave the node directory while the permissions are
+	// checked on the node named before the revision delimiter
+	if !IsValidID(spaceID) || !IsValidID(nodeID) {
+		return nil, errtypes.NotFound(nodeID)
+	}
 
 	if spaceRoot == nil {
 		// read space root
@@ -524,7 +573,7 @@ func readNode(ctx context.Context, lu PathLookup, spaceID, nodeID, internalPath 
 		if _, ok := lu.MetadataBackend().(metadata.MessagePackBackend); ok {
 			appctx.GetLogger(ctx).Error().Str("path", n.InternalPath()).Str("nodeid", n.ID).Interface("attrs", attrs).Bytes("messagepack", d).Msg("missing parent id")
 		}
-		return nil, errtypes.InternalError("Missing parent ID on node")
+		return nil, ErrMissingParentID
 	}
 
 	if n.Type(ctx) == provider.ResourceType_RESOURCE_TYPE_FILE {
@@ -952,8 +1001,8 @@ func (n *Node) AsResourceInfo(ctx context.Context, rp *provider.ResourcePermissi
 
 	// share indicator
 	if _, ok := fieldMaskKeysMap["share-types"]; returnAllFields || ok {
-		granteeTypes := n.getGranteeTypes(ctx)
-		if len(granteeTypes) > 0 {
+		granteeTypes, hasGuestShares := n.getGranteeTypes(ctx)
+		if len(granteeTypes) > 0 || hasGuestShares {
 			// TODO add optional property to CS3 ResourceInfo to transport grants?
 			var s strings.Builder
 			first := true
@@ -964,6 +1013,12 @@ func (n *Node) AsResourceInfo(ctx context.Context, rp *provider.ResourcePermissi
 					first = false
 				}
 				s.WriteString(strconv.Itoa(int(t)))
+			}
+			if hasGuestShares {
+				if !first {
+					s.WriteString(",")
+				}
+				s.WriteString(strconv.Itoa(int(conversions.ShareTypeEmail)))
 			}
 			ri.Opaque = utils.AppendPlainToOpaque(ri.Opaque, "share-types", s.String())
 		}
@@ -1369,17 +1424,25 @@ func (n *Node) ListGrants(ctx context.Context) ([]*provider.Grant, error) {
 	return grants, nil
 }
 
-func (n *Node) getGranteeTypes(ctx context.Context) []provider.GranteeType {
+// getGranteeTypes returns the grantee types of the node's grants. The second
+// return value reports whether the node has guest shares, which are stored as
+// user grants with a mail ACE prefix.
+func (n *Node) getGranteeTypes(ctx context.Context) ([]provider.GranteeType, bool) {
 	types := []provider.GranteeType{}
+	hasGuestShares := false
 	if g, err := n.ListGrantees(ctx); err == nil {
 		hasUserShares, hasGroupShares := false, false
 		for i := range g {
 			switch {
-			case !hasUserShares && (strings.HasPrefix(g[i], prefixes.GrantUserAcePrefix) || strings.HasPrefix(g[i], prefixes.GrantMailAcePrefix)):
+			case !hasGuestShares && strings.HasPrefix(g[i], prefixes.GrantMailAcePrefix):
+				hasGuestShares = true
+			case !hasUserShares && strings.HasPrefix(g[i], prefixes.GrantUserAcePrefix):
 				hasUserShares = true
 			case !hasGroupShares && strings.HasPrefix(g[i], prefixes.GrantGroupAcePrefix):
 				hasGroupShares = true
-			case hasUserShares && hasGroupShares:
+			}
+
+			if hasUserShares && hasGroupShares && hasGuestShares {
 				break
 			}
 		}
@@ -1390,7 +1453,7 @@ func (n *Node) getGranteeTypes(ctx context.Context) []provider.GranteeType {
 			types = append(types, provider.GranteeType_GRANTEE_TYPE_GROUP)
 		}
 	}
-	return types
+	return types, hasGuestShares
 }
 
 // ancestorGrants returns the active grants on the node and all its ancestors. The grants on the
@@ -1648,23 +1711,25 @@ func (n *Node) RevertUpload(ctx context.Context, versionID string) error {
 	return nil
 }
 
-// DeleteRevision deletes a revision of the node and returns the blob id of the
+// DeleteRevisionUnchecked deletes a revision of the node and returns the blob id of the
 // deleted revision, so that the caller can delete the blob. If versionID is
 // empty the node's current revision is deleted: the latest stored revision is
 // restored onto the node (or the node is purged when there is none) and the
 // processing flag is removed, unstalling the node. No blob is returned in that
 // case.
-func (n *Node) DeleteRevision(ctx context.Context, versionID string) (string, error) {
+//
+// It checks no permissions, Decomposedfs.DeleteRevision is the variant that does.
+func (n *Node) DeleteRevisionUnchecked(ctx context.Context, versionID string) (string, error) {
 	if versionID != "" {
 		return n.deleteRevision(ctx, n.ID+RevisionIDDelimiter+versionID)
 	}
 
-	revisionPath, err := n.getLatestRevision(ctx)
+	reverted, err := n.RevertLatestRevision(ctx)
 	if err != nil {
 		return "", err
 	}
 
-	if revisionPath == "" {
+	if !reverted {
 		// there is no revision - delete the node
 		unlock, err := n.lu.MetadataBackend().Lock(n)
 		if err != nil {
@@ -1678,11 +1743,6 @@ func (n *Node) DeleteRevision(ctx context.Context, versionID string) (string, er
 			return "", err
 		}
 		return "", nil
-	}
-
-	latestID := strings.TrimPrefix(revisionPath, n.lu.VersionPath(n.SpaceID, n.ID, ""))
-	if err := n.RevertUpload(ctx, latestID); err != nil {
-		return "", err
 	}
 
 	// we just deleted the current revision - remove processing flag if set
@@ -1733,6 +1793,82 @@ func (n *Node) deleteRevision(ctx context.Context, revisionID string) (string, e
 	}
 
 	return blobID, nil
+}
+
+// PurgeOnRestoreAttr marks a revision kept for an upload that created the file and was
+// rolled back while a newer upload was processing: restoring it removes the file.
+var PurgeOnRestoreAttr = prefixes.OcPrefix + "purgeonrestore"
+
+// UploadSnapshotAttr marks a revision PrepareUpload kept with versioning disabled, only so
+// that a rollback can hand the node back to the upload it superseded. It is not a version.
+var UploadSnapshotAttr = prefixes.OcPrefix + "uploadsnapshot"
+
+// KeepAfterRestoreAttr marks the revision a restore created of the content it replaced. Its
+// value is the blob id of the restored content: while the file still has it, the revision
+// cleanup keeps the revision, so that the content the user just replaced can't be lost.
+var KeepAfterRestoreAttr = prefixes.OcPrefix + "keepafterrestore"
+
+// RevisionCreatedAttr records when a revision was created, i.e. when the content it holds was
+// replaced, as the time of the server in RFC 3339 format with nanoseconds (UTC). The name of a
+// revision is the modification time of its content instead, which whoever writes the file can
+// choose (X-OC-Mtime, or the mtime of a change on disk with posix). The revision cleanup orders
+// revisions and measures their age by this attribute, so that nobody can date a revision such
+// that the cleanup deletes other ones. Revisions created before it was introduced don't have it,
+// see revisioncleanup.
+// Write and read it with SetRevisionCreated and RevisionCreated, which decide how the time is
+// stored.
+var RevisionCreatedAttr = prefixes.OcPrefix + "revision.created"
+
+// SetRevisionCreated records t as the time revision was created, see RevisionCreatedAttr.
+func SetRevisionCreated(ctx context.Context, backend metadata.Backend, revision metadata.MetadataNode, t time.Time) error {
+	return backend.Set(ctx, revision, RevisionCreatedAttr, []byte(t.UTC().Format(time.RFC3339Nano)))
+}
+
+// RevisionCreated returns the time revision was created, see RevisionCreatedAttr. It fails for
+// a revision created before that time was recorded.
+func RevisionCreated(ctx context.Context, backend metadata.Backend, revision metadata.MetadataNode) (time.Time, error) {
+	created, err := backend.Get(ctx, revision, RevisionCreatedAttr)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Parse(time.RFC3339Nano, string(created))
+}
+
+// KeptForRollback reports whether a revision exists only for a rollback, rather than as a
+// version (see PurgeOnRestoreAttr and UploadSnapshotAttr).
+func KeptForRollback(ctx context.Context, backend metadata.Backend, revision metadata.MetadataNode) bool {
+	for _, attr := range []string{PurgeOnRestoreAttr, UploadSnapshotAttr} {
+		if _, err := backend.Get(ctx, revision, attr); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// RevertLatestRevision reverts the upload that created the node's latest
+// revision: the revision is restored onto the node and removed. Unlike
+// DeleteRevision it neither purges the node when there is no revision nor
+// touches the processing flag. It returns false if there is no revision to
+// restore.
+func (n *Node) RevertLatestRevision(ctx context.Context) (bool, error) {
+	revisionPath, err := n.getLatestRevision(ctx)
+	if err != nil {
+		return false, err
+	}
+	if revisionPath == "" {
+		return false, nil
+	}
+	return true, n.RevertUpload(ctx, strings.TrimPrefix(revisionPath, n.lu.VersionPath(n.SpaceID, n.ID, "")))
+}
+
+// LatestRevisionKey returns the version key of the node's latest revision, or "" if it has
+// none.
+func (n *Node) LatestRevisionKey(ctx context.Context) (string, error) {
+	revisionPath, err := n.getLatestRevision(ctx)
+	if err != nil || revisionPath == "" {
+		return "", err
+	}
+	return strings.TrimPrefix(revisionPath, n.lu.VersionPath(n.SpaceID, n.ID, "")), nil
 }
 
 func (n *Node) getLatestRevision(ctx context.Context) (string, error) {

@@ -27,15 +27,16 @@ import (
 	rpcv1beta1 "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	storagep "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/google/uuid"
-	"github.com/opencloud-eu/reva/v2/pkg/auth/scope"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/decomposed"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/nextcloud"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/registry"
-	jwt "github.com/opencloud-eu/reva/v2/pkg/token/manager/jwt"
-	"github.com/opencloud-eu/reva/v2/tests/helpers"
+	"github.com/opencloud-eu/reva/v3/pkg/auth/scope"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/decomposed"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/nextcloud"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/registry"
+	jwt "github.com/opencloud-eu/reva/v3/pkg/token/manager/jwt"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/tests/helpers"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -319,7 +320,7 @@ var _ = Describe("storage providers", func() {
 				Permissions: &storagep.ResourcePermissions{
 					Stat:                 true,
 					Move:                 true,
-					Delete:               false,
+					Delete:               true,
 					InitiateFileDownload: true,
 				},
 			}
@@ -334,7 +335,7 @@ var _ = Describe("storage providers", func() {
 			readGrant := listRes.Grants[0]
 			Expect(readGrant.Permissions.Stat).To(BeTrue())
 			Expect(readGrant.Permissions.Move).To(BeTrue())
-			Expect(readGrant.Permissions.Delete).To(BeFalse())
+			Expect(readGrant.Permissions.Delete).To(BeTrue())
 			Expect(readGrant.Permissions.InitiateFileDownload).To(BeTrue())
 
 			By("updating the grant")
@@ -368,7 +369,12 @@ var _ = Describe("storage providers", func() {
 	assertUploads := func(provider string) {
 		It("returns upload URLs for simple and tus", func() {
 			fileRef := ref(provider, filePath)
-			res, err := providerClient.InitiateFileUpload(ctx, &storagep.InitiateFileUploadRequest{Ref: fileRef})
+			// a fixed mtime, so the nextcloud mock's exact-body matching can match the
+			// TouchFile the coordinator makes
+			res, err := providerClient.InitiateFileUpload(ctx, &storagep.InitiateFileUploadRequest{
+				Ref:    fileRef,
+				Opaque: utils.AppendPlainToOpaque(nil, "X-OC-Mtime", "1234567890"),
+			})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(res.Status.Code).To(Equal(rpcv1beta1.Code_CODE_OK))
 			Expect(len(res.Protocols)).To(Equal(2))

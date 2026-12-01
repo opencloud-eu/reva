@@ -16,6 +16,11 @@
 // granted to it by virtue of its status as an Intergovernmental Organization
 // or submit itself to any jurisdiction.
 
+// Package posix implements the "posix" storage driver, which keeps a regular,
+// browsable directory tree on disk and picks up changes made to it directly.
+// It reuses the decomposedfs core with its own lookup, tree, trashbin and blobstore
+// and wraps the result, see pkg/storage/pkg/decomposedfs/README.md for how it
+// builds itself and how it delegates to and overrides the shared code.
 package posix
 
 import (
@@ -28,30 +33,29 @@ import (
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/rs/zerolog"
-	tusd "github.com/tus/tusd/v2/pkg/handler"
 
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/events"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/cache"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/blobstore"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/idcache"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/lookup"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/options"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/timemanager"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/trashbin"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/tree"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/aspects"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata/prefixes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/permissions"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/upload"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/usermapper"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/middleware"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/events"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/cache"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/idcache"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/lookup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/options"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/timemanager"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/trashbin"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/tree"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/aspects"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/revisioncleanup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/usermapper"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/middleware"
 	"github.com/pkg/errors"
 )
 
@@ -64,13 +68,31 @@ type posixFS struct {
 
 	tree *tree.Tree
 	um   usermapper.Mapper
+	// the inner Decomposedfs, for the on-demand revision cleanup: storage.FS is the
+	// middleware wrapping it, which doesn't pass optional interfaces through
+	revisions revisioncleanup.OnDemand
+	// resolves Request.FSPath for the on-demand revision cleanup
+	fsPaths fsPathResolver
 }
+
+type fsPathResolver interface {
+	SpacePathFromFSPath(ctx context.Context, p string) (string, string, error)
+}
+
+var _ fsPathResolver = (*lookup.Lookup)(nil)
+
+var _ revisioncleanup.OnDemand = (*posixFS)(nil)
 
 // New returns an implementation to of the storage.FS interface that talk to
 // a local filesystem.
 func NewDefault(m map[string]interface{}, stream events.Stream, log *zerolog.Logger) (storage.FS, error) {
 	o, err := options.New(m)
 	if err != nil {
+		return nil, err
+	}
+
+	// Check this before connecting, otherwise a non-nats store keeps us retrying for minutes
+	if err := checkIDCacheStore(o); err != nil {
 		return nil, err
 	}
 
@@ -99,9 +121,16 @@ func NewDefault(m map[string]interface{}, stream events.Stream, log *zerolog.Log
 	return New(o, stream, c, historyCache, log)
 }
 
-func New(o *options.Options, stream events.Stream, cache, historyCache *idcache.IDCache, log *zerolog.Logger) (storage.FS, error) {
+func checkIDCacheStore(o *options.Options) error {
 	if o.IDCache.Store != "nats-js-kv" {
-		return nil, fmt.Errorf("the posix driver requires a nats-js-kv cache")
+		return fmt.Errorf("the posix driver requires a nats-js-kv id cache, got '%s'", o.IDCache.Store)
+	}
+	return nil
+}
+
+func New(o *options.Options, stream events.Stream, cache, historyCache *idcache.IDCache, log *zerolog.Logger) (storage.FS, error) {
+	if err := checkIDCacheStore(o); err != nil {
+		return nil, err
 	}
 	if o.FileMetadataCache.Store == "noop" {
 		return nil, fmt.Errorf("the posix driver requires a file metadata cache")
@@ -130,11 +159,6 @@ func New(o *options.Options, stream events.Stream, cache, historyCache *idcache.
 
 	var lu *lookup.Lookup
 	switch o.MetadataBackend {
-	case "xattrs":
-		lu, err = lookup.New(metadata.NewXattrsBackend(o.FileMetadataCache), um, o, &timemanager.Manager{}, cache, historyCache, log)
-		if err != nil {
-			return nil, err
-		}
 	case "hybrid":
 		lu, err = lookup.New(metadata.NewHybridBackend(1024, // start offloading grants after 1KB
 			func(n metadata.MetadataNode) string {
@@ -150,7 +174,7 @@ func New(o *options.Options, stream events.Stream, cache, historyCache *idcache.
 			return nil, err
 		}
 	default:
-		return nil, fmt.Errorf("unknown metadata backend %s, only 'xattrs' or 'hybrid' (default) supported", o.MetadataBackend)
+		return nil, fmt.Errorf("unknown metadata backend %s, only 'hybrid' (default) supported", o.MetadataBackend)
 	}
 
 	permissionsSelector, err := pool.PermissionsSelector(o.PermissionsSVC, pool.WithTLSMode(o.PermTLSMode))
@@ -179,17 +203,20 @@ func New(o *options.Options, stream events.Stream, cache, historyCache *idcache.
 	}
 
 	aspects := aspects.Aspects{
-		Lookup:            lu,
-		Tree:              tp,
-		Permissions:       p,
-		EventStream:       stream,
-		UserMapper:        um,
-		DisableVersioning: o.DisableVersioning,
-		Trashbin:          trashbin,
+		Lookup:      lu,
+		Tree:        tp,
+		Permissions: p,
+		EventStream: stream,
+		UserMapper:  um,
+		Trashbin:    trashbin,
+		// the tree already created the revision cleanup for its own use in assimilation
+		RevisionsCleanup: tp.RevisionsCleanup(),
 	}
 
 	dfs, err := decomposedfs.New(&o.Options, aspects, log)
 	if err != nil {
+		// the tree already started the revision cleanup, stop its workers again
+		_ = tp.RevisionsCleanup().Shutdown(context.Background())
 		return nil, err
 	}
 
@@ -228,6 +255,10 @@ func New(o *options.Options, stream events.Stream, cache, historyCache *idcache.
 
 	mw := middleware.NewFS(dfs, hooks...)
 	fs.FS = mw
+	if onDemand, ok := dfs.(revisioncleanup.OnDemand); ok {
+		fs.revisions = onDemand
+	}
+	fs.fsPaths = lu
 	fs.tree = tp
 	fs.um = um
 
@@ -240,59 +271,55 @@ func (fs *posixFS) WithDisabledSpaces() storage.FS {
 	return &f
 }
 
+// CleanupRevisionsUnchecked cleans up revisions on demand, see revisioncleanup.OnDemand. It goes to
+// the inner Decomposedfs directly, bypassing the middleware, whose space group hooks only switch to
+// the group of the space of a user request: the cleanup switches to the group of each space it
+// cleans up itself, see revisioncleanup.SpaceScoper.
+//
+// A path on disk (Request.FSPath) is resolved here to its space and its path within the space,
+// which the Decomposedfs doesn't know about.
+func (fs *posixFS) CleanupRevisionsUnchecked(ctx context.Context, req revisioncleanup.Request, report func(revisioncleanup.Result)) error {
+	if fs.revisions == nil {
+		return errtypes.NotSupported("on-demand revision cleanup")
+	}
+	if req.DryRun {
+		// a dry run changes nothing on disk, not even the lock files of what it reads
+		ctx = metadata.WithReadOnly(ctx)
+	}
+	if req.FSPath != "" {
+		if err := req.Validate(); err != nil {
+			return err
+		}
+		spaceID, path, err := fs.fsPaths.SpacePathFromFSPath(ctx, req.FSPath)
+		if err != nil {
+			return err
+		}
+		req.SpaceIDs, req.Path, req.FSPath = []string{spaceID}, path, ""
+	}
+	return fs.revisions.CleanupRevisionsUnchecked(ctx, req, report)
+}
+
 // WarmupIDCache allows triggering a posix fs scan and id cache warmup manually.
 func (fs *posixFS) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 	return fs.tree.WarmupIDCache(root, assimilate, onlyDirty)
 }
 
-// ListUploadSessions returns the upload sessions matching the given filter
-func (fs *posixFS) ListUploadSessions(ctx context.Context, filter storage.UploadSessionFilter) ([]storage.UploadSession, error) {
-	return fs.FS.(storage.UploadSessionLister).ListUploadSessions(ctx, filter)
+// PrepareCreatesNode reports whether the wrapped driver's PrepareUpload creates a
+// new file's node.
+func (fs *posixFS) PrepareCreatesNode() bool {
+	nc, ok := fs.FS.(storage.NodeCreator)
+	return ok && nc.PrepareCreatesNode()
 }
 
-// ResolveUpload resolves a finished upload to the resource it produced, read as the upload's
-// executant. It is best effort: if the wrapped storage does not resolve uploads it returns
-// NotSupported rather than panicking, so the tus finalize falls back to no headers.
-func (fs *posixFS) ResolveUpload(ctx context.Context, info tusd.FileInfo) (*provider.ResourceInfo, context.Context, error) {
-	r, ok := fs.FS.(storage.UploadSessionResolver)
-	if !ok {
-		return nil, ctx, errtypes.NotSupported("storage does not resolve upload sessions")
+// HandleUploadFinished passes the end of an upload on to the wrapped driver, see
+// storage.UploadFinishedHandler.
+func (fs *posixFS) HandleUploadFinished(ctx context.Context, ref *provider.Reference, sessionID string, versionCreated bool) {
+	if h, ok := fs.FS.(storage.UploadFinishedHandler); ok {
+		h.HandleUploadFinished(ctx, ref, sessionID, versionCreated)
 	}
-	return r.ResolveUpload(ctx, info)
 }
 
-// UseIn tells the tus upload middleware which extensions it supports.
-func (fs *posixFS) UseIn(composer *tusd.StoreComposer) {
-	fs.FS.(storage.ComposableFS).UseIn(composer)
-}
-
-// NewUpload returns a new tus Upload instance
-func (fs *posixFS) NewUpload(ctx context.Context, info tusd.FileInfo) (upload tusd.Upload, err error) {
-	return fs.FS.(tusd.DataStore).NewUpload(ctx, info)
-}
-
-// NewUpload returns a new tus Upload instance
-func (fs *posixFS) GetUpload(ctx context.Context, id string) (upload tusd.Upload, err error) {
-	return fs.FS.(tusd.DataStore).GetUpload(ctx, id)
-}
-
-// AsTerminatableUpload returns a TerminatableUpload
-// To implement the termination extension as specified in https://tus.io/protocols/resumable-upload.html#termination
-// the storage needs to implement AsTerminatableUpload
-func (fs *posixFS) AsTerminatableUpload(up tusd.Upload) tusd.TerminatableUpload {
-	return up.(*upload.DecomposedFsSession)
-}
-
-// AsLengthDeclarableUpload returns a LengthDeclarableUpload
-// To implement the creation-defer-length extension as specified in https://tus.io/protocols/resumable-upload.html#creation
-// the storage needs to implement AsLengthDeclarableUpload
-func (fs *posixFS) AsLengthDeclarableUpload(up tusd.Upload) tusd.LengthDeclarableUpload {
-	return up.(*upload.DecomposedFsSession)
-}
-
-// AsConcatableUpload returns a ConcatableUpload
-// To implement the concatenation extension as specified in https://tus.io/protocols/resumable-upload.html#concatenation
-// the storage needs to implement AsConcatableUpload
-func (fs *posixFS) AsConcatableUpload(up tusd.Upload) tusd.ConcatableUpload {
-	return up.(*upload.DecomposedFsSession)
+// IsOrphaned reports whether the referenced resource exists but its metadata is unreadable.
+func (fs *posixFS) IsOrphaned(ctx context.Context, ref *provider.Reference) bool {
+	return fs.FS.(storage.OrphanChecker).IsOrphaned(ctx, ref)
 }

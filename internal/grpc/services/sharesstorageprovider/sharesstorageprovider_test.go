@@ -28,13 +28,13 @@ import (
 	collaboration "github.com/cs3org/go-cs3apis/cs3/sharing/collaboration/v1beta1"
 	sprovider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	provider "github.com/opencloud-eu/reva/v2/internal/grpc/services/sharesstorageprovider"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	_ "github.com/opencloud-eu/reva/v2/pkg/share/manager/loader"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
-	cs3mocks "github.com/opencloud-eu/reva/v2/tests/cs3mocks/mocks"
+	provider "github.com/opencloud-eu/reva/v3/internal/grpc/services/sharesstorageprovider"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	_ "github.com/opencloud-eu/reva/v3/pkg/share/manager/loader"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
+	cs3mocks "github.com/opencloud-eu/reva/v3/tests/cs3mocks/mocks"
 	"google.golang.org/grpc"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -680,6 +680,24 @@ var _ = Describe("Sharesstorageprovider", func() {
 							OpaqueId:  BaseShare.Share.Id.OpaqueId,
 						},
 						Path: ".",
+					},
+				}
+				res, err := s.Delete(ctx, req)
+				gatewayClient.AssertNotCalled(GinkgoT(), "Delete", mock.Anything, mock.Anything)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res).ToNot(BeNil())
+				Expect(res.Status.Code).To(Equal(rpc.Code_CODE_OK))
+
+				sharingCollaborationClient.AssertCalled(GinkgoT(), "UpdateReceivedShare", mock.Anything, mock.Anything)
+			})
+
+			It("rejects the share when deleting a share by its mount point", func() {
+				sharingCollaborationClient.On("UpdateReceivedShare", mock.Anything, mock.Anything).Return(
+					&collaboration.UpdateReceivedShareResponse{Status: status.NewOK(ctx)}, nil)
+				req := &sprovider.DeleteRequest{
+					Ref: &sprovider.Reference{
+						ResourceId: ShareJail,
+						Path:       "./share1-shareddir",
 					},
 				}
 				res, err := s.Delete(ctx, req)

@@ -22,6 +22,7 @@ import (
 	"context"
 	"path/filepath"
 	"regexp"
+	"time"
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
@@ -37,19 +38,20 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
-	"github.com/opencloud-eu/reva/v2/internal/grpc/services/usershareprovider"
-	"github.com/opencloud-eu/reva/v2/pkg/conversions"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/permission"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/share"
-	_ "github.com/opencloud-eu/reva/v2/pkg/share/manager/loader"
-	"github.com/opencloud-eu/reva/v2/pkg/share/manager/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/share/mocks"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
-	cs3mocks "github.com/opencloud-eu/reva/v2/tests/cs3mocks/mocks"
+	"github.com/opencloud-eu/reva/v3/internal/grpc/services/usershareprovider"
+	"github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/permission"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/share"
+	_ "github.com/opencloud-eu/reva/v3/pkg/share/manager/loader"
+	"github.com/opencloud-eu/reva/v3/pkg/share/manager/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/share/mocks"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
+	cs3mocks "github.com/opencloud-eu/reva/v3/tests/cs3mocks/mocks"
 )
 
 var _ = Describe("user share provider service", func() {
@@ -147,7 +149,7 @@ var _ = Describe("user share provider service", func() {
 		}
 		manager.On("GetShare", mock.Anything, mock.Anything).Return(getShareResponse, nil)
 
-		rgrpcService := usershareprovider.New(gatewaySelector, manager, []*regexp.Regexp{})
+		rgrpcService := usershareprovider.New(gatewaySelector, manager, []*regexp.Regexp{}, false)
 
 		provider = rgrpcService.(collaborationpb.CollaborationAPIServer)
 		Expect(provider).ToNot(BeNil())
@@ -332,6 +334,40 @@ var _ = Describe("user share provider service", func() {
 				nil,
 			),
 		)
+
+		Context("with audit on", func() {
+			// renaming the mount point of an accepted share sends its state along
+			rename := &collaborationpb.UpdateReceivedShareRequest{
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"state", "mount_point"}},
+				Share: &collaborationpb.ReceivedShare{
+					State:      collaborationpb.ShareState_SHARE_STATE_ACCEPTED,
+					MountPoint: &providerpb.Reference{Path: "renamed"},
+					Share:      &collaborationpb.Share{Id: &collaborationpb.ShareId{OpaqueId: "1"}},
+				},
+			}
+
+			It("adds the state before the update", func() {
+				manager.EXPECT().GetReceivedShare(mock.Anything, mock.Anything).
+					Return(&collaborationpb.ReceivedShare{State: collaborationpb.ShareState_SHARE_STATE_ACCEPTED}, nil)
+				manager.EXPECT().UpdateReceivedShare(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+					Return(&collaborationpb.ReceivedShare{State: collaborationpb.ShareState_SHARE_STATE_ACCEPTED}, nil)
+
+				auditCtx := storagespace.ContextRegisterItemSlot(ctx, &storagespace.ItemSlot{})
+				res, err := provider.UpdateReceivedShare(auditCtx, rename)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(utils.ReadPlainFromOpaque(res.GetOpaque(), "previousstate")).To(Equal("SHARE_STATE_ACCEPTED"))
+			})
+
+			It("looks nothing up with audit off", func() {
+				manager.EXPECT().UpdateReceivedShare(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+					Return(&collaborationpb.ReceivedShare{State: collaborationpb.ShareState_SHARE_STATE_ACCEPTED}, nil)
+
+				res, err := provider.UpdateReceivedShare(ctx, rename)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.GetOpaque()).To(BeNil())
+				manager.AssertNotCalled(GinkgoT(), "GetReceivedShare", mock.Anything, mock.Anything)
+			})
+		})
 	})
 
 	Describe("CreateShare", func() {
@@ -451,7 +487,7 @@ var _ = Describe("user share provider service", func() {
 		})
 		Context("resharing is not allowed", func() {
 			JustBeforeEach(func() {
-				rgrpcService := usershareprovider.New(gatewaySelector, manager, []*regexp.Regexp{})
+				rgrpcService := usershareprovider.New(gatewaySelector, manager, []*regexp.Regexp{}, false)
 
 				provider = rgrpcService.(collaborationpb.CollaborationAPIServer)
 				Expect(provider).ToNot(BeNil())
@@ -495,9 +531,82 @@ var _ = Describe("user share provider service", func() {
 			)
 		})
 
+		Context("partial grant management on space roots", func() {
+			BeforeEach(func() {
+				spaceRoot := &providerpb.ResourceId{StorageId: "storage1", SpaceId: "space1", OpaqueId: "space1"}
+				statResourceResponse.Info = &providerpb.ResourceInfo{
+					Id:            spaceRoot,
+					Space:         &providerpb.StorageSpace{Root: spaceRoot, SpaceType: "project"},
+					PermissionSet: conversions.RoleFromName("manager").CS3ResourcePermissions(),
+				}
+			})
+
+			DescribeTable("only accepts grant management permissions as part of the manager role",
+				func(grantPermissions *providerpb.ResourcePermissions, expectedCode rpcpb.Code, expectedCalls int) {
+					createShareResponse, err := provider.CreateShare(ctx, &collaborationpb.CreateShareRequest{
+						ResourceInfo: statResourceResponse.Info,
+						Grant: &collaborationpb.ShareGrant{
+							Permissions: &collaborationpb.SharePermissions{Permissions: grantPermissions},
+						},
+					})
+
+					Expect(err).ToNot(HaveOccurred())
+					Expect(createShareResponse.Status.Code).To(Equal(expectedCode))
+					manager.AssertNumberOfCalls(GinkgoT(), "Share", expectedCalls)
+				},
+				Entry("RemoveGrant only", &providerpb.ResourcePermissions{RemoveGrant: true}, rpcpb.Code_CODE_INVALID_ARGUMENT, 0),
+				Entry("viewer plus RemoveGrant", &providerpb.ResourcePermissions{Stat: true, GetPath: true, ListGrants: true, RemoveGrant: true}, rpcpb.Code_CODE_INVALID_ARGUMENT, 0),
+				Entry("space viewer", conversions.NewSpaceViewerRole().CS3ResourcePermissions(), rpcpb.Code_CODE_OK, 1),
+				Entry("space editor", conversions.NewSpaceEditorRole().CS3ResourcePermissions(), rpcpb.Code_CODE_OK, 1),
+				Entry("manager", conversions.NewManagerRole().CS3ResourcePermissions(), rpcpb.Code_CODE_OK, 1),
+			)
+		})
+
+		Context("new user shares disabled", func() {
+			BeforeEach(func() {
+				rgrpcService := usershareprovider.New(gatewaySelector, manager, []*regexp.Regexp{}, true)
+				provider = rgrpcService.(collaborationpb.CollaborationAPIServer)
+			})
+
+			It("rejects shares on files and folders", func() {
+				statResourceResponse.Info.PermissionSet = conversions.RoleFromName("manager").CS3ResourcePermissions()
+
+				createShareResponse, err := provider.CreateShare(ctx, &collaborationpb.CreateShareRequest{
+					ResourceInfo: statResourceResponse.Info,
+					Grant: &collaborationpb.ShareGrant{
+						Permissions: &collaborationpb.SharePermissions{Permissions: conversions.NewViewerRole().CS3ResourcePermissions()},
+					},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(createShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_PERMISSION_DENIED))
+				manager.AssertNumberOfCalls(GinkgoT(), "Share", 0)
+			})
+
+			It("still adds space members", func() {
+				spaceRoot := &providerpb.ResourceId{StorageId: "storage1", SpaceId: "space1", OpaqueId: "space1"}
+				statResourceResponse.Info = &providerpb.ResourceInfo{
+					Id:            spaceRoot,
+					Space:         &providerpb.StorageSpace{Root: spaceRoot, SpaceType: "project"},
+					PermissionSet: conversions.RoleFromName("manager").CS3ResourcePermissions(),
+				}
+
+				createShareResponse, err := provider.CreateShare(ctx, &collaborationpb.CreateShareRequest{
+					ResourceInfo: statResourceResponse.Info,
+					Grant: &collaborationpb.ShareGrant{
+						Permissions: &collaborationpb.SharePermissions{Permissions: conversions.NewSpaceViewerRole().CS3ResourcePermissions()},
+					},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(createShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_OK))
+				manager.AssertNumberOfCalls(GinkgoT(), "Share", 1)
+			})
+		})
+
 		Context("create share with tenant awareness", func() {
 			JustBeforeEach(func() {
-				rgrpcService := usershareprovider.New(gatewaySelector, manager, []*regexp.Regexp{})
+				rgrpcService := usershareprovider.New(gatewaySelector, manager, []*regexp.Regexp{}, false)
 
 				provider = rgrpcService.(collaborationpb.CollaborationAPIServer)
 				Expect(provider).ToNot(BeNil())
@@ -1049,6 +1158,161 @@ var _ = Describe("user share provider service", func() {
 				manager.AssertNumberOfCalls(GinkgoT(), "UpdateShare", 1)
 			})
 
+			It("denies downgrade when the only other manager share expires", func() {
+				manager.On("ListShares", mock.Anything, mock.Anything).Return([]*collaborationpb.Share{
+					getShareResponse,
+					{
+						Id:          &collaborationpb.ShareId{OpaqueId: "temporary-manager"},
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+						Expiration:  utils.TimeToTS(time.Now().Add(24 * time.Hour)),
+					},
+				}, nil)
+
+				updateShareResponse, err := provider.UpdateShare(ctx, &collaborationpb.UpdateShareRequest{
+					Ref: updateShareRef,
+					Share: &collaborationpb.Share{Permissions: &collaborationpb.SharePermissions{
+						Permissions: &providerpb.ResourcePermissions{Stat: true},
+					}},
+					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"permissions"}},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(updateShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_PERMISSION_DENIED))
+				manager.AssertNumberOfCalls(GinkgoT(), "UpdateShare", 0)
+			})
+
+			It("allows downgrade when a permanent manager share remains next to an expiring one", func() {
+				manager.On("ListShares", mock.Anything, mock.Anything).Return([]*collaborationpb.Share{
+					getShareResponse,
+					{
+						Id:          &collaborationpb.ShareId{OpaqueId: "temporary-manager"},
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+						Expiration:  utils.TimeToTS(time.Now().Add(24 * time.Hour)),
+					},
+					{
+						Id:          &collaborationpb.ShareId{OpaqueId: "permanent-manager"},
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+					},
+				}, nil)
+
+				updateShareResponse, err := provider.UpdateShare(ctx, &collaborationpb.UpdateShareRequest{
+					Ref: updateShareRef,
+					Share: &collaborationpb.Share{Permissions: &collaborationpb.SharePermissions{
+						Permissions: &providerpb.ResourcePermissions{Stat: true},
+					}},
+					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"permissions"}},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(updateShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_OK))
+				manager.AssertNumberOfCalls(GinkgoT(), "UpdateShare", 1)
+			})
+
+			It("rejects partial grant management permissions", func() {
+				updateShareResponse, err := provider.UpdateShare(ctx, &collaborationpb.UpdateShareRequest{
+					Ref: updateShareRef,
+					Share: &collaborationpb.Share{Permissions: &collaborationpb.SharePermissions{
+						Permissions: &providerpb.ResourcePermissions{Stat: true, GetPath: true, ListGrants: true, AddGrant: true, RemoveGrant: true},
+					}},
+					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"permissions"}},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(updateShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_INVALID_ARGUMENT))
+				manager.AssertNumberOfCalls(GinkgoT(), "UpdateShare", 0)
+			})
+
+			It("denies setting an expiration on the last permanent manager share", func() {
+				manager.On("ListShares", mock.Anything, mock.Anything).Return([]*collaborationpb.Share{
+					getShareResponse,
+				}, nil)
+
+				updateShareResponse, err := provider.UpdateShare(ctx, &collaborationpb.UpdateShareRequest{
+					Ref:        updateShareRef,
+					Share:      &collaborationpb.Share{Expiration: utils.TimeToTS(time.Now().Add(24 * time.Hour))},
+					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"expiration"}},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(updateShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_PERMISSION_DENIED))
+				manager.AssertNumberOfCalls(GinkgoT(), "UpdateShare", 0)
+			})
+
+			It("denies setting manager permissions with an expiration when only an expiring manager share remains", func() {
+				manager.On("ListShares", mock.Anything, mock.Anything).Return([]*collaborationpb.Share{
+					getShareResponse,
+					{
+						Id:          &collaborationpb.ShareId{OpaqueId: "temporary-manager"},
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+						Expiration:  utils.TimeToTS(time.Now().Add(24 * time.Hour)),
+					},
+				}, nil)
+
+				updateShareResponse, err := provider.UpdateShare(ctx, &collaborationpb.UpdateShareRequest{
+					Ref: updateShareRef,
+					Share: &collaborationpb.Share{
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+						Expiration:  utils.TimeToTS(time.Now().Add(24 * time.Hour)),
+					},
+					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"permissions", "expiration"}},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(updateShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_PERMISSION_DENIED))
+				manager.AssertNumberOfCalls(GinkgoT(), "UpdateShare", 0)
+			})
+
+			It("allows setting an expiration on a manager share when another permanent manager share remains", func() {
+				manager.On("ListShares", mock.Anything, mock.Anything).Return([]*collaborationpb.Share{
+					getShareResponse,
+					{
+						Id:          &collaborationpb.ShareId{OpaqueId: "permanent-manager"},
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+					},
+				}, nil)
+
+				updateShareResponse, err := provider.UpdateShare(ctx, &collaborationpb.UpdateShareRequest{
+					Ref:        updateShareRef,
+					Share:      &collaborationpb.Share{Expiration: utils.TimeToTS(time.Now().Add(24 * time.Hour))},
+					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"expiration"}},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(updateShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_OK))
+				manager.AssertNumberOfCalls(GinkgoT(), "UpdateShare", 1)
+			})
+
+			It("does not check when the expiration of a manager share is removed", func() {
+				getShareResponse.Expiration = utils.TimeToTS(time.Now().Add(24 * time.Hour))
+
+				updateShareResponse, err := provider.UpdateShare(ctx, &collaborationpb.UpdateShareRequest{
+					Ref:        updateShareRef,
+					Share:      &collaborationpb.Share{},
+					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"expiration"}},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(updateShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_OK))
+				manager.AssertNumberOfCalls(GinkgoT(), "ListShares", 0)
+				manager.AssertNumberOfCalls(GinkgoT(), "UpdateShare", 1)
+			})
+
+			It("does not check when the update mask does not include the expiration", func() {
+				updateShareResponse, err := provider.UpdateShare(ctx, &collaborationpb.UpdateShareRequest{
+					Ref: updateShareRef,
+					Share: &collaborationpb.Share{
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+						Expiration:  utils.TimeToTS(time.Now().Add(24 * time.Hour)),
+					},
+					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"permissions"}},
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(updateShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_OK))
+				manager.AssertNumberOfCalls(GinkgoT(), "ListShares", 0)
+				manager.AssertNumberOfCalls(GinkgoT(), "UpdateShare", 1)
+			})
+
 			It("returns internal error when listing shares fails", func() {
 				manager.On("ListShares", mock.Anything, mock.Anything).Return(nil, errors.New("storage error"))
 
@@ -1189,6 +1453,48 @@ var _ = Describe("user share provider service", func() {
 					getShareResponse,
 					{
 						Id:          &collaborationpb.ShareId{OpaqueId: "manager-share"},
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+					},
+				}, nil)
+
+				removeShareResponse, err := provider.RemoveShare(ctx, &collaborationpb.RemoveShareRequest{
+					Ref: removeShareRef,
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(removeShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_OK))
+				manager.AssertNumberOfCalls(GinkgoT(), "Unshare", 1)
+			})
+
+			It("denies removal when the only other manager share expires", func() {
+				manager.On("ListShares", mock.Anything, mock.Anything).Return([]*collaborationpb.Share{
+					getShareResponse,
+					{
+						Id:          &collaborationpb.ShareId{OpaqueId: "temporary-manager"},
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+						Expiration:  utils.TimeToTS(time.Now().Add(24 * time.Hour)),
+					},
+				}, nil)
+
+				removeShareResponse, err := provider.RemoveShare(ctx, &collaborationpb.RemoveShareRequest{
+					Ref: removeShareRef,
+				})
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(removeShareResponse.Status.Code).To(Equal(rpcpb.Code_CODE_PERMISSION_DENIED))
+				manager.AssertNumberOfCalls(GinkgoT(), "Unshare", 0)
+			})
+
+			It("allows removal when a permanent manager share remains next to an expiring one", func() {
+				manager.On("ListShares", mock.Anything, mock.Anything).Return([]*collaborationpb.Share{
+					getShareResponse,
+					{
+						Id:          &collaborationpb.ShareId{OpaqueId: "temporary-manager"},
+						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
+						Expiration:  utils.TimeToTS(time.Now().Add(24 * time.Hour)),
+					},
+					{
+						Id:          &collaborationpb.ShareId{OpaqueId: "permanent-manager"},
 						Permissions: &collaborationpb.SharePermissions{Permissions: managerPerms},
 					},
 				}, nil)

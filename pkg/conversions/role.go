@@ -25,7 +25,7 @@ import (
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/grants"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/grants"
 )
 
 // Role is a set of ocs permissions and cs3 resource permissions under a common name.
@@ -148,7 +148,7 @@ func (r *Role) WebDAVPermissions(isDir, isShared, isMountpoint, isPublic bool) s
 	}
 	if r.ocsPermissions.Contain(PermissionWrite) {
 		// Single file public link shares cannot be renamed
-		if !isPublic || (isPublic && r.cS3ResourcePermissions != nil && r.cS3ResourcePermissions.Move) {
+		if r.cS3ResourcePermissions != nil && r.cS3ResourcePermissions.Move {
 			fmt.Fprintf(&b, "NV")
 		}
 		if !isDir {

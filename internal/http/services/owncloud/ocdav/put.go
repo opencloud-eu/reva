@@ -30,15 +30,16 @@ import (
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/datagateway"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/errors"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/net"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/spacelookup"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/rhttp"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/datagateway"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/errors"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/net"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/spacelookup"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/audit"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/rhttp"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/propagation"
 )
@@ -349,6 +350,10 @@ func (s *svc) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		Propagator.Inject(ctx, propagation.HeaderCarrier(httpReq.Header))
 		httpReq.Header.Set(datagateway.TokenTransportHeader, token)
 		httpReq.ContentLength = length
+		// marks the transfer as an upload the client sent, the data provider audits it
+		if v := r.Header.Get(audit.Header); v != "" {
+			httpReq.Header.Set(audit.Header, v)
+		}
 
 		httpRes, err := s.client.Do(httpReq)
 		if err != nil {

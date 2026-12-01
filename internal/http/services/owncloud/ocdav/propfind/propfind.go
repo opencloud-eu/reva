@@ -38,22 +38,22 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typesv1beta1 "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	"github.com/iancoleman/strcase"
-	"github.com/opencloud-eu/reva/v2/internal/grpc/services/storageprovider"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/config"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/errors"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/net"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/prop"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/spacelookup"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	"github.com/opencloud-eu/reva/v2/pkg/conversions"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/publicshare"
-	rstatus "github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/rhttp/router"
-	"github.com/opencloud-eu/reva/v2/pkg/signedurl"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/internal/grpc/services/storageprovider"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/config"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/errors"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/net"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/prop"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/spacelookup"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/publicshare"
+	rstatus "github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/rhttp/router"
+	"github.com/opencloud-eu/reva/v3/pkg/signedurl"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -1415,12 +1415,16 @@ func mdToPropResponse(ctx context.Context, pf *XML, md *provider.ResourceInfo, p
 					}
 				case "public-link-item-type": // only on a share root node
 					if ls != nil {
+						itemType := "file"
 						if md.Type == provider.ResourceType_RESOURCE_TYPE_CONTAINER {
-							appendToOK(prop.Raw("oc:public-link-item-type", "folder"))
-						} else {
-							appendToOK(prop.Raw("oc:public-link-item-type", "file"))
-							// redirectref is another option
+							itemType = "folder"
 						}
+						// the synthetic collection of a single file link carries the type of the shared resource
+						if t := utils.ReadPlainFromOpaque(md.Opaque, "public-link-item-type"); t != "" {
+							itemType = t
+						}
+						appendToOK(prop.Raw("oc:public-link-item-type", itemType))
+						// redirectref is another option
 					} else {
 						appendToNotFound(prop.NotFound("oc:public-link-item-type"))
 					}
@@ -1538,6 +1542,8 @@ func mdToPropResponse(ctx context.Context, pf *XML, md *provider.ResourceInfo, p
 							types.WriteString("<oc:share-type>" + strconv.Itoa(int(conversions.ShareTypeUser)) + "</oc:share-type>")
 						case "2": // provider.GranteeType_GRANTEE_TYPE_GROUP
 							types.WriteString("<oc:share-type>" + strconv.Itoa(int(conversions.ShareTypeGroup)) + "</oc:share-type>")
+						case "4": // conversions.ShareTypeEmail, guest shares are stored as user grants
+							types.WriteString("<oc:share-type>" + strconv.Itoa(int(conversions.ShareTypeEmail)) + "</oc:share-type>")
 						default:
 							sublog.Debug().Interface("shareType", shareType).Msg("unknown share type, ignoring")
 						}

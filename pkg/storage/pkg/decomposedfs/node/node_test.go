@@ -21,6 +21,7 @@ package node_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,14 +34,14 @@ import (
 	typesv1beta1 "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	ocsconv "github.com/opencloud-eu/reva/v2/pkg/conversions"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata/prefixes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
-	helpers "github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/testhelpers"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/ace"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/grants"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	ocsconv "github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	helpers "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/testhelpers"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/ace"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/grants"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/stretchr/testify/mock"
 	"google.golang.org/protobuf/testing/protocmp"
 )
@@ -89,6 +90,26 @@ var _ = Describe("Node", func() {
 			n, err := node.ReadNode(env.Ctx, env.Lookup, lookupNode.SpaceID, lookupNode.ID, "", false, nil, false)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(n.BlobID).To(Equal("file1-blobid"))
+		})
+	})
+
+	Describe("KeptForRollback", func() {
+		It("tells revisions kept only for a rollback from versions", func() {
+			file, err := env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes, Path: "./dir1/file1"})
+			Expect(err).ToNot(HaveOccurred())
+			backend := env.Lookup.MetadataBackend()
+			for i, attr := range []string{"", node.UploadSnapshotAttr, node.PurgeOnRestoreAttr} {
+				key := fmt.Sprintf("2024-01-0%dT00:00:00Z", i+1)
+				_, err := env.Tree.CreateRevision(env.Ctx, file, key)
+				Expect(err).ToNot(HaveOccurred())
+				revision := node.NewBaseNode(file.SpaceID, file.ID+node.RevisionIDDelimiter+key, env.Lookup)
+				if attr == "" {
+					Expect(node.KeptForRollback(env.Ctx, backend, revision)).To(BeFalse(), "a version")
+					continue
+				}
+				Expect(backend.Set(env.Ctx, revision, attr, []byte("1"))).To(Succeed())
+				Expect(node.KeptForRollback(env.Ctx, backend, revision)).To(BeTrue(), attr)
+			}
 		})
 	})
 
@@ -260,6 +281,35 @@ var _ = Describe("Node", func() {
 			Expect(err).ToNot(HaveOccurred())
 			slices.Sort(storedFavorites)
 			Expect(storedFavorites).To(Equal([]string{"user1", "user2"}))
+		})
+
+		Describe("the share-types field", func() {
+			userGrant := func(userID *userpb.UserId) *provider.Grant {
+				return &provider.Grant{
+					Grantee:     &provider.Grantee{Type: provider.GranteeType_GRANTEE_TYPE_USER, Id: &provider.Grantee_UserId{UserId: userID}},
+					Permissions: ocsconv.NewViewerRole().CS3ResourcePermissions(),
+				}
+			}
+			setGrant := func(g *provider.Grant) {
+				principal, value := ace.FromGrant(g).Marshal()
+				Expect(n.SetXattr(env.Ctx, prefixes.GrantPrefix+principal, value)).To(Succeed())
+			}
+			shareTypes := func() []string {
+				ri, err := n.AsResourceInfo(env.Ctx, node.OwnerPermissions(), []string{}, []string{"share-types"}, false)
+				Expect(err).ToNot(HaveOccurred())
+				return strings.Split(utils.ReadPlainFromOpaque(ri.GetOpaque(), "share-types"), ",")
+			}
+
+			It("reports a guest share as guest share type", func() {
+				setGrant(userGrant(&userpb.UserId{OpaqueId: "guest@example.com", Type: userpb.UserType_USER_TYPE_GUEST}))
+				Expect(shareTypes()).To(ConsistOf("4"))
+			})
+
+			It("reports regular user and guest shares", func() {
+				setGrant(userGrant(&userpb.UserId{OpaqueId: "user"}))
+				setGrant(userGrant(&userpb.UserId{OpaqueId: "guest@example.com", Type: userpb.UserType_USER_TYPE_GUEST}))
+				Expect(shareTypes()).To(ConsistOf("1", "4"))
+			})
 		})
 
 		Describe("the ancestor grants", func() {
@@ -500,7 +550,7 @@ var _ = Describe("Node", func() {
 
 	})
 
-	Describe("DeleteRevision", func() {
+	Describe("DeleteRevisionUnchecked", func() {
 		var fileRef *provider.Reference
 
 		BeforeEach(func() {
@@ -515,7 +565,7 @@ var _ = Describe("Node", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(n.Exists).To(BeTrue())
 
-			_, err = n.DeleteRevision(env.Ctx, "")
+			_, err = n.DeleteRevisionUnchecked(env.Ctx, "")
 			Expect(err).ToNot(HaveOccurred())
 
 			n2, err := env.Lookup.NodeFromResource(env.Ctx, fileRef)
@@ -537,7 +587,7 @@ var _ = Describe("Node", func() {
 			n.Blobsize = 1000
 			Expect(n.SetXattrs(n.NodeMetadata(env.Ctx))).To(Succeed())
 
-			blobID, err := n.DeleteRevision(env.Ctx, "2024-01-01T00:00:00Z")
+			blobID, err := n.DeleteRevisionUnchecked(env.Ctx, "2024-01-01T00:00:00Z")
 			Expect(err).ToNot(HaveOccurred())
 			Expect(blobID).To(Equal(origBlob))
 
@@ -565,7 +615,7 @@ var _ = Describe("Node", func() {
 			n.Blobsize = 42
 			Expect(n.SetXattrs(n.NodeMetadata(env.Ctx))).To(Succeed())
 
-			_, err = n.DeleteRevision(env.Ctx, "")
+			_, err = n.DeleteRevisionUnchecked(env.Ctx, "")
 			Expect(err).ToNot(HaveOccurred())
 
 			n2, err := env.Lookup.NodeFromResource(env.Ctx, fileRef)
@@ -591,7 +641,7 @@ var _ = Describe("Node", func() {
 			Expect(n.SetXattr(env.Ctx, prefixes.StatusPrefix, []byte(node.ProcessingStatus+uploadID))).To(Succeed())
 			Expect(n.IsProcessing(env.Ctx)).To(BeTrue())
 
-			_, err = n.DeleteRevision(env.Ctx, "")
+			_, err = n.DeleteRevisionUnchecked(env.Ctx, "")
 			Expect(err).ToNot(HaveOccurred())
 
 			n2, err := env.Lookup.NodeFromResource(env.Ctx, fileRef)

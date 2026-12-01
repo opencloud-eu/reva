@@ -28,15 +28,16 @@ import (
 	"strings"
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	"github.com/opencloud-eu/reva/v2/pkg/ocm/share"
-	"github.com/opencloud-eu/reva/v2/pkg/ocm/share/repository/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
-	"github.com/opencloud-eu/reva/v2/pkg/utils/cfg"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/share"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/share/repository/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/pkg/utils/cfg"
 	"github.com/pkg/errors"
 	"google.golang.org/genproto/protobuf/field_mask"
 )
@@ -343,6 +344,11 @@ func (sm *Manager) GetReceivedShare(ctx context.Context, user *userpb.User, ref 
 		Mtime:   altResultShare.Mtime,
 		State:   altResult.State,
 	}, nil
+}
+
+// DeleteReceivedShare deletes the share pointed by ref.
+func (sm *Manager) DeleteReceivedShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) error {
+	return errtypes.NotSupported("not implemented")
 }
 
 // UpdateReceivedShare updates the received share with share state.

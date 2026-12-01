@@ -26,18 +26,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	conv "github.com/opencloud-eu/reva/v2/pkg/conversions"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/timemanager"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/aspects"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/lookup"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata/prefixes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/permissions"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
-	"github.com/opencloud-eu/reva/v2/pkg/store"
+	conv "github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/timemanager"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/aspects"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/lookup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/store"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/mock"
 	"google.golang.org/grpc"
@@ -46,13 +46,14 @@ import (
 	cs3permissions "github.com/cs3org/go-cs3apis/cs3/permissions/v1beta1"
 	v1beta11 "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	providerv1beta1 "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
-	nodemocks "github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node/mocks"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/options"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/permissions/mocks"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/tree"
-	"github.com/opencloud-eu/reva/v2/tests/helpers"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	nodemocks "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node/mocks"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/options"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions/mocks"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/revisioncleanup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/tree"
+	"github.com/opencloud-eu/reva/v3/tests/helpers"
 )
 
 type TestEnv interface {
@@ -198,8 +199,6 @@ func NewTestEnv(config map[string]interface{}) (*DecomposedTestEnv, error) {
 	}
 	var lu *lookup.Lookup
 	switch o.MetadataBackend {
-	case "xattrs":
-		lu = lookup.New(metadata.NewXattrsBackend(o.FileMetadataCache), o, &timemanager.Manager{})
 	case "messagepack":
 		lu = lookup.New(metadata.NewMessagePackBackend(o.FileMetadataCache), o, &timemanager.Manager{})
 	default:
@@ -221,11 +220,18 @@ func NewTestEnv(config map[string]interface{}) (*DecomposedTestEnv, error) {
 	log := &zerolog.Logger{}
 	bs := &nodemocks.Blobstore{}
 	tree := tree.New(lu, bs, o, permissions.Permissions{}, store.Create(), log)
+	// wire the revision cleanup like decomposedfs.NewDefault does, so that tests can
+	// configure it with the revisions_cleanup_* options
+	revisionsCleanup, err := revisioncleanup.NewServiceFromOptions(o, lu, tree, log)
+	if err != nil {
+		return nil, err
+	}
 	aspects := aspects.Aspects{
-		Lookup:      lu,
-		Tree:        tree,
-		Permissions: permissions.NewPermissions(pmock, permissionsSelector),
-		Trashbin:    &decomposedfs.DecomposedfsTrashbin{},
+		Lookup:           lu,
+		Tree:             tree,
+		Permissions:      permissions.NewPermissions(pmock, permissionsSelector),
+		Trashbin:         &decomposedfs.DecomposedfsTrashbin{},
+		RevisionsCleanup: revisionsCleanup,
 	}
 	fs, err := decomposedfs.New(o, aspects, log)
 	if err != nil {
@@ -258,6 +264,10 @@ func NewTestEnv(config map[string]interface{}) (*DecomposedTestEnv, error) {
 
 // Cleanup removes all files from disk
 func (t *DecomposedTestEnv) Cleanup() {
+	// stop background workers, e.g. of the revision cleanup, before their files are removed
+	if t.Fs != nil {
+		_ = t.Fs.Shutdown(context.Background())
+	}
 	for range 5 {
 		err := os.RemoveAll(t.Root)
 		if err == nil {
@@ -272,7 +282,7 @@ func (t *DecomposedTestEnv) CreateTestDir(name string, parentRef *providerv1beta
 	ref := parentRef
 	ref.Path = name
 
-	err := t.Fs.CreateDir(t.Ctx, ref)
+	_, err := t.Fs.CreateDir(t.Ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -414,7 +424,7 @@ func (t *DecomposedTestEnv) CreateTestStorageSpace(typ string, quota *providerv1
 		CreateContainer: true,
 	}, nil).Times(1) // Permissions required for setup below
 	ref.Path = "./dir1/subdir1"
-	err = t.Fs.CreateDir(t.Ctx, ref)
+	_, err = t.Fs.CreateDir(t.Ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -430,7 +440,7 @@ func (t *DecomposedTestEnv) CreateTestStorageSpace(typ string, quota *providerv1
 		CreateContainer: true,
 	}, nil).Times(1) // Permissions required for setup below
 	ref.Path = "/emptydir"
-	err = t.Fs.CreateDir(t.Ctx, ref)
+	_, err = t.Fs.CreateDir(t.Ctx, ref)
 	if err != nil {
 		return nil, err
 	}

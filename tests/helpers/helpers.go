@@ -31,19 +31,21 @@ import (
 	"strconv"
 	"syscall"
 
-	"github.com/opencloud-eu/opencloud/services/webdav/pkg/net"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/net"
 	"github.com/pkg/errors"
+	"github.com/rs/zerolog"
 	"github.com/studio-b12/gowebdav"
 
 	gatewayv1beta1 "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	rpcv1beta1 "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	"github.com/opencloud-eu/reva/v2/internal/http/services/datagateway"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/rhttp"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/datagateway"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/rhttp"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/upload"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 )
 
 // TempDir creates a temporary directory in tmp/ and returns its path
@@ -154,10 +156,26 @@ func TempJSONFile(c any) (string, error) {
 	return TempFile(bytes.NewBuffer(data))
 }
 
-// Upload can be used to initiate an upload and do the upload to a storage.FS in one step
+// Upload can be used to initiate an upload and do the upload to a storage.FS in one step.
+// The upload coordinator drives the flow; the driver only sees the slim contract.
 func Upload(ctx context.Context, fs storage.FS, ref *provider.Reference, content []byte) error {
+	// The session files only live until CommitUpload has read the bytes back, so a
+	// throwaway directory is enough. No publisher and no chunk folder: without a
+	// postprocessing consumer the upload finishes synchronously and never chunks.
+	uploadDir, err := os.MkdirTemp("", "reva-test-uploads-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(uploadDir)
+
+	log := zerolog.Nop()
+	coord, err := upload.NewCoordinatorFromConfig(uploadDir, nil, fs, nil, &log, false)
+	if err != nil {
+		return err
+	}
+
 	length := int64(len(content))
-	uploadIds, err := fs.InitiateUpload(ctx, ref, length, map[string]string{})
+	uploadIds, err := coord.InitiateUpload(ctx, ref, length, map[string]string{})
 	if err != nil {
 		return err
 	}
@@ -167,7 +185,7 @@ func Upload(ctx context.Context, fs storage.FS, ref *provider.Reference, content
 			return errors.New("simple upload method not available")
 		}
 		uploadRef := &provider.Reference{Path: "/" + uploadID}
-		_, err = fs.Upload(ctx, storage.UploadRequest{
+		_, err = coord.Upload(ctx, upload.Request{
 			Ref:    uploadRef,
 			Body:   io.NopCloser(bytes.NewReader(content)),
 			Length: int64(len(content)),
@@ -178,8 +196,11 @@ func Upload(ctx context.Context, fs storage.FS, ref *provider.Reference, content
 
 // UploadGateway uploads in one step a the content in a file.
 func UploadGateway(ctx context.Context, gw gatewayv1beta1.GatewayAPIClient, ref *provider.Reference, content []byte) error {
+	// announce the length like ocdav does: without it the upload counts as empty and
+	// finishes right away
 	res, err := gw.InitiateFileUpload(ctx, &provider.InitiateFileUploadRequest{
-		Ref: ref,
+		Ref:    ref,
+		Opaque: utils.AppendPlainToOpaque(nil, net.HeaderUploadLength, strconv.Itoa(len(content))),
 	})
 	if err != nil {
 		return errors.Wrap(err, "error initiating file upload")

@@ -24,13 +24,13 @@ import (
 	"sync"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	testhelpers "github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/testhelpers"
+	testhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/testhelpers"
 	"github.com/rogpeppe/go-internal/lockedfile"
 	"github.com/stretchr/testify/mock"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/opencloud-eu/reva/v2/tests/helpers"
+	"github.com/opencloud-eu/reva/v3/tests/helpers"
 )
 
 var _ = Describe("Decomposed", func() {
@@ -195,7 +195,7 @@ var _ = Describe("Decomposed", func() {
 							ResourceId: env.SpaceRootRes,
 							Path:       "./fightforit",
 						}
-						if err := env.Fs.CreateDir(env.Ctx, ref); err != nil {
+						if _, err := env.Fs.CreateDir(env.Ctx, ref); err != nil {
 							Expect(err).To(MatchError(ContainSubstring("already exists")))
 							rinfo, err := env.Fs.GetMD(env.Ctx, ref, nil, nil)
 							Expect(err).ToNot(HaveOccurred())

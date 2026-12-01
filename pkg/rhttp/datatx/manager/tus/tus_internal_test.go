@@ -15,9 +15,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/opencloud-eu/reva/v2/internal/http/services/owncloud/ocdav/net"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/net"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
 )
 
 // fakeResolver implements storage.UploadSessionResolver. Embedding storage.FS satisfies the
@@ -135,5 +135,26 @@ var _ = Describe("preFinishResponseCallback", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(resp.Header).ToNot(HaveKey(net.HeaderOCETag))
 		Expect(resp.Header).ToNot(HaveKey(net.HeaderOCPermissions))
+	})
+})
+
+var _ = Describe("fileID", func() {
+	info := func(nodeExists string) tusd.FileInfo {
+		return tusd.FileInfo{
+			MetaData: tusd.MetaData{"providerID": "provider"},
+			Storage:  map[string]string{"SpaceRoot": "space", "NodeId": "node", "NodeExists": nodeExists},
+		}
+	}
+
+	It("names an existing file", func() {
+		Expect(fileID(info("true"), false)).To(Equal("provider$space!node"))
+	})
+
+	It("names nothing for a new file whose id the commit decides", func() {
+		Expect(fileID(info(""), false)).To(BeEmpty())
+	})
+
+	It("names a new file the driver creates under the initiate id", func() {
+		Expect(fileID(info(""), true)).To(Equal("provider$space!node"))
 	})
 })

@@ -40,27 +40,27 @@ import (
 	cs3permissions "github.com/cs3org/go-cs3apis/cs3/permissions/v1beta1"
 	v1beta11 "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	providerv1beta1 "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	ruser "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/storage"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/cache"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/idcache"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/lookup"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/options"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/timemanager"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/trashbin"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/fs/posix/tree"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/aspects"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/metadata/prefixes"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node"
-	nodemocks "github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/node/mocks"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/permissions"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/permissions/mocks"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/pkg/decomposedfs/usermapper"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
-	"github.com/opencloud-eu/reva/v2/tests/helpers"
+	ruser "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/storage"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/cache"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/idcache"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/lookup"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/options"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/timemanager"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/trashbin"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/tree"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/aspects"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	nodemocks "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node/mocks"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions/mocks"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/usermapper"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/tests/helpers"
 )
 
 func NewInProcessNATSServer() (conn *natsclient.Conn, js jetstream.JetStream, cleanup func(), err error) {
@@ -183,10 +183,6 @@ func NewTestEnv(config map[string]interface{}) (*TestEnv, error) {
 			"cache_store":    "nats-js-kv",
 			"cache_database": "ids-storage-users",
 		},
-		"filemetadata_cache": map[string]interface{}{
-			"cache_store":    "nats-js-kv",
-			"cache_database": "filemetadata-storage-users",
-		},
 	}
 	// make it possible to override single config values
 	maps.Copy(defaultConfig, config)
@@ -268,10 +264,14 @@ func NewTestEnv(config map[string]interface{}) (*TestEnv, error) {
 
 	logger := zerolog.New(os.Stderr).With().Logger()
 
+	// a cache of its own for each environment, unless the config sets one (filemetadatacache)
+	fileMetadataCache := o.FileMetadataCache
+	if fileMetadataCache.Store == "" {
+		fileMetadataCache = cache.Config{Database: o.Root}
+	}
+
 	var lu *lookup.Lookup
 	switch o.MetadataBackend {
-	case "xattrs":
-		lu, _ = lookup.New(metadata.NewXattrsBackend(o.FileMetadataCache), um, o, &timemanager.Manager{}, c, historyCache, &logger)
 	case "hybrid":
 		lu, _ = lookup.New(metadata.NewHybridBackend(1024,
 			func(n metadata.MetadataNode) string {
@@ -282,9 +282,7 @@ func NewTestEnv(config map[string]interface{}) (*TestEnv, error) {
 
 				return filepath.Join(spaceRoot, lookup.MetadataDir)
 			},
-			cache.Config{
-				Database: o.Root,
-			}), um, o, &timemanager.Manager{}, c, historyCache, &logger)
+			fileMetadataCache), um, o, &timemanager.Manager{}, c, historyCache, &logger)
 	case "messagepack":
 		lu, _ = lookup.New(metadata.NewMessagePackBackend(o.FileMetadataCache), um, o, &timemanager.Manager{}, c, historyCache, &logger)
 	default:
@@ -318,6 +316,8 @@ func NewTestEnv(config map[string]interface{}) (*TestEnv, error) {
 		Tree:        tree,
 		Permissions: p,
 		Trashbin:    tb,
+		// the cleanup the tree created, as in posix.New
+		RevisionsCleanup: tree.RevisionsCleanup(),
 	}
 	fs, err := decomposedfs.New(&o.Options, aspects, &logger)
 	if err != nil {
@@ -367,7 +367,7 @@ func (t *TestEnv) CreateTestDir(name string, parentRef *providerv1beta1.Referenc
 	ref := parentRef
 	ref.Path = name
 
-	err := t.Fs.CreateDir(t.Ctx, ref)
+	_, err := t.Fs.CreateDir(t.Ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -496,7 +496,7 @@ func (t *TestEnv) CreateTestStorageSpace(typ string, quota *providerv1beta1.Quot
 		CreateContainer: true,
 	}, nil).Times(1) // Permissions required for setup below
 	ref.Path = "./dir1/subdir1"
-	err = t.Fs.CreateDir(t.Ctx, ref)
+	_, err = t.Fs.CreateDir(t.Ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -512,7 +512,7 @@ func (t *TestEnv) CreateTestStorageSpace(typ string, quota *providerv1beta1.Quot
 		CreateContainer: true,
 	}, nil).Times(1) // Permissions required for setup below
 	ref.Path = "/emptydir"
-	err = t.Fs.CreateDir(t.Ctx, ref)
+	_, err = t.Fs.CreateDir(t.Ctx, ref)
 	if err != nil {
 		return nil, err
 	}

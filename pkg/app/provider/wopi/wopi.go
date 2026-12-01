@@ -39,16 +39,16 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/opencloud-eu/reva/v2/pkg/app"
-	"github.com/opencloud-eu/reva/v2/pkg/app/provider/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/mime"
-	"github.com/opencloud-eu/reva/v2/pkg/rhttp"
-	"github.com/opencloud-eu/reva/v2/pkg/sharedconf"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/templates"
-	"github.com/opencloud-eu/reva/v2/pkg/storagespace"
+	"github.com/opencloud-eu/reva/v3/pkg/app"
+	"github.com/opencloud-eu/reva/v3/pkg/app/provider/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/mime"
+	"github.com/opencloud-eu/reva/v3/pkg/rhttp"
+	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/templates"
+	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
 	"github.com/pkg/errors"
 )
 
@@ -453,7 +453,7 @@ func parseWopiDiscovery(body io.Reader) (map[string]map[string]string, error) {
 
 func getCodimdExtensions(appURL string) map[string]map[string]string {
 	// Register custom mime types
-	mime.RegisterMime(".zmd", "application/compressed-markdown")
+	mime.RegisterMime("zmd", "application/compressed-markdown")
 
 	appURLs := make(map[string]map[string]string)
 	appURLs["edit"] = map[string]string{

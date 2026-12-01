@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
@@ -31,24 +32,24 @@ import (
 	link "github.com/cs3org/go-cs3apis/cs3/sharing/link/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/go-viper/mapstructure/v2"
-	"github.com/opencloud-eu/reva/v2/pkg/password"
-	"github.com/opencloud-eu/reva/v2/pkg/permission"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/todo/pool"
-	"github.com/opencloud-eu/reva/v2/pkg/sharedconf"
-	"github.com/opencloud-eu/reva/v2/pkg/storage/utils/grants"
-	"github.com/opencloud-eu/reva/v2/pkg/utils"
+	"github.com/opencloud-eu/reva/v3/pkg/password"
+	"github.com/opencloud-eu/reva/v3/pkg/permission"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/grants"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
 
-	"github.com/opencloud-eu/reva/v2/pkg/appctx"
-	"github.com/opencloud-eu/reva/v2/pkg/conversions"
-	ctxpkg "github.com/opencloud-eu/reva/v2/pkg/ctx"
-	"github.com/opencloud-eu/reva/v2/pkg/errtypes"
-	"github.com/opencloud-eu/reva/v2/pkg/publicshare"
-	"github.com/opencloud-eu/reva/v2/pkg/publicshare/manager/registry"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc"
-	"github.com/opencloud-eu/reva/v2/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
+	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/publicshare"
+	"github.com/opencloud-eu/reva/v3/pkg/publicshare/manager/registry"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
 )
 
 const getUserCtxErrMsg = "error getting user from context"
@@ -66,6 +67,7 @@ type config struct {
 	WriteableShareMustHavePassword bool                              `mapstructure:"writeable_share_must_have_password"`
 	PublicShareMustHavePassword    bool                              `mapstructure:"public_share_must_have_password"`
 	PasswordPolicy                 map[string]interface{}            `mapstructure:"password_policy"`
+	DisableNewPublicLinks          bool                              `mapstructure:"disable_new_public_links" docs:"false;Reject the creation of new public links and turning internal links into public links. Internal links and existing public links are not affected."`
 }
 
 type passwordPolicy struct {
@@ -211,6 +213,12 @@ func (s *service) CreatePublicShare(ctx context.Context, req *link.CreatePublicS
 	}
 
 	isInternalLink := grants.PermissionsEqual(req.GetGrant().GetPermissions().GetPermissions(), &provider.ResourcePermissions{})
+
+	if s.conf.DisableNewPublicLinks && !isInternalLink {
+		return &link.CreatePublicShareResponse{
+			Status: status.NewPermissionDenied(ctx, nil, "creating new public links is disabled"),
+		}, nil
+	}
 
 	sRes, err := gatewayClient.Stat(ctx, &provider.StatRequest{Ref: &provider.Reference{ResourceId: req.GetResourceInfo().GetId()}})
 	if err != nil {
@@ -385,6 +393,7 @@ func (s *service) RemovePublicShare(ctx context.Context, req *link.RemovePublicS
 	}
 	o := utils.AppendJSONToOpaque(nil, "resourceid", ps.GetResourceId())
 	o = utils.AppendPlainToOpaque(o, "resourcename", sRes.GetInfo().GetName())
+	o = utils.AppendJSONToOpaque(o, "permissions", ps.GetPermissions().GetPermissions())
 	return &link.RemovePublicShareResponse{
 		Opaque: o,
 		Status: status.NewOK(ctx),
@@ -458,10 +467,10 @@ func (s *service) ListPublicShares(ctx context.Context, req *link.ListPublicShar
 	user, _ := ctxpkg.ContextGetUser(ctx)
 
 	shares, err := s.sm.ListPublicShares(ctx, user, req.Filters, req.GetSign())
-	if err != nil {
-		log.Err(err).Msg("error listing shares")
+	if err != nil && !strings.Contains(err.Error(), errtypes.ERR_ALREADY_EXISTS) {
+		log.Err(err).Str("user", user.GetId().GetOpaqueId()).Msg("error listing shares")
 		return &link.ListPublicSharesResponse{
-			Status: status.NewInternal(ctx, "error listing public shares"),
+			Status: status.NewInternal(ctx, err.Error()),
 		}, nil
 	}
 
@@ -490,6 +499,14 @@ func (s *service) UpdatePublicShare(ctx context.Context, req *link.UpdatePublicS
 	}
 
 	isInternalLink := isInternalLink(req, ps)
+
+	// an internal link that gets permissions is a new public link
+	if s.conf.DisableNewPublicLinks && !isInternalLink &&
+		grants.PermissionsEqual(ps.GetPermissions().GetPermissions(), &provider.ResourcePermissions{}) {
+		return &link.UpdatePublicShareResponse{
+			Status: status.NewPermissionDenied(ctx, nil, "creating new public links is disabled"),
+		}, nil
+	}
 
 	// check if the user has the permission in the user role
 	if !publicshare.IsCreatedByUser(ps, user) {
