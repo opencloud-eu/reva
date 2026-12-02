@@ -1,6 +1,6 @@
 # Changelog
 
-## [3.1.0](https://github.com/opencloud-eu/reva/releases/tag/v3.1.0) - 2026-11-30
+## [3.1.0](https://github.com/opencloud-eu/reva/releases/tag/v3.1.0) - 2026-12-02
 
 ### ❤️ Thanks to all contributors! ❤️
 
@@ -11,6 +11,12 @@
 - feat(events): emit ArbitraryMetadataChanged when arbitrary metadata is set or unset [[#898](https://github.com/opencloud-eu/reva/pull/898)]
 - feat: 4076: a revision cleanup strategy per type of space [[#1042](https://github.com/opencloud-eu/reva/pull/1042)]
 - feat: clean up old revisions according to a cleanup strategy [[#895](https://github.com/opencloud-eu/reva/pull/895)]
+
+### ✅ Tests
+
+- test(posix): wait until a new directory is watched before writing into it [[#1008](https://github.com/opencloud-eu/reva/pull/1008)]
+- ci: give the benchmark 30 minutes and sample every GetMD [[#1063](https://github.com/opencloud-eu/reva/pull/1063)]
+- test(decomposedfs): run the lookup specs and update them to the current layout [[#1050](https://github.com/opencloud-eu/reva/pull/1050)]
 
 ### 🐛 Bug Fixes
 
@@ -33,11 +39,6 @@
 ### 📈 Enhancement
 
 - Auditing NG Part 1 [[#956](https://github.com/opencloud-eu/reva/pull/956)]
-
-### ✅ Tests
-
-- ci: give the benchmark 30 minutes and sample every GetMD [[#1063](https://github.com/opencloud-eu/reva/pull/1063)]
-- test(decomposedfs): run the lookup specs and update them to the current layout [[#1050](https://github.com/opencloud-eu/reva/pull/1050)]
 
 ### 📦️ Dependencies
 
