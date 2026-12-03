@@ -266,7 +266,7 @@ func (s *service) CreateOCMShare(ctx context.Context, req *ocm.CreateOCMShareReq
 		Name:          filepath.Base(info.Path),
 		ResourceId:    req.ResourceId,
 		Grantee:       req.Grantee,
-		ShareType:     ocm.ShareType_SHARE_TYPE_USER,
+		ShareType:     ocm.ShareType_SHARE_TYPE_USER, //nolint:staticcheck // Preserve the share type for legacy CS3 OCM consumers.
 		Owner:         info.Owner,
 		Creator:       user.Id,
 		Ctime:         ts,

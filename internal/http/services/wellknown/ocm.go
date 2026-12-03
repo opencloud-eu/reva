@@ -23,8 +23,11 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/providerdomain"
 )
 
 const OCMAPIVersion = "1.2.0"
@@ -38,6 +41,7 @@ type OcmProviderConfig struct {
 	InviteAcceptDialog string `docs:"/open-cloud-mesh/accept-invite;The frontend URL where to land when receiving an invitation" mapstructure:"invite_accept_dialog"`
 	EnableWebapp       bool   `docs:"false;Whether web apps are enabled in OCM shares."                                          mapstructure:"enable_webapp"`
 	EnableDatatx       bool   `docs:"false;Whether data transfers are enabled in OCM shares."                                    mapstructure:"enable_datatx"`
+	HTTPSigKeyFile     string `docs:";Path to a PKCS#8 Ed25519 private key in PEM format for OCM HTTP signatures."               mapstructure:"http_sig_key_file"`
 }
 
 type OcmDiscoveryData struct {
@@ -48,6 +52,8 @@ type OcmDiscoveryData struct {
 	ResourceTypes      []resourceTypes `json:"resourceTypes"      xml:"resourceTypes"`
 	Capabilities       []string        `json:"capabilities"       xml:"capabilities"`
 	InviteAcceptDialog string          `json:"inviteAcceptDialog" xml:"inviteAcceptDialog"`
+	JWKSURI            string          `json:"jwksUri,omitempty" xml:"jwksUri,omitempty"`
+	Criteria           []string        `json:"criteria,omitempty" xml:"criteria,omitempty"`
 }
 
 type resourceTypes struct {
@@ -131,23 +137,40 @@ func (h *wkocmHandler) init(c *OcmProviderConfig) {
 	// for now, we hardcoded the capabilities, as this is currently only advisory
 	d.Capabilities = []string{"invites", "webdav-uri", "protocol-object", "invite-wayf"}
 	d.InviteAcceptDialog, _ = url.JoinPath(c.Endpoint, c.InviteAcceptDialog)
+	if c.HTTPSigKeyFile != "" {
+		d.JWKSURI = jwksURI(endpointURL)
+	}
 	h.data = d
+}
+
+func jwksURI(endpoint *url.URL) string {
+	if endpoint.Scheme != "https" || endpoint.User != nil || strings.HasSuffix(endpoint.Host, ":") {
+		return ""
+	}
+	if _, err := providerdomain.CanonicalOCMHost(endpoint.Host); err != nil {
+		return ""
+	}
+	if port := endpoint.Port(); port != "" {
+		if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+			return ""
+		}
+	}
+	return (&url.URL{Scheme: endpoint.Scheme, Host: endpoint.Host, Path: jwksPath}).String()
 }
 
 // Ocm handles the OCM discovery endpoint specified in
 // https://cs3org.github.io/OCM-API/docs.html?repo=OCM-API&user=cs3org#/paths/~1ocm-provider/get
 func (h *wkocmHandler) Ocm(w http.ResponseWriter, r *http.Request) {
 	log := appctx.GetLogger(r.Context())
+	data := *h.data
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if r.UserAgent() == "Nextcloud Server Crawler" {
 		// Nextcloud decided to only support OCM 1.0 and 1.1, not any 1.x as per SemVer. See
 		// https://github.com/nextcloud/server/pull/39574#issuecomment-1679191188
-		h.data.APIVersion = "1.1"
-	} else {
-		h.data.APIVersion = OCMAPIVersion
+		data.APIVersion = "1.1"
 	}
-	indented, _ := json.MarshalIndent(h.data, "", "   ")
+	indented, _ := json.MarshalIndent(data, "", "   ")
 	if _, err := w.Write(indented); err != nil {
 		log.Err(err).Msg("Error writing to ResponseWriter")
 	}

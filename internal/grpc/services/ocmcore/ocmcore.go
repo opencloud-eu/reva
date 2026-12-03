@@ -150,8 +150,8 @@ func (s *service) CreateOCMCoreShare(ctx context.Context, req *ocmcore.CreateOCM
 				UserId: req.ShareWith,
 			},
 		},
-		ResourceType: req.ResourceType,
-		ShareType:    req.ShareType,
+		ResourceType: req.ResourceType, //nolint:staticcheck // Preserve the resource type for legacy CS3 OCM consumers.
+		ShareType:    req.ShareType,    //nolint:staticcheck // Preserve the share type for legacy CS3 OCM consumers.
 		Owner:        req.Owner,
 		Creator:      req.Sender,
 		Protocols:    req.Protocols,
