@@ -36,6 +36,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	"google.golang.org/genproto/protobuf/field_mask"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/share"
@@ -455,18 +456,23 @@ func receivedShareEqual(ref *ocm.ShareReference, s *ocm.ReceivedShare) bool {
 
 // UpdateShare updates the share with the given fields.
 func (m *mgr) UpdateShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, fields ...*ocm.UpdateOCMShareRequest_UpdateField) (*ocm.Share, error) {
+	_, written, err := m.UpdateShareWithPrevious(ctx, user, ref, fields...)
+	return written, err
+}
+
+func (m *mgr) UpdateShareWithPrevious(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, fields ...*ocm.UpdateOCMShareRequest_UpdateField) (*ocm.Share, *ocm.Share, error) {
 	unlock, err := m.lock(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer unlock()
 	if err := m.load(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, s := range m.model.Shares {
 		if sharesEqual(ref, s) {
-			if utils.UserEqual(user.Id, s.Owner) || utils.UserEqual(user.Id, s.Creator) {
-
+			if utils.UserEqual(user.GetId(), s.GetOwner()) || utils.UserEqual(user.GetId(), s.GetCreator()) {
+				previous := proto.Clone(s).(*ocm.Share)
 				for _, f := range fields {
 					if exp := f.GetExpiration(); exp != nil {
 						s.Expiration = exp
@@ -524,22 +530,26 @@ func (m *mgr) UpdateShare(ctx context.Context, user *userpb.User, ref *ocm.Share
 					}
 				}
 
+				s.Mtime, err = nextShareMtime(s.GetMtime())
+				if err != nil {
+					return nil, nil, err
+				}
 				clone, err := cloneShare(s)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				m.model.Shares[s.Id.OpaqueId] = clone
 
 				if err := m.save(); err != nil {
-					return nil, errors.Wrap(err, "error saving share")
+					return nil, nil, errors.Wrap(err, "error saving share")
 				}
 
-				return clone, nil
+				return previous, clone, nil
 			}
 		}
 	}
 
-	return nil, errtypes.NotFound(ref.String())
+	return nil, nil, share.ErrShareNotFound
 }
 
 func (m *mgr) ListShares(ctx context.Context, user *userpb.User, filters []*ocm.ListOCMSharesRequest_Filter) ([]*ocm.Share, error) {

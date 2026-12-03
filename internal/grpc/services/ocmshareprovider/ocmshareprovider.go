@@ -20,7 +20,6 @@ package ocmshareprovider
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -153,9 +152,9 @@ func (s *service) UnprotectedEndpoints() []string {
 }
 
 func getOCMEndpoint(originProvider *ocmprovider.ProviderInfo) (string, error) {
-	for _, s := range originProvider.Services {
-		if s.Endpoint.Type.Name == "OCM" {
-			return s.Endpoint.Path, nil
+	for _, s := range originProvider.GetServices() {
+		if s.GetEndpoint().GetType().GetName() == "OCM" {
+			return s.GetEndpoint().GetPath(), nil
 		}
 	}
 	return "", errors.New("ocm endpoint not specified for mesh provider")
@@ -377,10 +376,10 @@ func (s *service) RemoveOCMShare(ctx context.Context, req *ocm.RemoveOCMShareReq
 		}, nil
 	}
 
-	err = s.notify(ctx, client.SHARE_UNSHARED, getShareRes.GetShare())
-	if err != nil {
+	outcome := s.notify(ctx, client.SHARE_UNSHARED, getShareRes.GetShare())
+	if outcome != client.DeliveryDelivered {
 		// Continue even if the notification fails. The share has been removed locally.
-		appctx.GetLogger(ctx).Err(err).Msg("error notifying ocm remote provider")
+		appctx.GetLogger(ctx).Warn().Str("outcome", string(outcome)).Msg("error notifying ocm remote provider")
 	}
 
 	return &ocm.RemoveOCMShareResponse{
@@ -459,49 +458,76 @@ func (s *service) UpdateOCMShare(ctx context.Context, req *ocm.UpdateOCMShareReq
 		}, nil
 	}
 
-	getShareRes, err := s.GetOCMShare(ctx, &ocm.GetOCMShareRequest{Ref: req.Ref})
+	versioned, ok := s.repo.(share.VersionedRepository)
+	if !ok {
+		return s.updateLegacyOCMShare(ctx, user, req)
+	}
+	previous, written, err := versioned.UpdateShareWithPrevious(ctx, user, req.Ref, req.Field...)
 	if err != nil {
-		return &ocm.UpdateOCMShareResponse{
-			Status: status.NewInternal(ctx, "error getting ocm share"),
-		}, nil
+		return shareUpdateError(ctx, err), nil
 	}
-	if getShareRes.Status.Code != rpc.Code_CODE_OK {
-		return &ocm.UpdateOCMShareResponse{
-			Status: getShareRes.GetStatus(),
-		}, nil
-	}
+	outcome := s.notify(ctx, client.SHARE_CHANGE_PERMISSION, written)
+	return finishVersionedShareUpdate(ctx, user, versioned, written, previous, outcome), nil
+}
 
-	uShare, err := s.repo.UpdateShare(ctx, user, req.Ref, req.Field...)
+// External legacy repositories can still update shares. Their API does not
+// supply an authoritative snapshot, so this path never attempts compensation.
+func (s *service) updateLegacyOCMShare(ctx context.Context, user *userpb.User, req *ocm.UpdateOCMShareRequest) (*ocm.UpdateOCMShareResponse, error) {
+	before, err := s.GetOCMShare(ctx, &ocm.GetOCMShareRequest{Ref: req.Ref})
 	if err != nil {
-		if errors.Is(err, share.ErrShareNotFound) {
-			return &ocm.UpdateOCMShareResponse{
-				Status: status.NewNotFound(ctx, "share does not exist"),
-			}, nil
+		return shareUpdateError(ctx, err), nil
+	}
+	if before.GetStatus().GetCode() != rpc.Code_CODE_OK {
+		return &ocm.UpdateOCMShareResponse{Status: before.GetStatus()}, nil
+	}
+	written, err := s.repo.UpdateShare(ctx, user, req.Ref, req.Field...)
+	if err != nil {
+		return shareUpdateError(ctx, err), nil
+	}
+	outcome := s.notify(ctx, client.SHARE_CHANGE_PERMISSION, written)
+	if outcome != client.DeliveryDelivered {
+		appctx.GetLogger(ctx).Warn().Str("share_id", written.GetId().GetOpaqueId()).Str("outcome", string(outcome)).
+			Msg("OCM notification delivery failed on a legacy repository")
+		return &ocm.UpdateOCMShareResponse{Status: status.NewInternal(ctx, "error notifying the OCM peer")}, nil
+	}
+	return &ocm.UpdateOCMShareResponse{Status: status.NewOK(ctx)}, nil
+}
+
+func shareUpdateError(ctx context.Context, err error) *ocm.UpdateOCMShareResponse {
+	if errors.Is(err, share.ErrShareNotFound) {
+		return &ocm.UpdateOCMShareResponse{Status: status.NewNotFound(ctx, "share does not exist")}
+	}
+	return &ocm.UpdateOCMShareResponse{Status: status.NewInternal(ctx, "error updating share")}
+}
+
+func finishVersionedShareUpdate(ctx context.Context, user *userpb.User, repo share.VersionedRepository, written, previous *ocm.Share, outcome client.DeliveryOutcome) *ocm.UpdateOCMShareResponse {
+	id := written.GetId()
+	log := appctx.GetLogger(ctx)
+	switch outcome {
+	case client.DeliveryDelivered:
+		return &ocm.UpdateOCMShareResponse{Status: status.NewOK(ctx)}
+	case client.DeliveryNotSent, client.DeliveryRejected:
+		// A caller can disconnect while a definite pre-dispatch failure is
+		// returned. Give the repository a bounded opportunity to restore.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		ref := &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: id}}
+		restored, err := repo.RestoreShareIfUnchanged(cleanup, user, ref, written, previous)
+		switch {
+		case err != nil && !errors.Is(err, share.ErrShareNotFound):
+			log.Error().Str("share_id", id.GetOpaqueId()).Msg("error restoring OCM share")
+		case !restored:
+			log.Warn().Str("share_id", id.GetOpaqueId()).Msg("concurrent change; not restored")
 		}
+		return &ocm.UpdateOCMShareResponse{Status: status.NewInternal(ctx, "OCM permission notification was not delivered")}
+	default:
+		const warning = "Remote OCM notification delivery is unconfirmed"
+		log.Warn().Str("share_id", id.GetOpaqueId()).Msg(warning)
 		return &ocm.UpdateOCMShareResponse{
-			Status: status.NewInternal(ctx, "error updating share"),
-		}, nil
-	}
-
-	err = s.notify(ctx, client.SHARE_CHANGE_PERMISSION, uShare)
-	if err != nil {
-		// Disallow update if the remoter provider could not be notified to avoid inconsistencies
-		// between the local and remote shares. User still can delete the share.
-		err = fmt.Errorf("error notifying ocm remote provider: %w", err)
-		appctx.GetLogger(ctx).Err(err).Send()
-
-		// Revert the share changes.
-		if _, err := s.repo.StoreShare(ctx, getShareRes.GetShare()); err != nil {
-			appctx.GetLogger(ctx).Err(err).Msg("error reverting ocm share changes")
+			Status: status.NewOK(ctx),
+			Opaque: utils.AppendPlainToOpaque(&typespb.Opaque{}, client.NotificationWarningKey, warning),
 		}
-		return &ocm.UpdateOCMShareResponse{
-			Status: status.NewInternal(ctx, err.Error()),
-		}, nil
 	}
-
-	return &ocm.UpdateOCMShareResponse{
-		Status: status.NewOK(ctx),
-	}, nil
 }
 
 func (s *service) ListReceivedOCMShares(ctx context.Context, req *ocm.ListReceivedOCMSharesRequest) (*ocm.ListReceivedOCMSharesResponse, error) {
@@ -570,34 +596,30 @@ func (s *service) GetReceivedOCMShare(ctx context.Context, req *ocm.GetReceivedO
 }
 
 // https://cs3org.github.io/OCM-API/docs.html?branch=develop&repo=OCM-API&user=cs3org#/paths/~1notifications/post
-func (s *service) notify(ctx context.Context, notificationType string, share *ocm.Share) error {
+func (s *service) notify(ctx context.Context, notificationType string, share *ocm.Share) client.DeliveryOutcome {
 	gatewayClient, err := s.gatewaySelector.Next()
 	if err != nil {
-		return err
+		return client.DeliveryNotSent
 	}
+	grantee := share.GetGrantee().GetUserId()
 	providerInfoResp, err := gatewayClient.GetInfoByDomain(ctx, &ocmprovider.GetInfoByDomainRequest{
-		Domain: share.GetGrantee().GetUserId().GetIdp(),
+		Domain: grantee.GetIdp(),
 	})
-	if err != nil {
-		return err
-	}
-	if providerInfoResp.Status.Code != rpc.Code_CODE_OK {
-		return fmt.Errorf("error getting provider info: %s", providerInfoResp.Status.Message)
+	if err != nil || providerInfoResp.GetStatus().GetCode() != rpc.Code_CODE_OK {
+		return client.DeliveryNotSent
 	}
 	ocmEndpoint, err := getOCMEndpoint(providerInfoResp.GetProviderInfo())
 	if err != nil {
-		return err
+		return client.DeliveryNotSent
 	}
 
-	notification := &client.Notification{}
+	notification := &client.Notification{Grantee: grantee.GetOpaqueId()}
 	switch notificationType {
 	case client.SHARE_UNSHARED:
-		notification.Grantee = share.GetGrantee().GetUserId().GetOpaqueId()
 	case client.SHARE_CHANGE_PERMISSION:
-		notification.Grantee = share.GetGrantee().GetUserId().GetOpaqueId()
 		notification.Protocols = s.getProtocols(ctx, share)
 	default:
-		return fmt.Errorf("unknown notification type: %s", notificationType)
+		return client.DeliveryNotSent
 	}
 
 	newShareReq := &client.NotificationRequest{
@@ -606,10 +628,6 @@ func (s *service) notify(ctx context.Context, notificationType string, share *oc
 		ProviderId:       share.GetId().GetOpaqueId(),
 		Notification:     notification,
 	}
-	err = s.client.NotifyRemote(ctx, ocmEndpoint, newShareReq)
-	if err != nil {
-		appctx.GetLogger(ctx).Err(err).Msg("error notifying ocm remote provider")
-		return err
-	}
-	return nil
+	outcome, _ := s.client.NotifyRemoteWithOutcome(ctx, ocmEndpoint, newShareReq)
+	return outcome
 }

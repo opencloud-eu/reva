@@ -62,6 +62,13 @@ type Repository interface {
 	UpdateReceivedShare(ctx context.Context, user *userpb.User, share *ocm.ReceivedShare, fieldMask *field_mask.FieldMask) (*ocm.ReceivedShare, error)
 }
 
+// VersionedRepository supports conditional rollback of an outgoing share update.
+type VersionedRepository interface {
+	UpdateShareWithPrevious(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, fields ...*ocm.UpdateOCMShareRequest_UpdateField) (previous, written *ocm.Share, err error)
+	// RestoreShareIfUnchanged uses an ID reference and restores only the access methods and expiration.
+	RestoreShareIfUnchanged(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, written, previous *ocm.Share) (bool, error)
+}
+
 // ResourceIDFilter is an abstraction for creating filter by resource id.
 func ResourceIDFilter(id *provider.ResourceId) *ocm.ListOCMSharesRequest_Filter {
 	return &ocm.ListOCMSharesRequest_Filter{
