@@ -120,20 +120,18 @@ func (h *wkocmHandler) init(c *OcmProviderConfig) {
 	// now prepare the enabled one
 	d.Enabled = true
 	d.Endpoint, _ = url.JoinPath(c.Endpoint, c.OCMPrefix)
-	rtProtos := map[string]string{}
-	// webdav is always enabled
-	rtProtos["webdav"] = filepath.Join(endpointURL.Path, c.WebdavRoot)
+	webdavRoot := filepath.Join(endpointURL.Path, c.WebdavRoot)
+	fileProtocols := map[string]string{"webdav": webdavRoot}
 	if c.EnableWebapp {
-		rtProtos["webapp"] = filepath.Join(endpointURL.Path, c.WebappRoot)
+		fileProtocols["webapp"] = filepath.Join(endpointURL.Path, c.WebappRoot)
 	}
 	if c.EnableDatatx {
-		rtProtos["datatx"] = filepath.Join(endpointURL.Path, c.WebdavRoot)
+		fileProtocols["datatx"] = webdavRoot
 	}
-	d.ResourceTypes = []resourceTypes{{
-		Name:       "file",           // so far we only support `file`
-		ShareTypes: []string{"user"}, // so far we only support `user`
-		Protocols:  rtProtos,         // expose the protocols as per configuration
-	}}
+	d.ResourceTypes = []resourceTypes{
+		{Name: "file", ShareTypes: []string{"user"}, Protocols: fileProtocols},
+		{Name: "folder", ShareTypes: []string{"user"}, Protocols: map[string]string{"webdav": webdavRoot}},
+	}
 	// for now, we hardcoded the capabilities, as this is currently only advisory
 	d.Capabilities = []string{"invites", "webdav-uri", "protocol-object", "invite-wayf"}
 	d.InviteAcceptDialog, _ = url.JoinPath(c.Endpoint, c.InviteAcceptDialog)

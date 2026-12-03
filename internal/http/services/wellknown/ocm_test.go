@@ -15,11 +15,87 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/rs/zerolog"
 )
+
+func TestOCMDiscoveryResourceTypes(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  map[string]any
+		enabled bool
+		want    []resourceTypes
+	}{
+		{
+			name:    "enabled defaults",
+			config:  map[string]any{"endpoint": "https://example.org"},
+			enabled: true,
+			want: []resourceTypes{
+				{Name: "file", ShareTypes: []string{"user"}, Protocols: map[string]string{"webdav": "/remote.php/dav/ocm"}},
+				{Name: "folder", ShareTypes: []string{"user"}, Protocols: map[string]string{"webdav": "/remote.php/dav/ocm"}},
+			},
+		},
+		{
+			name: "configured file protocols",
+			config: map[string]any{
+				"endpoint":      "https://example.org/base",
+				"webdav_root":   "/dav/ocm",
+				"webapp_root":   "/apps",
+				"enable_webapp": true,
+				"enable_datatx": true,
+			},
+			enabled: true,
+			want: []resourceTypes{
+				{Name: "file", ShareTypes: []string{"user"}, Protocols: map[string]string{
+					"webdav": "/base/dav/ocm", "datatx": "/base/dav/ocm", "webapp": "/base/apps",
+				}},
+				{Name: "folder", ShareTypes: []string{"user"}, Protocols: map[string]string{"webdav": "/base/dav/ocm"}},
+			},
+		},
+		{
+			name: "disabled",
+			want: []resourceTypes{
+				{Name: "file", ShareTypes: []string{}, Protocols: map[string]string{}},
+			},
+		},
+	}
+	routes := []struct{ path, agent, apiVersion string }{
+		{"/.well-known/ocm", "", OCMAPIVersion},
+		{"/ocm-provider", "Nextcloud Server Crawler", "1.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := map[string]any{}
+			if tt.config != nil {
+				cfg["ocmprovider"] = tt.config
+			}
+			log := zerolog.Nop()
+			service, err := New(cfg, &log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, route := range routes {
+				response := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodGet, route.path, nil)
+				request.Header.Set("User-Agent", route.agent)
+				service.Handler().ServeHTTP(response, request)
+				var discovery OcmDiscoveryData
+				if err := json.Unmarshal(response.Body.Bytes(), &discovery); err != nil {
+					t.Fatal(err)
+				}
+				if response.Code != http.StatusOK || discovery.Enabled != tt.enabled || discovery.APIVersion != route.apiVersion {
+					t.Fatalf("%s returned status %d and discovery %s", route.path, response.Code, response.Body)
+				}
+				if !reflect.DeepEqual(discovery.ResourceTypes, tt.want) {
+					t.Errorf("%s returned resource types %+v, want %+v", route.path, discovery.ResourceTypes, tt.want)
+				}
+			}
+		})
+	}
+}
 
 func TestOCMKeyPublication(t *testing.T) {
 	public, private, err := ed25519.GenerateKey(rand.Reader)
