@@ -31,6 +31,8 @@ import (
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
+	"github.com/gofrs/flock"
+	renameio "github.com/google/renameio/v2"
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	"google.golang.org/genproto/protobuf/field_mask"
@@ -53,19 +55,60 @@ func New(m map[string]interface{}) (share.Repository, error) {
 		return nil, err
 	}
 
-	// load or create file
+	if err := os.MkdirAll(filepath.Dir(c.File), 0700); err != nil {
+		return nil, err
+	}
+	file, err := resolveShareFile(c.File)
+	if err != nil {
+		return nil, errors.Wrap(err, "error resolving the share file")
+	}
+	c.File = file
+	mgr := &mgr{c: &c}
+	unlock, err := mgr.lock(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	model, err := loadOrCreate(c.File)
 	if err != nil {
 		err = errors.Wrap(err, "error loading the file containing the shares")
 		return nil, err
 	}
 
-	mgr := &mgr{
-		c:     &c,
-		model: model,
-	}
+	mgr.model = model
 
 	return mgr, nil
+}
+
+// Resolve the target before taking the sidecar lock or replacing the JSON file.
+// The last component may be absent, including behind a configured symlink.
+func resolveShareFile(file string) (string, error) {
+	for range 40 {
+		dir, err := filepath.EvalSymlinks(filepath.Dir(file))
+		if err != nil {
+			return "", err
+		}
+		file = filepath.Join(dir, filepath.Base(file))
+		info, err := os.Lstat(file)
+		if os.IsNotExist(err) {
+			return file, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return file, nil
+		}
+		target, err := os.Readlink(file)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(dir, target)
+		}
+		file = target
+	}
+	return "", errors.New("too many symlinks in share file path")
 }
 
 func loadOrCreate(file string) (*shareModel, error) {
@@ -180,23 +223,39 @@ func (c *config) ApplyDefaults() {
 }
 
 type mgr struct {
-	c          *config
-	sync.Mutex // concurrent access to the file
-	model      *shareModel
+	c     *config
+	mu    sync.Mutex
+	model *shareModel
+}
+
+// Lock the sidecar for the entire read/modify/write sequence, including when
+// different OCM services have opened the same JSON repository.
+func (m *mgr) lock(ctx context.Context) (func(), error) {
+	file := flock.New(m.c.File + ".lock")
+	locked, err := file.TryLockContext(ctx, 10*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	if !locked {
+		return nil, ctx.Err()
+	}
+	m.mu.Lock()
+	return func() {
+		m.mu.Unlock()
+		_ = file.Close()
+	}, nil
 }
 
 func (m *mgr) save() error {
-	f, err := os.OpenFile(m.c.File, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	encoded, err := json.Marshal(m.model)
 	if err != nil {
-		return errors.Wrap(err, "error opening file "+m.c.File)
+		return err
 	}
-	defer f.Close()
-
-	if err := json.NewEncoder(f).Encode(m.model); err != nil {
-		return errors.Wrap(err, "error encoding to json")
+	info, err := os.Stat(m.c.File)
+	if err != nil {
+		return err
 	}
-
-	return f.Sync()
+	return renameio.WriteFile(m.c.File, append(encoded, '\n'), info.Mode().Perm(), renameio.WithTempDir(filepath.Dir(m.c.File)))
 }
 
 func (m *mgr) load() error {
@@ -225,8 +284,11 @@ func genID() string {
 }
 
 func (m *mgr) StoreShare(ctx context.Context, ocmshare *ocm.Share) (*ocm.Share, error) {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -279,13 +341,13 @@ func cloneReceivedShare(s *ocm.ReceivedShare) (*ocm.ReceivedShare, error) {
 }
 
 func (m *mgr) GetShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) (*ocm.Share, error) {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
-	var (
-		s   *ocm.Share
-		err error
-	)
+	var s *ocm.Share
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -341,8 +403,11 @@ func (m *mgr) getByKey(ctx context.Context, key *ocm.ShareKey) (*ocm.Share, erro
 }
 
 func (m *mgr) DeleteShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) error {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return err
@@ -390,8 +455,11 @@ func receivedShareEqual(ref *ocm.ShareReference, s *ocm.ReceivedShare) bool {
 
 // UpdateShare updates the share with the given fields.
 func (m *mgr) UpdateShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, fields ...*ocm.UpdateOCMShareRequest_UpdateField) (*ocm.Share, error) {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := m.load(); err != nil {
 		return nil, err
 	}
@@ -477,8 +545,11 @@ func (m *mgr) UpdateShare(ctx context.Context, user *userpb.User, ref *ocm.Share
 func (m *mgr) ListShares(ctx context.Context, user *userpb.User, filters []*ocm.ListOCMSharesRequest_Filter) ([]*ocm.Share, error) {
 	var ss []*ocm.Share
 
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -506,8 +577,11 @@ func (m *mgr) ListShares(ctx context.Context, user *userpb.User, filters []*ocm.
 }
 
 func (m *mgr) StoreReceivedShare(ctx context.Context, share *ocm.ReceivedShare) (*ocm.ReceivedShare, error) {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -540,8 +614,11 @@ func (m *mgr) StoreReceivedShare(ctx context.Context, share *ocm.ReceivedShare) 
 
 func (m *mgr) ListReceivedShares(ctx context.Context, user *userpb.User) ([]*ocm.ReceivedShare, error) {
 	var rss []*ocm.ReceivedShare
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -561,13 +638,20 @@ func (m *mgr) ListReceivedShares(ctx context.Context, user *userpb.User) ([]*ocm
 }
 
 func (m *mgr) GetReceivedShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) (*ocm.ReceivedShare, error) {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
 	}
 
+	return m.getReceivedShare(user, ref)
+}
+
+func (m *mgr) getReceivedShare(user *userpb.User, ref *ocm.ShareReference) (*ocm.ReceivedShare, error) {
 	for _, share := range m.model.ReceivedShares {
 		if receivedShareEqual(ref, share) {
 			if share.Grantee.Type == provider.GranteeType_GRANTEE_TYPE_USER && utils.UserEqual(user.Id, share.Grantee.GetUserId()) {
@@ -579,8 +663,11 @@ func (m *mgr) GetReceivedShare(ctx context.Context, user *userpb.User, ref *ocm.
 }
 
 func (m *mgr) DeleteReceivedShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) error {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return err
@@ -596,15 +683,18 @@ func (m *mgr) DeleteReceivedShare(ctx context.Context, user *userpb.User, ref *o
 }
 
 func (m *mgr) UpdateReceivedShare(ctx context.Context, user *userpb.User, share *ocm.ReceivedShare, fieldMask *field_mask.FieldMask) (*ocm.ReceivedShare, error) {
-	rs, err := m.GetReceivedShare(ctx, user, &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: share.Id}})
+	unlock, err := m.lock(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	m.Lock()
-	defer m.Unlock()
-
+	defer unlock()
 	if err := m.load(); err != nil {
+		return nil, err
+	}
+
+	ref := &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: share.Id}}
+	rs, err := m.getReceivedShare(user, ref)
+	if err != nil {
 		return nil, err
 	}
 

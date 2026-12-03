@@ -78,3 +78,20 @@ var ErrShareAlreadyExisting = errtypes.AlreadyExists("share already exists")
 
 // ErrShareNotFound is the error returned where the share does not exist.
 var ErrShareNotFound = errtypes.NotFound("share not found")
+
+// RemoteShare identifies a received share using the provider's identity and ID.
+type RemoteShare struct {
+	SenderDomain string
+	ProviderID   string
+	ResourceType provider.ResourceType
+	ShareType    ocm.ShareType
+}
+
+// RemoteRepository supports operations that select and mutate a received share
+// by its remote identity within one repository transaction.
+type RemoteRepository interface {
+	GetReceivedShareByRemote(context.Context, RemoteShare) (*ocm.ReceivedShare, error)
+	// UpdateReceivedShareByRemote saves the protocols returned by the callback. A nil list or an error leaves the share unchanged.
+	UpdateReceivedShareByRemote(context.Context, RemoteShare, func(*ocm.ReceivedShare) ([]*ocm.Protocol, error)) error
+	DeleteReceivedShareByRemote(context.Context, RemoteShare) (*ocm.ReceivedShare, error)
+}

@@ -38,6 +38,7 @@ func init() {
 
 type svc struct {
 	router chi.Router
+	ocm    *wkocmHandler
 	Conf   *config
 }
 
@@ -65,8 +66,8 @@ func New(m map[string]interface{}, log *zerolog.Logger) (global.Service, error) 
 }
 
 func (s *svc) routerInit(log *zerolog.Logger) error {
-	wkocmHandler := new(wkocmHandler)
-	wkocmHandler.init(&s.Conf.OCMProvider)
+	s.ocm = new(wkocmHandler)
+	s.ocm.init(&s.Conf.OCMProvider)
 	if path := s.Conf.OCMProvider.HTTPSigKeyFile; path != "" {
 		key, err := httpsig.LoadKey(path)
 		if err != nil {
@@ -76,7 +77,7 @@ func (s *svc) routerInit(log *zerolog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("encode OCM JWKS: %w", err)
 		}
-		if wkocmHandler.data.JWKSURI == "" {
+		if s.ocm.data.JWKSURI == "" {
 			log.Warn().Msg("Set wellknown.ocmprovider.endpoint to an absolute HTTPS URL with a valid host and port and no credentials to advertise jwksUri")
 		}
 		s.router.Get(jwksPath, func(w http.ResponseWriter, r *http.Request) {
@@ -86,9 +87,16 @@ func (s *svc) routerInit(log *zerolog.Logger) error {
 			}
 		})
 	}
-	s.router.Get("/.well-known/ocm", wkocmHandler.Ocm)
-	s.router.Get("/ocm-provider", wkocmHandler.Ocm)
+	s.router.Get("/.well-known/ocm", s.ocm.Ocm)
+	s.router.Get("/ocm-provider", s.ocm.Ocm)
 	return nil
+}
+
+// AdvertiseNotifications is called during startup once the notification receiver is enabled.
+func (s *svc) AdvertiseNotifications() {
+	if s.ocm.data.Enabled {
+		s.ocm.data.Capabilities = append(s.ocm.data.Capabilities, "notifications")
+	}
 }
 
 func (s *svc) Close() error {
