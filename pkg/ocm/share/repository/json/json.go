@@ -461,6 +461,10 @@ func (m *mgr) UpdateShare(ctx context.Context, user *userpb.User, ref *ocm.Share
 }
 
 func (m *mgr) UpdateShareWithPrevious(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, fields ...*ocm.UpdateOCMShareRequest_UpdateField) (*ocm.Share, *ocm.Share, error) {
+	return m.UpdateShareWithValidation(ctx, user, ref, nil, fields...)
+}
+
+func (m *mgr) UpdateShareWithValidation(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, validate func(previous, candidate *ocm.Share) error, fields ...*ocm.UpdateOCMShareRequest_UpdateField) (*ocm.Share, *ocm.Share, error) {
 	unlock, err := m.lock(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -469,10 +473,10 @@ func (m *mgr) UpdateShareWithPrevious(ctx context.Context, user *userpb.User, re
 	if err := m.load(); err != nil {
 		return nil, nil, err
 	}
-	for _, s := range m.model.Shares {
-		if sharesEqual(ref, s) {
-			if utils.UserEqual(user.GetId(), s.GetOwner()) || utils.UserEqual(user.GetId(), s.GetCreator()) {
-				previous := proto.Clone(s).(*ocm.Share)
+	for _, previous := range m.model.Shares {
+		if sharesEqual(ref, previous) {
+			if utils.UserEqual(user.GetId(), previous.GetOwner()) || utils.UserEqual(user.GetId(), previous.GetCreator()) {
+				s := proto.CloneOf(previous)
 				for _, f := range fields {
 					if exp := f.GetExpiration(); exp != nil {
 						s.Expiration = exp
@@ -527,6 +531,12 @@ func (m *mgr) UpdateShareWithPrevious(ctx context.Context, user *userpb.User, re
 						}
 
 						s.AccessMethods = newAccesMethods
+					}
+				}
+
+				if validate != nil {
+					if err := validate(previous, s); err != nil {
+						return nil, nil, err
 					}
 				}
 

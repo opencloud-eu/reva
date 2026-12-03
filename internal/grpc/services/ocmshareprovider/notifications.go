@@ -17,6 +17,7 @@ import (
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
 	storage "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/ocmd"
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/client"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
@@ -26,6 +27,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/rs/zerolog"
+	"google.golang.org/protobuf/proto"
 )
 
 type notificationSender struct {
@@ -39,7 +41,8 @@ type notificationSender struct {
 type outboundNotification struct {
 	peer         string
 	endpoint     *url.URL
-	resourceType string // set only for the signed route
+	signed       bool
+	resourceType string
 }
 
 func newNotificationSender(c *config, log *zerolog.Logger) (*notificationSender, error) {
@@ -87,7 +90,7 @@ func shareIDReference(sh *ocm.Share) *ocm.ShareReference {
 	return &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: sh.GetId()}}
 }
 
-func (s *service) prepareNotification(ctx context.Context, sh *ocm.Share) (*outboundNotification, error) {
+func (s *service) prepareNotification(ctx context.Context, sh *ocm.Share, needResourceType bool) (*outboundNotification, error) {
 	if s.notifications.peers == nil {
 		return nil, errors.New("strict OCM notification policy requires standard_notifications")
 	}
@@ -95,10 +98,10 @@ func (s *service) prepareNotification(ctx context.Context, sh *ocm.Share) (*outb
 	if err != nil {
 		return nil, errors.New("could not contact the OCM gateway")
 	}
-	return s.notifications.prepare(ctx, g, sh)
+	return s.notifications.prepare(ctx, g, sh, needResourceType)
 }
 
-func (s *notificationSender) prepare(ctx context.Context, g gateway.GatewayAPIClient, sh *ocm.Share) (*outboundNotification, error) {
+func (s *notificationSender) prepare(ctx context.Context, g gateway.GatewayAPIClient, sh *ocm.Share, needResourceType bool) (*outboundNotification, error) {
 	grantee := sh.GetGrantee().GetUserId()
 	domain, err := providerdomain.CanonicalOCMHost(grantee.GetIdp())
 	if err != nil || grantee.GetOpaqueId() == "" || sh.GetId().GetOpaqueId() == "" {
@@ -116,6 +119,10 @@ func (s *notificationSender) prepare(ctx context.Context, g gateway.GatewayAPICl
 		return nil, errors.New("OCM notification signing key is unavailable")
 	}
 	if slices.Contains(discovery.Capabilities, "notifications") {
+		notice := &outboundNotification{peer: domain, endpoint: endpoint, signed: true}
+		if !needResourceType {
+			return notice, nil
+		}
 		resource := sh.GetResourceId()
 		if resource.GetOpaqueId() == "" {
 			return nil, errors.New("OCM notification requires a resource ID")
@@ -128,7 +135,8 @@ func (s *notificationSender) prepare(ctx context.Context, g gateway.GatewayAPICl
 		if resourceType == "unknown" {
 			return nil, errors.New("OCM notification requires a file or folder")
 		}
-		return &outboundNotification{peer: domain, endpoint: endpoint, resourceType: resourceType}, nil
+		notice.resourceType = resourceType
+		return notice, nil
 	}
 
 	if s.strict || slices.Contains(discovery.Capabilities, "http-sig") || slices.Contains(discovery.Capabilities, "http-request-signatures") ||
@@ -173,17 +181,42 @@ func webDAVPermissions(permissions *storage.ResourcePermissions) []string {
 	return perms
 }
 
-// notificationPermissions projects the stored WebDAV methods onto one standard snapshot.
-func notificationPermissions(sh *ocm.Share) ([]string, error) {
+var errUnrepresentablePermissions = errors.New("this WebDAV permission set cannot be conveyed to the federated peer")
+
+// standardWebDAVPermissions accepts only snapshots whose read and write
+// operations can be represented by the common OCM WebDAV vocabulary.
+func standardWebDAVPermissions(native *storage.ResourcePermissions, resourceType string) ([]string, error) {
+	permissions := append([]string{}, webDAVPermissions(native)...)
+	// A file editor lacks delete. The standard write token includes it.
+	// An upload-only grant cannot be described by the supported role snapshots.
+	if native.GetInitiateFileUpload() && (resourceType != "folder" || !native.GetInitiateFileDownload()) {
+		return nil, errUnrepresentablePermissions
+	}
+
+	comparable := &storage.ResourcePermissions{}
+	if native != nil {
+		comparable = proto.CloneOf(native)
+		// Listing grants and reading/restoring versions are sender-local role options.
+		comparable.ListGrants = false
+		comparable.ListFileVersions = false
+		comparable.RestoreFileVersion = false
+	}
+	opaque := utils.AppendPlainToOpaque(&typespb.Opaque{}, "resourceType", resourceType)
+	expected := (&ocmd.WebDAV{Permissions: permissions}).ToOCMProtocol(opaque).GetWebdavOptions().GetPermissions().GetPermissions()
+	if !proto.Equal(expected, comparable) {
+		return nil, errUnrepresentablePermissions
+	}
+	return permissions, nil
+}
+
+// notificationPermissions projects the candidate WebDAV methods onto one standard snapshot.
+func notificationPermissions(sh *ocm.Share, resourceType string) ([]string, error) {
 	var perms []string
 	for _, method := range sh.GetAccessMethods() {
 		if webdav := method.GetWebdavOptions(); webdav != nil {
-			current := webDAVPermissions(webdav.GetPermissions())
-			if current == nil {
-				current = []string{}
-			}
-			if perms != nil && !slices.Equal(perms, current) {
-				return nil, errors.New("OCM notification cannot represent conflicting WebDAV permissions")
+			current, err := standardWebDAVPermissions(webdav.GetPermissions(), resourceType)
+			if err != nil || (perms != nil && !slices.Equal(perms, current)) {
+				return nil, errUnrepresentablePermissions
 			}
 			perms = current
 		}
@@ -198,7 +231,7 @@ func (s *service) sendNotification(ctx context.Context, notice *outboundNotifica
 
 	var outcome client.DeliveryOutcome
 	var err error
-	if notice.resourceType == "" {
+	if !notice.signed {
 		outcome, err = client.NotifyLegacyPeer(ctx, hc, notice.endpoint, s.legacyNotification(ctx, kind, sh))
 	} else {
 		file := client.StandardNotificationFile{ProviderID: sh.GetId().GetOpaqueId(), Permissions: permissions}
@@ -236,26 +269,57 @@ func (s *service) updateWithNotification(ctx context.Context, user *userpb.User,
 	noticeCtx, cancel := context.WithTimeout(ctx, s.notifications.timeout)
 	defer cancel()
 
-	notice, err := s.prepareNotification(noticeCtx, current)
+	permissionUpdate := slices.ContainsFunc(req.GetField(), func(field *ocm.UpdateOCMShareRequest_UpdateField) bool {
+		return field.GetAccessMethods() != nil
+	})
+	notice, err := s.prepareNotification(noticeCtx, current, permissionUpdate)
 	if err != nil {
 		return &ocm.UpdateOCMShareResponse{Status: status.NewInternal(ctx, err.Error())}, nil
 	}
 
-	previous, written, err := repository.UpdateShareWithPrevious(noticeCtx, user, shareIDReference(current), req.Field...)
+	ref := shareIDReference(current)
+	if notice.signed && !permissionUpdate {
+		// Standard notifications carry permission snapshots. Expiry is local.
+		if _, _, err := repository.UpdateShareWithPrevious(noticeCtx, user, ref, req.Field...); err != nil {
+			return shareUpdateError(ctx, err), nil
+		}
+		return &ocm.UpdateOCMShareResponse{Status: status.NewOK(ctx)}, nil
+	}
+
+	var previous, written *ocm.Share
+	var permissions *[]string
+	if !notice.signed {
+		previous, written, err = repository.UpdateShareWithPrevious(noticeCtx, user, ref, req.Field...)
+	} else {
+		validating, ok := repository.(share.ValidatingVersionedRepository)
+		if !ok {
+			return &ocm.UpdateOCMShareResponse{Status: status.NewUnimplemented(ctx, nil, "signed OCM permission updates require repository validation")}, nil
+		}
+		previous, written, err = validating.UpdateShareWithValidation(noticeCtx, user, ref, func(before, candidate *ocm.Share) error {
+			perms, err := notificationPermissions(candidate, notice.resourceType)
+			if err != nil {
+				return err
+			}
+			if perms != nil {
+				permissions = &perms
+				return nil
+			}
+			if slices.ContainsFunc(before.GetAccessMethods(), func(method *ocm.AccessMethod) bool {
+				return method.GetWebdavOptions() != nil
+			}) {
+				return errUnrepresentablePermissions
+			}
+			return nil
+		}, req.Field...)
+	}
+	if errors.Is(err, errUnrepresentablePermissions) {
+		return &ocm.UpdateOCMShareResponse{Status: status.NewInvalidArg(ctx, err.Error())}, nil
+	}
 	if err != nil {
 		return shareUpdateError(ctx, err), nil
 	}
-	var permissions *[]string
-	if notice.resourceType != "" {
-		perms, err := notificationPermissions(written)
-		if err != nil {
-			appctx.GetLogger(ctx).Warn().Str("share_id", written.GetId().GetOpaqueId()).Msg(err.Error())
-			return finishVersionedShareUpdate(ctx, user, repository, written, previous, client.DeliveryNotSent), nil
-		}
-		if perms == nil {
-			return shareUpdateWarning(ctx, written, "OCM standard notifications cannot convey a Webapp permission change"), nil
-		}
-		permissions = &perms
+	if notice.signed && permissions == nil {
+		return shareUpdateWarning(ctx, written, "OCM standard notifications cannot convey a Webapp permission change"), nil
 	}
 	outcome := s.sendNotification(noticeCtx, notice, client.SHARE_CHANGE_PERMISSION, written, permissions)
 	return finishVersionedShareUpdate(ctx, user, repository, written, previous, outcome), nil

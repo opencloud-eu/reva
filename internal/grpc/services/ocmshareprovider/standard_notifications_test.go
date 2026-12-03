@@ -34,10 +34,12 @@ import (
 	ocmsvc "github.com/opencloud-eu/reva/v3/internal/grpc/services/ocmcore"
 	"github.com/opencloud-eu/reva/v3/internal/http/services/ocmd"
 	"github.com/opencloud-eu/reva/v3/internal/http/services/wellknown"
+	"github.com/opencloud-eu/reva/v3/pkg/conversions"
 	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/client"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/notification/peer"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/share"
 	jsonrepo "github.com/opencloud-eu/reva/v3/pkg/ocm/share/repository/json"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
 	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
@@ -300,41 +302,67 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 				}
 			}
 
-			for _, tc := range []struct {
-				permissions      []string
-				download, upload bool
-			}{
-				{[]string{"read"}, true, false},
-				{[]string{"read", "write"}, true, true},
-				{[]string{"write"}, false, true},
-				{[]string{}, false, false},
-			} {
-				req := notificationUpdate(ref, tc.upload)
-				req.Field[0].GetAccessMethods().GetWebdavOptions().Permissions.InitiateFileDownload = tc.download
-				res := update(req)
+			permissionUpdate := func(p *storage.ResourcePermissions) *ocm.UpdateOCMShareRequest {
+				request := notificationUpdate(ref, false)
+				request.Field[0].GetAccessMethods().GetWebdavOptions().Permissions = p
+				return request
+			}
+			viewer := conversions.NewViewerRole().CS3ResourcePermissions()
+			editor := conversions.NewEditorRole().CS3ResourcePermissions()
+			type snapshotCase struct {
+				native *storage.ResourcePermissions
+				wire   []string
+			}
+			snapshots := []snapshotCase{{viewer, []string{"read"}}}
+			if kind == storage.ResourceType_RESOURCE_TYPE_CONTAINER {
+				snapshots = append(snapshots, snapshotCase{editor, []string{"read", "write"}})
+			}
+			snapshots = append(snapshots, snapshotCase{&storage.ResourcePermissions{}, []string{}})
+			for _, snapshot := range snapshots {
+				res := update(permissionUpdate(snapshot.native))
 				require.Nil(t, res.GetOpaque())
-				encoded, err := json.Marshal(tc.permissions)
+				encoded, err := json.Marshal(snapshot.wire)
 				require.NoError(t, err)
 				expectWire(client.SHARE_CHANGE_PERMISSION, `,"permissions":`+string(encoded), http.StatusCreated, true)
-				want := (&ocmd.WebDAV{Permissions: tc.permissions}).ToOCMProtocol(utils.AppendPlainToOpaque(&types.Opaque{}, "resourceType", resourceType)).GetWebdavOptions().GetPermissions().GetPermissions()
-				require.True(t, proto.Equal(want, read(receivedRef)))
+				require.True(t, proto.Equal(snapshot.native, read(receivedRef)))
 				require.False(t, read(decoy).GetInitiateFileUpload())
+			}
+
+			reshare := proto.CloneOf(viewer)
+			reshare.AddGrant = true
+			deleteWithoutWrite := proto.CloneOf(viewer)
+			deleteWithoutWrite.Delete = true
+			unsupported := []*storage.ResourcePermissions{
+				conversions.NewUploaderRole().CS3ResourcePermissions(),
+				conversions.NewFileEditorRole().CS3ResourcePermissions(),
+				reshare,
+				deleteWithoutWrite,
+			}
+			for _, perms := range unsupported {
+				prior = getLocal()
+				remoteBefore := read(receivedRef)
+				res, err := s.UpdateOCMShare(ownerCtx, permissionUpdate(perms))
+				require.NoError(t, err)
+				require.Equal(t, rpc.Code_CODE_INVALID_ARGUMENT, res.GetStatus().GetCode(), res.GetStatus().GetMessage())
+				require.True(t, proto.Equal(prior, getLocal()), "a refused update must leave the local share version untouched")
+				require.True(t, proto.Equal(remoteBefore, read(receivedRef)))
+				require.Empty(t, receivedHTTP)
 			}
 
 			otherKey, err := httpsig.LoadKey(standardKeyFile(t))
 			require.NoError(t, err)
 			s.notifications.key = otherKey
-			response := update(notificationUpdate(ref, true))
-			expectWire(client.SHARE_CHANGE_PERMISSION, `,"permissions":["read","write"]`, http.StatusUnauthorized, false)
+			response := update(permissionUpdate(viewer))
+			expectWire(client.SHARE_CHANGE_PERMISSION, `,"permissions":["read"]`, http.StatusUnauthorized, false)
 			require.NotEmpty(t, utils.ReadPlainFromOpaque(response.GetOpaque(), client.NotificationWarningKey))
-			require.True(t, getLocal().GetAccessMethods()[0].GetWebdavOptions().GetPermissions().GetInitiateFileUpload())
-			require.False(t, read(receivedRef).GetInitiateFileUpload())
+			require.True(t, proto.Equal(viewer, getLocal().GetAccessMethods()[0].GetWebdavOptions().GetPermissions()))
+			require.False(t, read(receivedRef).GetInitiateFileDownload())
 
 			extraStats := 0
 			if tc.profile == "extended" {
 				malformedRecipient.Store(true)
 				prior = getLocal()
-				response, err := s.UpdateOCMShare(ownerCtx, notificationUpdate(ref, false))
+				response, err := s.UpdateOCMShare(ownerCtx, permissionUpdate(viewer))
 				require.NoError(t, err)
 				require.Equal(t, rpc.Code_CODE_INTERNAL, response.GetStatus().GetCode())
 				require.True(t, proto.Equal(prior, getLocal()))
@@ -343,10 +371,10 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 
 				s.notifications.key = signer
 				malformedSender.Store(true)
-				response = update(notificationUpdate(ref, true))
-				expectWire(client.SHARE_CHANGE_PERMISSION, `,"permissions":["read","write"]`, http.StatusUnauthorized, true)
+				response = update(permissionUpdate(viewer))
+				expectWire(client.SHARE_CHANGE_PERMISSION, `,"permissions":["read"]`, http.StatusUnauthorized, true)
 				require.NotEmpty(t, utils.ReadPlainFromOpaque(response.GetOpaque(), client.NotificationWarningKey))
-				require.False(t, read(receivedRef).GetInitiateFileUpload())
+				require.False(t, read(receivedRef).GetInitiateFileDownload())
 				malformedSender.Store(false)
 				extraStats++
 			}
@@ -375,24 +403,31 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 			_, err = s.repo.GetShare(ownerCtx, localOwner, ref)
 			require.Error(t, err)
 			require.Empty(t, receivedHTTP)
-			require.Equal(t, 7+extraStats, statCount)
+			require.Equal(t, len(snapshots)+len(unsupported)+3+extraStats, statCount)
 		})
 	}
+}
+
+type notificationRepositoryWithoutValidation struct {
+	share.Repository
+	share.VersionedRepository
 }
 
 func TestStandardNotificationModeSelection(t *testing.T) {
 	keyFile := standardKeyFile(t)
 	for _, tc := range []struct {
-		name                                                    string
-		capabilities, criteria                                  []string
-		directoryDomain                                         string
-		discoverStatus                                          int
-		endpoint                                                string
-		withoutKey, strict, privateBlocked, unversioned, webapp bool
-		wantStat, wantPost                                      bool
-		wantCode                                                rpc.Code
+		name                                            string
+		capabilities, criteria                          []string
+		directoryDomain                                 string
+		discoverStatus                                  int
+		endpoint                                        string
+		withoutKey, strict, privateBlocked, unversioned bool
+		withoutValidation, webapp, mixed, legacyExpiry  bool
+		wantStat, wantPost                              bool
+		wantCode                                        rpc.Code
 	}{
 		{name: "exact directory legacy", directoryDomain: "exact", wantPost: true, wantCode: rpc.Code_CODE_OK},
+		{name: "legacy expiry keeps its notification", directoryDomain: "exact", legacyExpiry: true, wantPost: true, wantCode: rpc.Code_CODE_OK},
 		{name: "synthesized directory lookup", directoryDomain: "^.*$", wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "strict legacy declined", directoryDomain: "exact", strict: true, wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "http sig capability", directoryDomain: "exact", capabilities: []string{"http-sig"}, wantCode: rpc.Code_CODE_INTERNAL},
@@ -406,7 +441,9 @@ func TestStandardNotificationModeSelection(t *testing.T) {
 		{name: "unlisted endpoint", directoryDomain: "exact", capabilities: []string{"notifications"}, endpoint: "https://example.test/ocm", wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "private discovery blocked", directoryDomain: "exact", privateBlocked: true, wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "repository without versioned updates", capabilities: []string{"notifications"}, unversioned: true, wantCode: rpc.Code_CODE_UNIMPLEMENTED},
+		{name: "repository without validated updates", capabilities: []string{"notifications"}, withoutValidation: true, wantStat: true, wantCode: rpc.Code_CODE_UNIMPLEMENTED},
 		{name: "webapp only stays local", capabilities: []string{"notifications"}, webapp: true, wantStat: true, wantCode: rpc.Code_CODE_OK},
+		{name: "webapp change cannot silently drop WebDAV", capabilities: []string{"notifications"}, mixed: true, wantStat: true, wantCode: rpc.Code_CODE_INVALID_ARGUMENT},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts, discoveries atomic.Int32
@@ -448,11 +485,17 @@ func TestStandardNotificationModeSelection(t *testing.T) {
 			if tc.webapp {
 				sample.AccessMethods = []*ocm.AccessMethod{webapp}
 			}
+			if tc.mixed {
+				sample.AccessMethods = append(sample.GetAccessMethods(), webapp)
+			}
 			sent, err := s.repo.StoreShare(ctx, sample)
 			require.NoError(t, err)
 			ref := shareIDReference(sent)
 			if tc.unversioned {
 				s.repo = &legacyNotificationRepository{Repository: s.repo}
+			}
+			if tc.withoutValidation {
+				s.repo = notificationRepositoryWithoutValidation{s.repo, s.repo.(share.VersionedRepository)}
 			}
 			statCalls := 0
 			g := &standardGateway{stat: func(*storage.StatRequest) *storage.StatResponse {
@@ -478,11 +521,14 @@ func TestStandardNotificationModeSelection(t *testing.T) {
 				require.NoError(t, err)
 			}
 			req := notificationUpdate(ref, true)
-			if tc.webapp {
-				webapp.GetWebappOptions().ViewMode = app.ViewMode_VIEW_MODE_READ_WRITE
-				req.Field[0].Field = &ocm.UpdateOCMShareRequest_UpdateField_AccessMethods{AccessMethods: webapp}
+			if tc.webapp || tc.mixed {
+				requested := proto.CloneOf(webapp)
+				requested.GetWebappOptions().ViewMode = app.ViewMode_VIEW_MODE_READ_WRITE
+				req.Field[0].Field = &ocm.UpdateOCMShareRequest_UpdateField_AccessMethods{AccessMethods: requested}
 			}
-			if tc.wantPost {
+			if tc.legacyExpiry {
+				req.Field[0].Field = &ocm.UpdateOCMShareRequest_UpdateField_Expiration{Expiration: utils.TimeToTS(time.Now().Add(time.Hour))}
+			} else if tc.wantPost {
 				// The enabled legacy branch also preserves null for an empty permission list.
 				req.Field[0].GetAccessMethods().GetWebdavOptions().Permissions = &storage.ResourcePermissions{}
 			}
@@ -503,7 +549,12 @@ func TestStandardNotificationModeSelection(t *testing.T) {
 				require.EqualValues(t, 1, posts.Load())
 				select {
 				case body := <-received:
-					require.Contains(t, body, `"permissions":null`)
+					if tc.legacyExpiry {
+						require.Contains(t, body, `"permissions":["read"]`)
+						require.True(t, proto.Equal(req.Field[0].GetExpiration(), persisted.GetExpiration()))
+					} else {
+						require.Contains(t, body, `"permissions":null`)
+					}
 					require.Contains(t, body, `"grantee":`)
 					require.Contains(t, body, `"providerId":"`+sent.GetId().GetOpaqueId()+`"`)
 					require.NotContains(t, body, "senderDomain")
@@ -524,13 +575,16 @@ func TestStandardNotificationModeSelection(t *testing.T) {
 }
 
 func TestStandardNotificationConflictingWebDAVSnapshots(t *testing.T) {
-	before := notificationAccess(false)
-	var sh ocm.Share
-	sh.AccessMethods = []*ocm.AccessMethod{before, notificationAccess(true)}
-	_, err := notificationPermissions(&sh)
-	require.Error(t, err)
-	sh.AccessMethods[1] = before
-	perms, err := notificationPermissions(&sh)
+	viewer := notificationAccess(false)
+	viewer.GetWebdavOptions().Permissions = conversions.NewViewerRole().CS3ResourcePermissions()
+	editor := notificationAccess(true)
+	editor.GetWebdavOptions().Permissions = conversions.NewEditorRole().CS3ResourcePermissions()
+
+	sh := &ocm.Share{AccessMethods: []*ocm.AccessMethod{viewer, editor}}
+	_, err := notificationPermissions(sh, "folder")
+	require.ErrorIs(t, err, errUnrepresentablePermissions)
+	sh.AccessMethods[1] = viewer
+	perms, err := notificationPermissions(sh, "folder")
 	require.NoError(t, err)
 	require.Equal(t, []string{"read"}, perms)
 }
@@ -597,4 +651,111 @@ func TestSignedDeliveryThroughDestinationPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStandardWebDAVPermissionProjection(t *testing.T) {
+	viewer := conversions.NewViewerRole().CS3ResourcePermissions()
+	folderEditor := conversions.NewEditorRole().CS3ResourcePermissions()
+	fileEditor := conversions.NewFileEditorRole().CS3ResourcePermissions()
+	uploader := conversions.NewUploaderRole().CS3ResourcePermissions()
+	withExtraRight := func(p *storage.ResourcePermissions, add func(*storage.ResourcePermissions)) *storage.ResourcePermissions {
+		result := proto.CloneOf(p)
+		add(result)
+		return result
+	}
+
+	for _, tc := range []struct {
+		name, resourceType string
+		native             *storage.ResourcePermissions
+		want               []string
+	}{
+		{name: "empty snapshot", resourceType: "file", native: &storage.ResourcePermissions{}, want: []string{}},
+		{name: "file viewer", resourceType: "file", native: viewer, want: []string{"read"}},
+		{name: "folder viewer with grant listing", resourceType: "folder", native: conversions.NewViewerListGrantsRole().CS3ResourcePermissions(), want: []string{"read"}},
+		{name: "folder editor", resourceType: "folder", native: folderEditor, want: []string{"read", "write"}},
+		{name: "folder editor with version listing and restore", resourceType: "folder", native: conversions.NewEditorWithVersionsRole().CS3ResourcePermissions(), want: []string{"read", "write"}},
+		{name: "file editor", resourceType: "file", native: fileEditor},
+		{name: "file editor used on a folder", resourceType: "folder", native: fileEditor},
+		{name: "file upload only", resourceType: "file", native: uploader},
+		{name: "folder upload only", resourceType: "folder", native: uploader},
+		{name: "folder editor lite", resourceType: "folder", native: conversions.NewEditorLiteRole().CS3ResourcePermissions()},
+		{name: "folder editor without deletion", resourceType: "folder", native: withExtraRight(folderEditor, func(p *storage.ResourcePermissions) { p.Delete = false })},
+		{name: "viewer with delete", resourceType: "folder", native: withExtraRight(viewer, func(p *storage.ResourcePermissions) { p.Delete = true })},
+		{name: "viewer with create", resourceType: "folder", native: withExtraRight(viewer, func(p *storage.ResourcePermissions) { p.CreateContainer = true })},
+		{name: "viewer with reshare", resourceType: "file", native: withExtraRight(viewer, func(p *storage.ResourcePermissions) { p.AddGrant = true })},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := proto.CloneOf(tc.native)
+			got, err := standardWebDAVPermissions(tc.native, tc.resourceType)
+			if tc.want != nil {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+			} else {
+				require.ErrorIs(t, err, errUnrepresentablePermissions)
+				require.Nil(t, got)
+			}
+			require.True(t, proto.Equal(prior, tc.native))
+		})
+	}
+	// Creation and legacy notification use the original two-bit mapping.
+	require.Equal(t, []string{"write"}, webDAVPermissions(uploader))
+	require.Nil(t, webDAVPermissions(&storage.ResourcePermissions{}))
+}
+
+func TestSignedNotificationExpirationOnlyKeepsExistingRights(t *testing.T) {
+	var posts atomic.Int32
+	mux := http.NewServeMux()
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+	domain := strings.TrimPrefix(server.URL, "https://")
+	mux.HandleFunc("/.well-known/ocm", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(wellknown.OcmDiscoveryData{
+			Enabled: true, Endpoint: server.URL + "/ocm", Capabilities: []string{"notifications"},
+		})
+	})
+	mux.HandleFunc("/ocm/notifications", func(w http.ResponseWriter, _ *http.Request) {
+		posts.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	})
+	s, ctx, sample := notificationService(t, nil)
+	sample.Grantee.GetUserId().Idp = domain
+	sample.AccessMethods[0].GetWebdavOptions().Permissions = conversions.NewFileEditorRole().CS3ResourcePermissions()
+	sample.Expiration = utils.TimeToTS(time.Now().Add(2 * time.Hour))
+	created, err := s.repo.StoreShare(ctx, sample)
+	require.NoError(t, err)
+	ref := shareIDReference(created)
+	statCalls := 0
+	standardSender(t, s, "local.example", domain, standardKeyFile(t), &standardGateway{stat: func(*storage.StatRequest) *storage.StatResponse {
+		statCalls++
+		return &storage.StatResponse{Status: &rpc.Status{Code: rpc.Code_CODE_OK}, Info: &storage.ResourceInfo{Type: storage.ResourceType_RESOURCE_TYPE_FILE}}
+	}})
+	expiryField := func(expiry *types.Timestamp) *ocm.UpdateOCMShareRequest_UpdateField {
+		return &ocm.UpdateOCMShareRequest_UpdateField{Field: &ocm.UpdateOCMShareRequest_UpdateField_Expiration{Expiration: expiry}}
+	}
+	shorten := expiryField(utils.TimeToTS(time.Now().Add(time.Hour)))
+	response, err := s.UpdateOCMShare(ctx, &ocm.UpdateOCMShareRequest{Ref: ref, Field: []*ocm.UpdateOCMShareRequest_UpdateField{shorten}})
+	require.NoError(t, err)
+	require.Equal(t, rpc.Code_CODE_OK, response.GetStatus().GetCode(), response.GetStatus().GetMessage())
+	require.Nil(t, response.GetOpaque())
+	read := func() *ocm.Share {
+		t.Helper()
+		got, err := s.repo.GetShare(ctx, ctxpkg.ContextMustGetUser(ctx), ref)
+		require.NoError(t, err)
+		return got
+	}
+	updated := read()
+	require.True(t, proto.Equal(shorten.GetExpiration(), updated.GetExpiration()))
+	require.True(t, proto.Equal(created.GetAccessMethods()[0], updated.GetAccessMethods()[0]))
+	require.Zero(t, posts.Load())
+	require.Zero(t, statCalls)
+
+	mixed := notificationUpdate(ref, true)
+	mixed.Field[0].GetAccessMethods().GetWebdavOptions().Permissions = conversions.NewUploaderRole().CS3ResourcePermissions()
+	mixed.Field = append([]*ocm.UpdateOCMShareRequest_UpdateField{expiryField(utils.TimeToTS(time.Now().Add(time.Minute)))}, mixed.Field...)
+	response, err = s.UpdateOCMShare(ctx, mixed)
+	require.NoError(t, err)
+	require.Equal(t, rpc.Code_CODE_INVALID_ARGUMENT, response.GetStatus().GetCode())
+	require.True(t, proto.Equal(updated, read()), "neither the expiry nor the permissions may change")
+	require.Zero(t, posts.Load())
+	require.Equal(t, 1, statCalls)
 }

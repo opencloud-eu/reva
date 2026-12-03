@@ -16,7 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var _ share.VersionedRepository = (*mgr)(nil)
+var _ share.ValidatingVersionedRepository = (*mgr)(nil)
 
 func (m *mgr) RestoreShareIfUnchanged(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, written, previous *ocm.Share) (bool, error) {
 	id := ref.GetId().GetOpaqueId()

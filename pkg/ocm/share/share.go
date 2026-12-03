@@ -69,6 +69,13 @@ type VersionedRepository interface {
 	RestoreShareIfUnchanged(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, written, previous *ocm.Share) (bool, error)
 }
 
+// ValidatingVersionedRepository validates a candidate against the current
+// share under the same lock used to persist the update.
+type ValidatingVersionedRepository interface {
+	VersionedRepository
+	UpdateShareWithValidation(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, validate func(previous, candidate *ocm.Share) error, fields ...*ocm.UpdateOCMShareRequest_UpdateField) (previous, written *ocm.Share, err error)
+}
+
 // ResourceIDFilter is an abstraction for creating filter by resource id.
 func ResourceIDFilter(id *provider.ResourceId) *ocm.ListOCMSharesRequest_Filter {
 	return &ocm.ListOCMSharesRequest_Filter{

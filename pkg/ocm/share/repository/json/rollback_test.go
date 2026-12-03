@@ -4,6 +4,8 @@
 package json
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -83,6 +85,37 @@ func TestOutgoingShareConditionalRestore(t *testing.T) {
 	require.False(t, restored)
 	_, err = repo.GetShare(ctx, owner, ref)
 	require.Error(t, err)
+}
+
+func TestOutgoingShareValidationRefusesBeforeWriting(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "shares.json")
+	repo, err := New(map[string]any{"file": file})
+	require.NoError(t, err)
+	owner := &user.User{Id: &user.UserId{Idp: "local.example", OpaqueId: "owner"}}
+	original, err := repo.StoreShare(t.Context(), &ocm.Share{
+		Owner: owner.GetId(), Creator: owner.GetId(),
+		ResourceId: &provider.ResourceId{StorageId: "local", OpaqueId: "resource"},
+		Mtime:      utils.TSNow(), AccessMethods: []*ocm.AccessMethod{rollbackAccess(false).GetAccessMethods()},
+	})
+	require.NoError(t, err)
+	before, err := os.ReadFile(file)
+	require.NoError(t, err)
+
+	ref := &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: original.GetId()}}
+	rejected := errors.New("unrepresentable permissions")
+	versioned := repo.(share.ValidatingVersionedRepository)
+	previous, written, err := versioned.UpdateShareWithValidation(t.Context(), owner, ref, func(previous, candidate *ocm.Share) error {
+		require.True(t, proto.Equal(original, previous))
+		require.True(t, candidate.GetAccessMethods()[0].GetWebdavOptions().GetPermissions().GetInitiateFileUpload())
+		require.True(t, proto.Equal(previous.GetMtime(), candidate.GetMtime()))
+		return rejected
+	}, rollbackAccess(true))
+	require.ErrorIs(t, err, rejected)
+	require.Nil(t, previous)
+	require.Nil(t, written)
+	after, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }
 
 func rollbackAccess(write bool) *ocm.UpdateOCMShareRequest_UpdateField {

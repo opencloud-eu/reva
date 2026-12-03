@@ -378,7 +378,7 @@ func (s *service) RemoveOCMShare(ctx context.Context, req *ocm.RemoveOCMShareReq
 		var cancel context.CancelFunc
 		noticeCtx, cancel = context.WithTimeout(ctx, s.notifications.timeout)
 		defer cancel()
-		notice, err = s.prepareNotification(noticeCtx, getShareRes.GetShare())
+		notice, err = s.prepareNotification(noticeCtx, getShareRes.GetShare(), true)
 		if err != nil {
 			appctx.GetLogger(ctx).Warn().Str("share_id", ref.GetId().GetOpaqueId()).Msg(err.Error())
 		}
