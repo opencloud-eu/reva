@@ -14,12 +14,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	ocmcore "github.com/cs3org/go-cs3apis/cs3/ocm/core/v1beta1"
@@ -28,6 +28,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/internal/http/services/wellknown"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
 	ocmnotification "github.com/opencloud-eu/reva/v3/pkg/ocm/notification"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/notification/peer"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -35,10 +36,9 @@ import (
 
 type notificationGateway struct {
 	gateway.GatewayAPIClient
-	allowed   bool
-	mutation  func(*ocmcore.UpdateOCMCoreShareRequest)
-	delete    func(*ocmcore.DeleteOCMCoreShareRequest)
-	providers []*provider.ProviderInfo
+	allowed  bool
+	mutation func(*ocmcore.UpdateOCMCoreShareRequest)
+	delete   func(*ocmcore.DeleteOCMCoreShareRequest)
 }
 
 func (g *notificationGateway) IsProviderAllowed(context.Context, *provider.IsProviderAllowedRequest, ...grpc.CallOption) (*provider.IsProviderAllowedResponse, error) {
@@ -50,7 +50,7 @@ func (g *notificationGateway) IsProviderAllowed(context.Context, *provider.IsPro
 }
 
 func (g *notificationGateway) ListAllProviders(context.Context, *provider.ListAllProvidersRequest, ...grpc.CallOption) (*provider.ListAllProvidersResponse, error) {
-	return &provider.ListAllProvidersResponse{Status: &rpc.Status{Code: rpc.Code_CODE_OK}, Providers: g.providers}, nil
+	return &provider.ListAllProvidersResponse{Status: &rpc.Status{Code: rpc.Code_CODE_OK}}, nil
 }
 
 func (g *notificationGateway) UpdateOCMCoreShare(_ context.Context, req *ocmcore.UpdateOCMCoreShareRequest, _ ...grpc.CallOption) (*ocmcore.UpdateOCMCoreShareResponse, error) {
@@ -83,19 +83,19 @@ func TestStandardNotifications(t *testing.T) {
 	var requests atomic.Int32
 	var jwksURI atomic.Value
 	mux := http.NewServeMux()
-	peer := httptest.NewTLSServer(mux)
-	defer peer.Close()
-	jwksURI.Store(peer.URL + "/jwks")
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+	jwksURI.Store(server.URL + "/jwks")
 	mux.HandleFunc("/.well-known/ocm", func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
-		_ = json.NewEncoder(w).Encode(wellknown.OcmDiscoveryData{Enabled: true, Endpoint: peer.URL, JWKSURI: jwksURI.Load().(string)})
+		_ = json.NewEncoder(w).Encode(wellknown.OcmDiscoveryData{Enabled: true, Endpoint: server.URL, JWKSURI: jwksURI.Load().(string)})
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
 		_, _ = w.Write(jwks)
 	})
-	sender := strings.TrimPrefix(peer.URL, "https://")
-	address, err := netip.ParseAddrPort(sender)
+	sender := strings.TrimPrefix(server.URL, "https://")
+	client, err := peer.New(true, 5*time.Second, map[string][]string{sender: {sender}})
 	require.NoError(t, err)
 
 	attester, err := ocmnotification.NewAttester("test-only-notification-secret")
@@ -104,7 +104,7 @@ func TestStandardNotifications(t *testing.T) {
 	h := notifHandler{
 		attester: attester, publicURL: "https://receiver.example",
 		gatewayClient: func() (gateway.GatewayAPIClient, error) { return g, nil },
-		client:        notificationClient{insecure: true, privatePeers: map[string][]netip.AddrPort{sender: {address}}},
+		client:        client,
 	}
 	const standard = `{"notificationType":"SHARE_CHANGE_PERMISSION","senderDomain":"SENDER","resourceType":"folder","shareType":"user","notification":{"file":{"providerId":"remote-id","permissions":[]}}}`
 	const legacy = `{"notificationType":"SHARE_UNSHARED","providerId":"remote-id","notification":{"grantee":"user@host"}}`
@@ -179,7 +179,8 @@ func TestStandardNotifications(t *testing.T) {
 	jwksURI.Store("http://" + sender + "/jwks")
 	require.Equal(t, result{401, 0, 1}, run(t, body, key, false, h.publicURL))
 
-	delete(h.client.privatePeers, sender)
+	h.client, err = peer.New(true, 5*time.Second, nil)
+	require.NoError(t, err)
 	require.Equal(t, result{401, 0, 0}, run(t, body, key, false, h.publicURL))
 
 	large := httptest.NewRequest(http.MethodPost, "/ocm/notifications", bytes.NewReader(make([]byte, maxNotificationBytes+1)))
@@ -187,36 +188,4 @@ func TestStandardNotifications(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.Notifications(rec, large)
 	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
-}
-
-func TestNotificationJWKSAuthority(t *testing.T) {
-	sender := "sender.example"
-	c := notificationClient{privatePeers: map[string][]netip.AddrPort{sender: {netip.MustParseAddrPort("10.0.0.1:443")}}}
-	providers := &notificationGateway{}
-	discovery := wellknown.OcmDiscoveryData{
-		Endpoint: "https://public-jwks.example/ocm",
-		JWKSURI:  "https://public-jwks.example/keys",
-	}
-	target, private, err := c.jwksTarget(t.Context(), sender, discovery, providers)
-	require.NoError(t, err)
-	require.Equal(t, "public-jwks.example", target.Host)
-	require.NoError(t, checkNotificationAddress("93.184.216.34:443", private))
-	require.Error(t, checkNotificationAddress("10.0.0.1:443", private))
-	require.Error(t, checkNotificationAddress("[64:ff9b::a00:1]:443", private))
-
-	discovery.JWKSURI = "https://unlisted.example/keys"
-	_, _, err = c.jwksTarget(t.Context(), sender, discovery, providers)
-	require.Error(t, err)
-	providers.providers = []*provider.ProviderInfo{{
-		Domain: sender, Services: []*provider.Service{{Host: "unlisted.example"}},
-	}}
-	_, private, err = c.jwksTarget(t.Context(), sender, discovery, providers)
-	require.NoError(t, err)
-	require.NoError(t, checkNotificationAddress("10.0.0.1:443", private))
-
-	discovery.JWKSURI = "https://sender.example/keys"
-	_, private, err = c.jwksTarget(t.Context(), sender, discovery, providers)
-	require.NoError(t, err)
-	require.NoError(t, checkNotificationAddress("10.0.0.1:443", private))
-	require.Error(t, checkNotificationAddress("10.0.0.1:444", private))
 }

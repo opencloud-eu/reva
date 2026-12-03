@@ -27,8 +27,9 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"net/netip"
+
 	"strings"
+	"time"
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	ocmcore "github.com/cs3org/go-cs3apis/cs3/ocm/core/v1beta1"
@@ -39,7 +40,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
 	ocmnotification "github.com/opencloud-eu/reva/v3/pkg/ocm/notification"
-	"github.com/opencloud-eu/reva/v3/pkg/ocm/providerdomain"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/notification/peer"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
 	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
@@ -55,7 +56,7 @@ const maxNotificationBytes = 1 << 20
 type notifHandler struct {
 	gatewayClient func() (gateway.GatewayAPIClient, error)
 	attester      *ocmnotification.Attester
-	client        notificationClient
+	client        *peer.Client
 	publicURL     string
 	strict        bool
 }
@@ -76,7 +77,7 @@ func (h *notifHandler) init(c *config) error {
 	if !c.StandardNotifications {
 		return nil
 	}
-	endpoint, err := parseNotificationURL(c.PublicURL)
+	endpoint, err := peer.ParseURL(c.PublicURL)
 	if err != nil {
 		return errors.New("standard_notifications requires an absolute HTTPS oc_url")
 	}
@@ -85,23 +86,8 @@ func (h *notifHandler) init(c *config) error {
 	if err != nil {
 		return err
 	}
-	h.client = notificationClient{insecure: c.Insecure, privatePeers: make(map[string][]netip.AddrPort)}
-	for provider, addresses := range c.NotificationPrivatePeers {
-		domain, err := providerdomain.CanonicalOCMHost(provider)
-		if err != nil {
-			return errors.New("invalid provider in notification_private_peers")
-		}
-		for _, address := range addresses {
-			socket, err := netip.ParseAddrPort(address)
-			if err != nil || socket.Port() == 0 || socket.Addr().Zone() != "" ||
-				socket.Addr().IsUnspecified() || socket.Addr().IsMulticast() {
-				return errors.New("notification_private_peers requires explicit IP addresses and ports")
-			}
-			h.client.privatePeers[domain] = append(h.client.privatePeers[domain], netip.AddrPortFrom(socket.Addr().Unmap(), socket.Port()))
-		}
-	}
-
-	return nil
+	h.client, err = peer.New(c.Insecure, 5*time.Second, c.NotificationPrivatePeers)
+	return err
 }
 
 // https://cs3org.github.io/OCM-API/docs.html?branch=develop&repo=OCM-API&user=cs3org#/paths/~1notifications/post
@@ -307,7 +293,7 @@ func (h *notifHandler) standardNotification(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err := httpsig.Verify(r, body, h.publicURL, func() ([]byte, error) {
-		return h.client.jwks(ctx, claims.SenderDomain, gatewayClient)
+		return h.client.JWKS(ctx, claims.SenderDomain, gatewayClient)
 	}); err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return

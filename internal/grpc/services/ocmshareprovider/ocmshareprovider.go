@@ -58,15 +58,19 @@ func init() {
 }
 
 type config struct {
-	Driver               string                            `mapstructure:"driver"`
-	Drivers              map[string]map[string]interface{} `mapstructure:"drivers"`
-	ClientTimeout        int                               `mapstructure:"client_timeout"`
-	ClientInsecure       bool                              `mapstructure:"client_insecure"`
-	GatewaySVC           string                            `mapstructure:"gatewaysvc"      validate:"required"`
-	ProviderDomain       string                            `mapstructure:"provider_domain" validate:"required" docs:"The same domain registered in the provider authorizer"`
-	WebDAVEndpoint       string                            `mapstructure:"webdav_endpoint" validate:"required"`
-	WebappTemplate       string                            `mapstructure:"webapp_template"`
-	DisableNewUserShares bool                              `mapstructure:"disable_new_user_shares" docs:"false;Reject the creation of new federated shares. Existing shares are not affected."`
+	Driver                     string                            `mapstructure:"driver"`
+	Drivers                    map[string]map[string]interface{} `mapstructure:"drivers"`
+	ClientTimeout              int                               `mapstructure:"client_timeout"`
+	ClientInsecure             bool                              `mapstructure:"client_insecure"`
+	GatewaySVC                 string                            `mapstructure:"gatewaysvc"      validate:"required"`
+	ProviderDomain             string                            `mapstructure:"provider_domain" validate:"required" docs:"The same domain registered in the provider authorizer"`
+	WebDAVEndpoint             string                            `mapstructure:"webdav_endpoint" validate:"required"`
+	WebappTemplate             string                            `mapstructure:"webapp_template"`
+	StandardNotifications      bool                              `mapstructure:"standard_notifications" docs:"false;Discover peers before sending signed standard OCM notifications."`
+	NotificationsSignatureMode string                            `mapstructure:"notifications_signature_mode" docs:"permissive;Set strict to prohibit unsigned OCM notifications."`
+	HTTPSigKeyFile             string                            `mapstructure:"http_sig_key_file" docs:";Use the same PKCS#8 Ed25519 key as wellknown.ocmprovider.http_sig_key_file."`
+	NotificationPrivatePeers   map[string][]string               `mapstructure:"notification_private_peers" docs:";Map peer domains to explicit private IP addresses and ports."`
+	DisableNewUserShares       bool                              `mapstructure:"disable_new_user_shares" docs:"false;Reject the creation of new federated shares. Existing shares are not affected."`
 }
 
 type service struct {
@@ -76,6 +80,7 @@ type service struct {
 	gatewaySelector *pool.Selector[gateway.GatewayAPIClient]
 	webappTmpl      *template.Template
 	walker          walker.Walker
+	notifications   *notificationSender
 }
 
 func (c *config) ApplyDefaults() {
@@ -104,9 +109,14 @@ func getShareRepository(c *config) (share.Repository, error) {
 }
 
 // New creates a new ocm share provider svc.
-func New(m map[string]interface{}, ss *grpc.Server, _ *zerolog.Logger) (rgrpc.Service, error) {
+func New(m map[string]interface{}, ss *grpc.Server, log *zerolog.Logger) (rgrpc.Service, error) {
 	var c config
 	if err := cfg.Decode(m, &c); err != nil {
+		return nil, err
+	}
+
+	notifications, err := newNotificationSender(&c, log)
+	if err != nil {
 		return nil, err
 	}
 
@@ -138,6 +148,7 @@ func New(m map[string]interface{}, ss *grpc.Server, _ *zerolog.Logger) (rgrpc.Se
 		gatewaySelector: gatewaySelector,
 		webappTmpl:      tpl,
 		walker:          walker,
+		notifications:   notifications,
 	}
 
 	return service, nil
@@ -161,7 +172,7 @@ func getOCMEndpoint(originProvider *ocmprovider.ProviderInfo) (string, error) {
 }
 
 func getResourceType(info *providerpb.ResourceInfo) string {
-	switch info.Type {
+	switch info.GetType() {
 	case providerpb.ResourceType_RESOURCE_TYPE_FILE:
 		return "file"
 	case providerpb.ResourceType_RESOURCE_TYPE_CONTAINER:
@@ -177,16 +188,8 @@ func (s *service) webdavURL(_ context.Context, share *ocm.Share) string {
 }
 
 func (s *service) getWebdavProtocol(ctx context.Context, share *ocm.Share, m *ocm.AccessMethod_WebdavOptions) *ocmd.WebDAV {
-	var perms []string
-	if m.WebdavOptions.Permissions.InitiateFileDownload {
-		perms = append(perms, "read")
-	}
-	if m.WebdavOptions.Permissions.InitiateFileUpload {
-		perms = append(perms, "write")
-	}
-
 	return &ocmd.WebDAV{
-		Permissions:  perms,
+		Permissions:  webDAVPermissions(m.WebdavOptions.GetPermissions()),
 		URI:          s.webdavURL(ctx, share),
 		SharedSecret: share.Token,
 	}
@@ -365,7 +368,23 @@ func (s *service) RemoveOCMShare(ctx context.Context, req *ocm.RemoveOCMShareReq
 		}, nil
 	}
 
-	if err := s.repo.DeleteShare(ctx, user, req.Ref); err != nil {
+	ref := req.Ref
+	var notice *outboundNotification
+	noticeCtx := ctx
+	if s.notifications != nil && ref.GetToken() == "" {
+		if _, ok := s.repo.(share.VersionedRepository); ok {
+			ref = shareIDReference(getShareRes.GetShare())
+		}
+		var cancel context.CancelFunc
+		noticeCtx, cancel = context.WithTimeout(ctx, s.notifications.timeout)
+		defer cancel()
+		notice, err = s.prepareNotification(noticeCtx, getShareRes.GetShare())
+		if err != nil {
+			appctx.GetLogger(ctx).Warn().Str("share_id", ref.GetId().GetOpaqueId()).Msg(err.Error())
+		}
+	}
+
+	if err := s.repo.DeleteShare(ctx, user, ref); err != nil {
 		if errors.Is(err, share.ErrShareNotFound) {
 			return &ocm.RemoveOCMShareResponse{
 				Status: status.NewNotFound(ctx, "share does not exist"),
@@ -376,7 +395,13 @@ func (s *service) RemoveOCMShare(ctx context.Context, req *ocm.RemoveOCMShareReq
 		}, nil
 	}
 
-	outcome := s.notify(ctx, client.SHARE_UNSHARED, getShareRes.GetShare())
+	outcome := client.DeliveryNotSent
+	switch {
+	case s.notifications == nil:
+		outcome = s.notify(ctx, client.SHARE_UNSHARED, getShareRes.GetShare())
+	case notice != nil:
+		outcome = s.sendNotification(noticeCtx, notice, client.SHARE_UNSHARED, getShareRes.GetShare(), nil)
+	}
 	if outcome != client.DeliveryDelivered {
 		// Continue even if the notification fails. The share has been removed locally.
 		appctx.GetLogger(ctx).Warn().Str("outcome", string(outcome)).Msg("error notifying ocm remote provider")
@@ -460,7 +485,13 @@ func (s *service) UpdateOCMShare(ctx context.Context, req *ocm.UpdateOCMShareReq
 
 	versioned, ok := s.repo.(share.VersionedRepository)
 	if !ok {
+		if s.notifications != nil {
+			return &ocm.UpdateOCMShareResponse{Status: status.NewUnimplemented(ctx, nil, "OCM notification updates require a versioned share repository")}, nil
+		}
 		return s.updateLegacyOCMShare(ctx, user, req)
+	}
+	if s.notifications != nil {
+		return s.updateWithNotification(ctx, user, req, versioned)
 	}
 	previous, written, err := versioned.UpdateShareWithPrevious(ctx, user, req.Ref, req.Field...)
 	if err != nil {
@@ -511,7 +542,7 @@ func finishVersionedShareUpdate(ctx context.Context, user *userpb.User, repo sha
 		// returned. Give the repository a bounded opportunity to restore.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		ref := &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: id}}
+		ref := shareIDReference(written)
 		restored, err := repo.RestoreShareIfUnchanged(cleanup, user, ref, written, previous)
 		switch {
 		case err != nil && !errors.Is(err, share.ErrShareNotFound):
@@ -521,12 +552,7 @@ func finishVersionedShareUpdate(ctx context.Context, user *userpb.User, repo sha
 		}
 		return &ocm.UpdateOCMShareResponse{Status: status.NewInternal(ctx, "OCM permission notification was not delivered")}
 	default:
-		const warning = "Remote OCM notification delivery is unconfirmed"
-		log.Warn().Str("share_id", id.GetOpaqueId()).Msg(warning)
-		return &ocm.UpdateOCMShareResponse{
-			Status: status.NewOK(ctx),
-			Opaque: utils.AppendPlainToOpaque(&typespb.Opaque{}, client.NotificationWarningKey, warning),
-		}
+		return shareUpdateWarning(ctx, written, "Remote OCM notification delivery is unconfirmed")
 	}
 }
 
@@ -613,21 +639,21 @@ func (s *service) notify(ctx context.Context, notificationType string, share *oc
 		return client.DeliveryNotSent
 	}
 
-	notification := &client.Notification{Grantee: grantee.GetOpaqueId()}
-	switch notificationType {
-	case client.SHARE_UNSHARED:
-	case client.SHARE_CHANGE_PERMISSION:
+	req := s.legacyNotification(ctx, notificationType, share)
+	outcome, _ := s.client.NotifyRemoteWithOutcome(ctx, ocmEndpoint, req)
+	return outcome
+}
+
+func (s *service) legacyNotification(ctx context.Context, notificationType string, share *ocm.Share) *client.NotificationRequest {
+	notification := &client.Notification{Grantee: share.GetGrantee().GetUserId().GetOpaqueId()}
+	if notificationType == client.SHARE_CHANGE_PERMISSION {
 		notification.Protocols = s.getProtocols(ctx, share)
-	default:
-		return client.DeliveryNotSent
 	}
 
-	newShareReq := &client.NotificationRequest{
+	return &client.NotificationRequest{
 		NotificationType: notificationType,
 		ResourceType:     "file", // use type "file" for shared files or folders
 		ProviderId:       share.GetId().GetOpaqueId(),
 		Notification:     notification,
 	}
-	outcome, _ := s.client.NotifyRemoteWithOutcome(ctx, ocmEndpoint, newShareReq)
-	return outcome
 }

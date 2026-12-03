@@ -73,6 +73,7 @@ func (s *svc) routerInit(log *zerolog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("load OCM HTTP signature key: %w", err)
 		}
+		log.Info().Str("kid", key.ID).Msg("Loaded OCM discovery signing key")
 		jwks, err := key.JWKS()
 		if err != nil {
 			return fmt.Errorf("encode OCM JWKS: %w", err)
