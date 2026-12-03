@@ -12,6 +12,11 @@
 - feat: 4076: a revision cleanup strategy per type of space [[#1042](https://github.com/opencloud-eu/reva/pull/1042)]
 - feat: clean up old revisions according to a cleanup strategy [[#895](https://github.com/opencloud-eu/reva/pull/895)]
 
+### 📈 Enhancement
+
+- feat(events): add NakWithDelay and NumDelivered to raw.Event [[#1090](https://github.com/opencloud-eu/reva/pull/1090)]
+- Auditing NG Part 1 [[#956](https://github.com/opencloud-eu/reva/pull/956)]
+
 ### ✅ Tests
 
 - test(posix): wait until a new directory is watched before writing into it [[#1008](https://github.com/opencloud-eu/reva/pull/1008)]
@@ -35,10 +40,6 @@
 - fix(ocm): align ocm share permissions with the shared resource type [[#1035](https://github.com/opencloud-eu/reva/pull/1035)]
 - fix(ocm): fix wildcard providers and invite error handling [[#1027](https://github.com/opencloud-eu/reva/pull/1027)]
 - fix: set the share jail root as parent id of listed shares [[#1020](https://github.com/opencloud-eu/reva/pull/1020)]
-
-### 📈 Enhancement
-
-- Auditing NG Part 1 [[#956](https://github.com/opencloud-eu/reva/pull/956)]
 
 ### 📦️ Dependencies
 
