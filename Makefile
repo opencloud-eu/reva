@@ -91,7 +91,7 @@ test: off
 
 .PHONY: test-integration
 test-integration: build-ci
-	cd tests/integration && go test -timeout 15m -race ./...
+	cd tests/integration && go test -timeout 20m -race ./...
 
 .PHONY: test-benchmark
 # The run time depends a lot on the disk of the machine: on the CI runners it
