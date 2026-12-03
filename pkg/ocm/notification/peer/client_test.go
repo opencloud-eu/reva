@@ -5,13 +5,18 @@ package peer
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
-	"github.com/opencloud-eu/reva/v3/internal/http/services/wellknown"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
@@ -28,7 +33,7 @@ func TestNotificationJWKSAuthority(t *testing.T) {
 	sender := "sender.example"
 	c := Client{privatePeers: map[string][]netip.AddrPort{sender: {netip.MustParseAddrPort("10.0.0.1:443")}}}
 	providers := &directory{}
-	discovery := wellknown.OcmDiscoveryData{
+	discovery := discoveryMetadata{
 		Endpoint: "https://public-jwks.example/ocm",
 		JWKSURI:  "https://public-jwks.example/keys",
 	}
@@ -70,4 +75,82 @@ func TestNotificationEndpointAuthority(t *testing.T) {
 	require.Equal(t, "delegate.example", target.Host)
 	_, err = policy.Endpoint(t.Context(), "sender.example", "http://delegate.example/ocm", directory)
 	require.Error(t, err)
+}
+
+func TestNotificationDiscoveryConsumedFields(t *testing.T) {
+	for _, tc := range []struct {
+		name                                    string
+		field                                   string
+		value                                   any
+		validMetadata, allowedEndpoint, keyRead bool
+		blockPrivate                            bool
+	}{
+		{name: "legacy resource protocols", validMetadata: true, allowedEndpoint: true, keyRead: true},
+		{name: "missing enabled", field: "enabled"},
+		{name: "disabled", field: "enabled", value: false},
+		{name: "non-boolean enabled", field: "enabled", value: "true"},
+		{name: "missing endpoint", field: "endPoint", validMetadata: true, keyRead: true},
+		{name: "non-string endpoint", field: "endPoint", value: false},
+		{name: "HTTP endpoint", field: "endPoint", value: "http://example.test/ocm", validMetadata: true, keyRead: true},
+		{name: "unauthorized endpoint", field: "endPoint", value: "https://other.example/ocm", validMetadata: true, keyRead: true},
+		{name: "capability object", field: "capabilities", value: map[string]bool{"notifications": true}},
+		{name: "invalid criterion", field: "criteria", value: []bool{true}},
+		{name: "missing key URI", field: "jwksUri", validMetadata: true, allowedEndpoint: true},
+		{name: "non-string key URI", field: "jwksUri", value: []string{"https://example.test/keys"}},
+		{name: "HTTP key URI", field: "jwksUri", value: "http://example.test/keys", validMetadata: true, allowedEndpoint: true},
+		{name: "unauthorized key URI", field: "jwksUri", value: "https://other.example/keys", validMetadata: true, allowedEndpoint: true},
+		{name: "private address without a peer socket", blockPrivate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var keyRequests atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("/.well-known/ocm", func(w http.ResponseWriter, r *http.Request) {
+				origin := "https://" + r.Host
+				metadata := map[string]any{
+					"enabled": true, "endPoint": origin + "/ocm", "jwksUri": origin + "/keys",
+					"resourceTypes": []map[string]any{{"name": "file", "protocols": map[string]string{"webdav": "/dav"}}},
+				}
+				if tc.field != "" {
+					if tc.value == nil {
+						delete(metadata, tc.field)
+					} else {
+						metadata[tc.field] = tc.value
+					}
+				}
+				_ = json.NewEncoder(w).Encode(metadata)
+			})
+			mux.HandleFunc("/keys", func(w http.ResponseWriter, _ *http.Request) {
+				keyRequests.Add(1)
+				_, _ = io.WriteString(w, `{"keys":[]}`)
+			})
+			server := httptest.NewTLSServer(mux)
+			defer server.Close()
+			domain := strings.TrimPrefix(server.URL, "https://")
+
+			var privatePeers map[string][]string
+			if !tc.blockPrivate {
+				privatePeers = map[string][]string{domain: {domain}}
+			}
+			c, err := New(true, time.Second, privatePeers)
+			require.NoError(t, err)
+			directory := &directory{}
+			metadata, err := c.Discover(t.Context(), domain)
+			if tc.validMetadata {
+				require.NoError(t, err)
+				_, err := c.Endpoint(t.Context(), domain, metadata.Endpoint, directory)
+				require.Equal(t, tc.allowedEndpoint, err == nil)
+			} else {
+				require.Error(t, err)
+			}
+			keySet, err := c.JWKS(t.Context(), domain, directory)
+			if tc.keyRead {
+				require.NoError(t, err)
+				require.JSONEq(t, `{"keys":[]}`, string(keySet))
+				require.EqualValues(t, 1, keyRequests.Load())
+			} else {
+				require.Error(t, err)
+				require.Zero(t, keyRequests.Load())
+			}
+		})
+	}
 }

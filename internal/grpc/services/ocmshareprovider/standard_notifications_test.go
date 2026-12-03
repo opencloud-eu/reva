@@ -117,10 +117,44 @@ func standardSender(t *testing.T, s *service, local, target, keyPath string, g *
 	s.notifications = sender
 }
 
+// The fixtures are the output of CERNBox's wellknown builder at 2105496931a73aeb5c911e847e50ef2e5d6e4a58.
+// The final EVENTS pin fa6a8349c10781f45ba8fd8f5ed01aaed79c7ed1 has the same builder.
+// Replace only the test origin and let the production wellknown handler serve the JWKS.
+func serveCERNBoxDiscovery(t *testing.T, mux *http.ServeMux, origin, profile string) *atomic.Bool {
+	t.Helper()
+	var malformed atomic.Bool
+	if profile == "" {
+		return &malformed
+	}
+	fixture, err := os.ReadFile(filepath.Join("testdata", "cernbox-discovery-"+profile+".json"))
+	require.NoError(t, err)
+	payload := bytes.ReplaceAll(fixture, []byte("https://peer.example"), []byte(origin))
+	mux.HandleFunc("/.well-known/ocm", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if malformed.Load() {
+			_, _ = fmt.Fprintf(w, `{"enabled":true,"endPoint":%q,"jwksUri":%q,"capabilities":{"notifications":true}}`, origin+"/ocm", origin+"/.well-known/jwks.json")
+			return
+		}
+		_, _ = w.Write(payload)
+	})
+	return &malformed
+}
+
 func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 	require.NoError(t, sharedconf.Decode(map[string]any{"jwt_secret": "test-notification-attestation"}))
-	for _, h2 := range []bool{false, true} {
-		t.Run(fmt.Sprintf("http2=%t", h2), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		h2      bool
+		profile string
+	}{
+		{name: "OpenCloud HTTP1"},
+		{name: "OpenCloud HTTP2", h2: true},
+		{name: "CERNBox permissive", profile: "permissive"},
+		{name: "CERNBox strict", h2: true, profile: "strict"},
+		{name: "CERNBox extended", h2: true, profile: "extended"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h2 := tc.h2
 			log := zerolog.Nop()
 			ctx := t.Context()
 			keyPath := standardKeyFile(t)
@@ -133,6 +167,7 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 			}}, &log)
 			require.NoError(t, err)
 			localMux.Handle("/", published.Handler())
+			malformedSender := serveCERNBoxDiscovery(t, localMux, localTLS.URL, tc.profile)
 			signer, err := httpsig.LoadKey(keyPath)
 			require.NoError(t, err)
 			keys, err := signer.JWKS()
@@ -161,6 +196,7 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			metadata.(interface{ AdvertiseNotifications() }).AdvertiseNotifications()
 			receiverMux.Handle("/", metadata.Handler())
+			malformedRecipient := serveCERNBoxDiscovery(t, receiverMux, receiverTLS.URL, tc.profile)
 
 			type request struct {
 				body           string
@@ -294,6 +330,27 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 			require.True(t, getLocal().GetAccessMethods()[0].GetWebdavOptions().GetPermissions().GetInitiateFileUpload())
 			require.False(t, read(receivedRef).GetInitiateFileUpload())
 
+			extraStats := 0
+			if tc.profile == "extended" {
+				malformedRecipient.Store(true)
+				prior = getLocal()
+				response, err := s.UpdateOCMShare(ownerCtx, notificationUpdate(ref, false))
+				require.NoError(t, err)
+				require.Equal(t, rpc.Code_CODE_INTERNAL, response.GetStatus().GetCode())
+				require.True(t, proto.Equal(prior, getLocal()))
+				require.Empty(t, receivedHTTP)
+				malformedRecipient.Store(false)
+
+				s.notifications.key = signer
+				malformedSender.Store(true)
+				response = update(notificationUpdate(ref, true))
+				expectWire(client.SHARE_CHANGE_PERMISSION, `,"permissions":["read","write"]`, http.StatusUnauthorized, true)
+				require.NotEmpty(t, utils.ReadPlainFromOpaque(response.GetOpaque(), client.NotificationWarningKey))
+				require.False(t, read(receivedRef).GetInitiateFileUpload())
+				malformedSender.Store(false)
+				extraStats++
+			}
+
 			s.notifications.key = signer
 			prior = getLocal()
 			removed, err := s.RemoveOCMShare(ownerCtx, &ocm.RemoveOCMShareRequest{Ref: ref})
@@ -318,7 +375,7 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 			_, err = s.repo.GetShare(ownerCtx, localOwner, ref)
 			require.Error(t, err)
 			require.Empty(t, receivedHTTP)
-			require.Equal(t, 7, statCount)
+			require.Equal(t, 7+extraStats, statCount)
 		})
 	}
 }

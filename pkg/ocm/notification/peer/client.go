@@ -22,7 +22,6 @@ import (
 
 	ocmprovider "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
-	"github.com/opencloud-eu/reva/v3/internal/http/services/wellknown"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/providerdomain"
 	"google.golang.org/grpc"
 )
@@ -81,9 +80,19 @@ func ParseURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// discoveryMetadata projects only the notification fields. Other resource
+// protocols can use wire formats that differ across OCM providers.
+type discoveryMetadata struct {
+	Enabled      bool     `json:"enabled"`
+	Endpoint     string   `json:"endPoint"`
+	Capabilities []string `json:"capabilities"`
+	Criteria     []string `json:"criteria"`
+	JWKSURI      string   `json:"jwksUri"`
+}
+
 // Discover fetches enabled HTTPS metadata directly from the peer's domain.
-func (c *Client) Discover(ctx context.Context, domain string) (wellknown.OcmDiscoveryData, error) {
-	var discovery wellknown.OcmDiscoveryData
+func (c *Client) Discover(ctx context.Context, domain string) (discoveryMetadata, error) {
+	var discovery discoveryMetadata
 	target, err := ParseURL("https://" + domain + "/.well-known/ocm")
 	if err != nil {
 		return discovery, err
@@ -147,7 +156,7 @@ func (c *Client) JWKS(ctx context.Context, domain string, directory Directory) (
 	return c.get(ctx, target, private)
 }
 
-func (c *Client) jwksTarget(ctx context.Context, domain string, discovery wellknown.OcmDiscoveryData, directory Directory) (*url.URL, []netip.AddrPort, error) {
+func (c *Client) jwksTarget(ctx context.Context, domain string, discovery discoveryMetadata, directory Directory) (*url.URL, []netip.AddrPort, error) {
 	target, err := ParseURL(discovery.JWKSURI)
 	if err != nil {
 		return nil, nil, err
