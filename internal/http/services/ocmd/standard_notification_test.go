@@ -65,6 +65,12 @@ func (g *notificationGateway) DeleteOCMCoreShare(_ context.Context, req *ocmcore
 
 func testNotificationKey(t *testing.T) *httpsig.Key {
 	t.Helper()
+	key, _ := testNotificationKeyPair(t)
+	return key
+}
+
+func testNotificationKeyPair(t *testing.T) (*httpsig.Key, ed25519.PrivateKey) {
+	t.Helper()
 	_, private, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	der, err := x509.MarshalPKCS8PrivateKey(private)
@@ -73,11 +79,12 @@ func testNotificationKey(t *testing.T) *httpsig.Key {
 	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600))
 	key, err := httpsig.LoadKey(path)
 	require.NoError(t, err)
-	return key
+	return key, private
 }
 
 func TestStandardNotifications(t *testing.T) {
-	key, other := testNotificationKey(t), testNotificationKey(t)
+	key, private := testNotificationKeyPair(t)
+	other := testNotificationKey(t)
 	jwks, err := key.JWKS()
 	require.NoError(t, err)
 	var requests atomic.Int32
@@ -101,10 +108,11 @@ func TestStandardNotifications(t *testing.T) {
 	attester, err := ocmnotification.NewAttester("test-only-notification-secret")
 	require.NoError(t, err)
 	g := &notificationGateway{allowed: true}
+	const publicURL = "https://receiver.example"
 	h := notifHandler{
-		attester: attester, publicURL: "https://receiver.example",
+		attester:      attester,
 		gatewayClient: func() (gateway.GatewayAPIClient, error) { return g, nil },
-		client:        client,
+		signatures:    &inboundSignatures{endpoint: publicURL, client: client},
 	}
 	const standard = `{"notificationType":"SHARE_CHANGE_PERMISSION","senderDomain":"SENDER","resourceType":"folder","shareType":"user","notification":{"file":{"providerId":"remote-id","permissions":[]}}}`
 	const legacy = `{"notificationType":"SHARE_UNSHARED","providerId":"remote-id","notification":{"grantee":"user@host"}}`
@@ -153,39 +161,92 @@ func TestStandardNotifications(t *testing.T) {
 		return result{w.Code, mutations, requests.Load()}
 	}
 
-	require.Equal(t, result{201, 1, 2}, run(t, body, key, false, h.publicURL))
-	require.Equal(t, result{401, 0, 0}, run(t, body, nil, false, h.publicURL))
-	h.strict = true
-	require.Equal(t, result{401, 0, 0}, run(t, body, nil, false, h.publicURL))
-	require.Equal(t, result{401, 0, 0}, run(t, legacy, nil, false, h.publicURL))
-	require.Equal(t, result{400, 0, 0}, run(t, legacy, key, false, h.publicURL))
-	h.strict = false
-	require.Equal(t, result{201, 1, 0}, run(t, legacy, nil, false, h.publicURL))
-	require.Equal(t, result{401, 0, 2}, run(t, body, key, true, h.publicURL))
-	require.Equal(t, result{401, 0, 2}, run(t, body, other, false, h.publicURL))
+	require.Equal(t, result{201, 1, 2}, run(t, body, key, false, publicURL))
+	t.Run("expired signature stops before gateway and fetch", func(t *testing.T) {
+		requests.Store(0)
+		gatewayCalls := 0
+		getGateway := h.gatewayClient
+		defer func() { h.gatewayClient = getGateway }()
+		h.gatewayClient = func() (gateway.GatewayAPIClient, error) {
+			gatewayCalls++
+			return getGateway()
+		}
+		r := httptest.NewRequest(http.MethodPost, publicURL+"/ocm/notifications", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		signExpired(t, r, []byte(body), key, private)
+		r.RequestURI = "/ocm/notifications"
+		w := httptest.NewRecorder()
+		h.Notifications(w, r)
+		require.Equal(t, http.StatusUnauthorized, w.Code)
+		require.Zero(t, gatewayCalls)
+		require.Zero(t, requests.Load())
+	})
+	require.Equal(t, result{401, 0, 0}, run(t, body, nil, false, publicURL))
+	h.signatures.strict = true
+	require.Equal(t, result{401, 0, 0}, run(t, body, nil, false, publicURL))
+	require.Equal(t, result{401, 0, 0}, run(t, legacy, nil, false, publicURL))
+	require.Equal(t, result{401, 0, 0}, run(t, legacy, key, false, publicURL))
+	h.signatures.strict = false
+	require.Equal(t, result{201, 1, 0}, run(t, legacy, nil, false, publicURL))
+	require.Equal(t, result{201, 1, 0}, run(t, legacy, key, false, publicURL))
+	require.Equal(t, result{401, 0, 2}, run(t, body, key, true, publicURL))
+	require.Equal(t, result{401, 0, 2}, run(t, body, other, false, publicURL))
 	require.Equal(t, result{401, 0, 2}, run(t, body, key, false, "https://different.example"))
-	require.Equal(t, result{400, 0, 0}, run(t, strings.Replace(body, `"senderDomain":"`+sender+`",`, "", 1), key, false, h.publicURL))
+	require.Equal(t, result{400, 0, 0}, run(t, strings.Replace(body, `"senderDomain":"`+sender+`",`, "", 1), key, false, publicURL))
 	mixed := strings.Replace(body, `"notification":{`, `"providerId":"legacy","notification":{"grantee":"legacy@host",`, 1)
-	require.Equal(t, result{401, 0, 2}, run(t, mixed, other, false, h.publicURL))
-	require.Equal(t, result{400, 0, 0}, run(t, strings.Replace(body, "[]", `["unrecognized"]`, 1), key, false, h.publicURL))
+	require.Equal(t, result{401, 0, 2}, run(t, mixed, other, false, publicURL))
+	require.Equal(t, result{400, 0, 0}, run(t, strings.Replace(body, "[]", `["unrecognized"]`, 1), key, false, publicURL))
 	contact := `{"notificationType":"CONTACT_REMOVED","senderDomain":"` + sender + `","shareType":"user","notification":{"user":{"userId":"a@example.org","targetUserId":"b@example.org"}}}`
-	require.Equal(t, result{501, 0, 2}, run(t, contact, key, false, h.publicURL))
-	require.Equal(t, result{201, 0, 2}, run(t, strings.Replace(body, "SHARE_CHANGE_PERMISSION", "FUTURE_EVENT", 1), key, false, h.publicURL))
+	require.Equal(t, result{501, 0, 2}, run(t, contact, key, false, publicURL))
+	require.Equal(t, result{201, 0, 2}, run(t, strings.Replace(body, "SHARE_CHANGE_PERMISSION", "FUTURE_EVENT", 1), key, false, publicURL))
 	g.allowed = false
-	require.Equal(t, result{403, 0, 0}, run(t, body, key, false, h.publicURL))
+	require.Equal(t, result{403, 0, 0}, run(t, body, key, false, publicURL))
 	g.allowed = true
 	jwksURI.Store("https://unlisted.example/jwks")
-	require.Equal(t, result{401, 0, 1}, run(t, body, key, false, h.publicURL))
+	require.Equal(t, result{401, 0, 1}, run(t, body, key, false, publicURL))
 	jwksURI.Store("http://" + sender + "/jwks")
-	require.Equal(t, result{401, 0, 1}, run(t, body, key, false, h.publicURL))
+	require.Equal(t, result{401, 0, 1}, run(t, body, key, false, publicURL))
 
-	h.client, err = peer.New(true, 5*time.Second, nil)
+	h.signatures.client, err = peer.New(true, 5*time.Second, nil)
 	require.NoError(t, err)
-	require.Equal(t, result{401, 0, 0}, run(t, body, key, false, h.publicURL))
+	require.Equal(t, result{401, 0, 0}, run(t, body, key, false, publicURL))
 
-	large := httptest.NewRequest(http.MethodPost, "/ocm/notifications", bytes.NewReader(make([]byte, maxNotificationBytes+1)))
+	large := httptest.NewRequest(http.MethodPost, "/ocm/notifications", bytes.NewReader(make([]byte, maxOCMRequestBytes+1)))
 	large.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.Notifications(rec, large)
 	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+}
+
+func TestLegacyNotificationsIgnoreSignatureHeadersWhenAllowed(t *testing.T) {
+	const legacy = `{"notificationType":"SHARE_UNSHARED","providerId":"remote-id","notification":{"grantee":"user@host"}}`
+	for _, mode := range []string{"off", "permissive", "strict"} {
+		t.Run(mode, func(t *testing.T) {
+			deletions := 0
+			g := &notificationGateway{delete: func(req *ocmcore.DeleteOCMCoreShareRequest) {
+				deletions++
+				require.Equal(t, "remote-id", req.GetId())
+				require.Empty(t, utils.ReadPlainFromOpaque(req.GetOpaque(), ocmnotification.AttestationKey))
+			}}
+			h := notifHandler{gatewayClient: func() (gateway.GatewayAPIClient, error) { return g, nil }}
+			if mode != "off" {
+				attester, err := ocmnotification.NewAttester("test-only-notification-secret")
+				require.NoError(t, err)
+				h.attester = attester
+				h.signatures = &inboundSignatures{strict: mode == "strict"}
+			}
+			r := httptest.NewRequest(http.MethodPost, "/ocm/notifications", strings.NewReader(legacy))
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Signature-Input", "malformed")
+			w := httptest.NewRecorder()
+			h.Notifications(w, r)
+			if mode == "strict" {
+				require.Equal(t, http.StatusUnauthorized, w.Code)
+				require.Zero(t, deletions)
+			} else {
+				require.Equal(t, http.StatusCreated, w.Code)
+				require.Equal(t, 1, deletions)
+			}
+		})
+	}
 }

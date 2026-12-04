@@ -83,6 +83,7 @@ func ParseURL(raw string) (*url.URL, error) {
 // discoveryMetadata projects only the notification fields. Other resource
 // protocols can use wire formats that differ across OCM providers.
 type discoveryMetadata struct {
+	domain       string
 	Enabled      bool     `json:"enabled"`
 	Endpoint     string   `json:"endPoint"`
 	Capabilities []string `json:"capabilities"`
@@ -104,6 +105,7 @@ func (c *Client) Discover(ctx context.Context, domain string) (discoveryMetadata
 	if err := json.Unmarshal(data, &discovery); err != nil || !discovery.Enabled {
 		return discovery, errors.New("invalid OCM discovery response")
 	}
+	discovery.domain = domain
 	return discovery, nil
 }
 
@@ -149,7 +151,12 @@ func (c *Client) JWKS(ctx context.Context, domain string, directory Directory) (
 	if err != nil {
 		return nil, err
 	}
-	target, private, err := c.jwksTarget(ctx, domain, discovery, directory)
+	return c.FetchJWKS(ctx, discovery, directory)
+}
+
+// FetchJWKS retrieves keys using the sender and metadata captured by Discover.
+func (c *Client) FetchJWKS(ctx context.Context, discovery discoveryMetadata, directory Directory) ([]byte, error) {
+	target, private, err := c.jwksTarget(ctx, discovery.domain, discovery, directory)
 	if err != nil {
 		return nil, err
 	}
