@@ -179,7 +179,7 @@ func (c *Client) HTTPClient(domain string) *http.Client {
 
 func (c *Client) httpClient(private []netip.AddrPort) *http.Client {
 	transport := &http.Transport{
-		TLSClientConfig:   &tls.Config{InsecureSkipVerify: c.insecure},
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: c.insecure},
 		ForceAttemptHTTP2: true,
 		DialContext: (&net.Dialer{
 			Timeout: c.timeout,

@@ -238,7 +238,7 @@ func startSignedOCMPeers(wrongSigningKey bool) (signedOCMPeer, signedOCMPeer) {
 	GinkgoT().Setenv("SSL_CERT_FILE", bundle)
 	roots := x509.NewCertPool()
 	Expect(roots.AppendCertsFromPEM([]byte(authorities))).To(BeTrue())
-	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, ForceAttemptHTTP2: true}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}, ForceAttemptHTTP2: true}
 	DeferCleanup(transport.CloseIdleConnections)
 	hc := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 
