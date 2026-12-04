@@ -14,6 +14,7 @@
 
 ### 🐛 Bug Fixes
 
+- fix(ocm): name the executant in the ocm core share delete event [[#1075](https://github.com/opencloud-eu/reva/pull/1075)]
 - fix(revisions): let "auto" thin out by the days of the local time zone [[#1097](https://github.com/opencloud-eu/reva/pull/1097)]
 - fix(sciencemesh): use a gateway selector in the shares handler [[#1100](https://github.com/opencloud-eu/reva/pull/1100)]
 - fix(ocdav): answer 425 to a COPY of a file being processed [[#1010](https://github.com/opencloud-eu/reva/pull/1010)]
