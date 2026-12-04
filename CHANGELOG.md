@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.40.7](https://github.com/opencloud-eu/reva/releases/tag/v2.40.7) - 2026-12-04
+
+### ❤️ Thanks to all contributors! ❤️
+
+@v-scharf
+
+
+
 ## [2.40.6](https://github.com/opencloud-eu/reva/releases/tag/v2.40.6) - 2026-11-17
 
 ### ❤️ Thanks to all contributors! ❤️
