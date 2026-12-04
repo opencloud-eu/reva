@@ -87,7 +87,7 @@ providers = "{{file_providers}}"
 driver = "json"
 provider_domain = "{{grpc_address+1}}"
 webdav_endpoint = "https://{{public_http_address}}"
-signing_key = "{{root}}/{{signing_file}}"
+signing_key = "{{ocm.key}}"
 
 [grpc.services.ocmshareprovider.http_sig_private_peers]
 "{{signed-a+1_address}}" = ["127.0.0.1:{{signed-a+1_port}}", "[::1]:{{signed-a+1_port}}"]

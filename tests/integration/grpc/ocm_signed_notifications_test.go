@@ -5,6 +5,7 @@ package grpc_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -51,6 +52,9 @@ import (
 	. "github.com/onsi/gomega"
 )
 
+const signedInvitePath = "/ocm/invite-accepted"
+const signedSharesPath = "/ocm/shares"
+const signedDiscoveryPath = "/.well-known/ocm"
 const signedNotificationsPath = "/ocm/notifications"
 const signedJWKSPath = "/.well-known/jwks.json"
 const signedMoveTarget = "file-editor-move.txt"
@@ -73,7 +77,7 @@ func (p signedOCMPeer) origin() string {
 
 var _ = Describe("ocm share signed notifications", Label("ocm-signed-notifications"), func() {
 	It("updates and withdraws a grant in both directions between independent revad peers", func() {
-		a, b := startSignedOCMPeers(false)
+		a, b := startSignedOCMPeers()
 		for _, pair := range [][2]signedOCMPeer{{a, b}, {b, a}} {
 			issuer, receiver := pair[0], pair[1]
 			By(issuer.name + " sending a folder Editor snapshot to " + receiver.name)
@@ -82,15 +86,11 @@ var _ = Describe("ocm share signed notifications", Label("ocm-signed-notificatio
 			viewer := conversions.NewViewerRole().CS3ResourcePermissions()
 			requireSignedGrant(issuer, receiver, sent, received, viewer, viewer)
 
-			beforeDiscovery := issuer.requestCount(http.MethodGet, "/.well-known/ocm", http.StatusOK)
-			beforeJWKS := issuer.requestCount(http.MethodGet, signedJWKSPath, http.StatusOK)
-			beforePosts := receiver.requestCount(http.MethodPost, signedNotificationsPath, http.StatusCreated)
+			checkPost := recordSignedPost(issuer, receiver, signedNotificationsPath, http.StatusCreated)
 			response := updateSignedOCMShare(issuer, sent, editor)
 			Expect(utils.ReadPlainFromOpaque(response.GetOpaque(), ocmclient.NotificationWarningKey)).To(BeEmpty())
 			remote := requireSignedGrant(issuer, receiver, sent, received, editor, editor)
-			Eventually(func() int { return issuer.requestCount(http.MethodGet, "/.well-known/ocm", http.StatusOK) }).Should(Equal(beforeDiscovery + 1))
-			Eventually(func() int { return issuer.requestCount(http.MethodGet, signedJWKSPath, http.StatusOK) }).Should(Equal(beforeJWKS + 1))
-			Eventually(func() int { return receiver.requestCount(http.MethodPost, signedNotificationsPath, http.StatusCreated) }).Should(Equal(beforePosts + 1))
+			checkPost()
 
 			By("using the shared credential to upload as a folder Editor")
 			dav := newWebDAVClient(remote.GetProtocols()[0].GetWebdavOptions())
@@ -146,20 +146,50 @@ var _ = Describe("ocm share signed notifications", Label("ocm-signed-notificatio
 	})
 
 	It("rejects a signature from a key the issuer does not publish", func() {
-		issuer, receiver := startSignedOCMPeers(true)
+		issuer, receiver := startSignedOCMPeers()
 		_, sent, received := createSignedOCMShare(issuer, receiver, "wrong-key-folder", true)
 		viewer := conversions.NewViewerRole().CS3ResourcePermissions()
 		editor := conversions.NewEditorRole().CS3ResourcePermissions()
 		before := requireSignedGrant(issuer, receiver, sent, received, viewer, viewer)
-		beforeJWKS := issuer.requestCount(http.MethodGet, signedJWKSPath, http.StatusOK)
-		response := updateSignedOCMShare(issuer, sent, editor)
-		Expect(utils.ReadPlainFromOpaque(response.GetOpaque(), ocmclient.NotificationWarningKey)).NotTo(BeEmpty())
-		after := requireSignedGrant(issuer, receiver, sent, received, editor, viewer)
+		published, err := httpsig.LoadKey(filepath.Join(issuer.daemon.TmpRoot, "ocm.key"))
+		Expect(err).NotTo(HaveOccurred())
+		_, _, wrongPEM := signedEd25519Key()
+		wrongPath := filepath.Join(GinkgoT().TempDir(), "unpublished.key")
+		Expect(os.WriteFile(wrongPath, []byte(wrongPEM), 0600)).To(Succeed())
+		wrong, err := httpsig.LoadKey(wrongPath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(wrong.ID).NotTo(Equal(published.ID))
+
+		permissions := []string{"read", "write"}
+		notice := ocmclient.StandardNotification{
+			NotificationType: ocmclient.SHARE_CHANGE_PERMISSION,
+			SenderDomain:     issuer.daemon.ExtraAddress,
+			ResourceType:     "folder",
+			ShareType:        "user",
+			Notification: ocmclient.StandardNotificationPayload{
+				File: ocmclient.StandardNotificationFile{ProviderID: sent.GetId().GetOpaqueId(), Permissions: &permissions},
+			},
+		}
+		endpoint, err := url.Parse(receiver.origin() + "/ocm")
+		Expect(err).NotTo(HaveOccurred())
+		hc := &http.Client{Transport: receiver.transport, Timeout: 5 * time.Second}
+
+		By("rejecting the notification signed with the unpublished key")
+		checkRejected := recordSignedPost(issuer, receiver, signedNotificationsPath, http.StatusUnauthorized)
+		outcome, err := ocmclient.NotifySignedPeer(issuer.ctx, hc, endpoint, wrong, notice)
+		Expect(err).To(MatchError(ocmclient.ErrServiceNotTrusted))
+		Expect(outcome).To(Equal(ocmclient.DeliveryUnknown))
+		checkRejected()
+		after := requireSignedGrant(issuer, receiver, sent, received, viewer, viewer)
 		Expect(proto.Equal(before, after)).To(BeTrue(), "a rejected signature must leave the entire received record unchanged")
-		Eventually(func() int {
-			return receiver.requestCount(http.MethodPost, signedNotificationsPath, http.StatusUnauthorized)
-		}).Should(Equal(1))
-		Eventually(func() int { return issuer.requestCount(http.MethodGet, signedJWKSPath, http.StatusOK) }).Should(Equal(beforeJWKS + 1))
+
+		By("applying the same notification signed with the published key")
+		checkAccepted := recordSignedPost(issuer, receiver, signedNotificationsPath, http.StatusCreated)
+		outcome, err = ocmclient.NotifySignedPeer(issuer.ctx, hc, endpoint, published, notice)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(outcome).To(Equal(ocmclient.DeliveryDelivered))
+		checkAccepted()
+		requireSignedGrant(issuer, receiver, sent, received, viewer, editor)
 	})
 })
 
@@ -193,7 +223,7 @@ func signedPeerCertificate(serial int64) (string, string) {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), key
 }
 
-func startSignedOCMPeers(wrongSigningKey bool) (signedOCMPeer, signedOCMPeer) {
+func startSignedOCMPeers() (signedOCMPeer, signedOCMPeer) {
 	var configs []RevadConfig
 	var authorities string
 	for i, name := range []string{"signed-a", "signed-b"} {
@@ -205,12 +235,6 @@ func startSignedOCMPeers(wrongSigningKey bool) (signedOCMPeer, signedOCMPeer) {
 			"tls.crt": File{Content: cert}, "tls.key": File{Content: tlsKey},
 			"ocm.key": File{Content: publishedKey},
 		}
-		signingFile := "ocm.key"
-		if wrongSigningKey && i == 0 {
-			signingFile = "unpublished.key"
-			_, _, wrongKey := signedEd25519Key()
-			resources[signingFile] = File{Content: wrongKey}
-		}
 		configs = append(configs, RevadConfig{
 			Name: name, Config: "ocm-share/ocm-signed-peer.toml",
 			Files: map[string]string{"providers": "ocm-signed-providers.json"}, Resources: resources,
@@ -218,7 +242,6 @@ func startSignedOCMPeers(wrongSigningKey bool) (signedOCMPeer, signedOCMPeer) {
 				"public_address":      "{{" + name + "-public_address}}",
 				"public_http_address": "{{" + name + "-public+1_address}}",
 				"machine_address":     "{{" + name + "-machine_address}}",
-				"signing_file":        signingFile,
 			},
 		})
 		for _, auxiliary := range []string{"public", "machine"} {
@@ -264,10 +287,11 @@ func startSignedOCMPeers(wrongSigningKey bool) (signedOCMPeer, signedOCMPeer) {
 		signedRPCOK(peer.gateway.CreateHome(peer.ctx, &storage.CreateHomeRequest{}))
 
 		var metadata wellknown.OcmDiscoveryData
-		readSignedPeerMetadata(hc, peer.origin()+"/.well-known/ocm", &metadata)
+		readSignedPeerMetadata(hc, peer.origin()+signedDiscoveryPath, &metadata)
 		Expect(metadata.Enabled).To(BeTrue())
 		Expect(metadata.Endpoint).To(Equal(peer.origin() + "/ocm"))
-		Expect(metadata.Capabilities).To(ContainElement("notifications"))
+		Expect(metadata.Capabilities).To(ContainElements("notifications", "http-sig"))
+		Expect(metadata.Criteria).To(Equal([]string{"must-use-http-sig"}))
 		Expect(metadata.JWKSURI).To(Equal(peer.origin() + signedJWKSPath))
 		var jwks struct {
 			Keys []struct {
@@ -292,17 +316,51 @@ func startSignedOCMPeers(wrongSigningKey bool) (signedOCMPeer, signedOCMPeer) {
 		Username: "marie", DisplayName: "Marie Curie", Mail: "marie@cesnet.cz",
 	})
 	Expect(kidA).NotTo(Equal(kidB))
-	if wrongSigningKey {
-		wrong, err := httpsig.LoadKey(filepath.Join(a.daemon.TmpRoot, "unpublished.key"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(wrong.ID).NotTo(BeElementOf(kidA, kidB))
-		GinkgoWriter.Printf("%s wrong-key control signs with unpublished kid %s\n", a.name, wrong.ID)
-	}
-	token := signedRPCOK(a.gateway.GenerateInviteToken(a.ctx, &invite.GenerateInviteTokenRequest{}))
+	token := signedRPCOK(a.gateway.GenerateInviteToken(a.ctx, &invite.GenerateInviteTokenRequest{})).GetInviteToken()
+	By("refusing an unsigned callback for a valid invite in strict mode")
+	unsignedBody, err := json.Marshal(ocmclient.InviteAcceptedRequest{
+		Token: token.GetToken(), RecipientProvider: b.daemon.ExtraAddress,
+		UserID: ocmuser.FormatOCMUser(b.owner.GetId()), Email: b.owner.GetMail(), Name: b.owner.GetDisplayName(),
+	})
+	Expect(err).NotTo(HaveOccurred())
+	refused, err := hc.Post(a.origin()+signedInvitePath, "application/json", bytes.NewReader(unsignedBody))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(refused.Body.Close()).To(Succeed())
+	Expect(refused.StatusCode).To(Equal(http.StatusForbidden))
+	Expect(signedPeerContacts(a)).To(BeEmpty())
+
+	By("verifying the signed invite callback and storing both contacts")
+	checkPost := recordSignedPost(b, a, signedInvitePath, http.StatusOK)
 	signedRPCOK(b.gateway.ForwardInvite(b.ctx, &invite.ForwardInviteRequest{
-		InviteToken: token.GetInviteToken(), OriginSystemProvider: signedPeerForCreation(b, a),
+		InviteToken: token, OriginSystemProvider: signedPeerForCreation(b, a),
 	}))
+	checkPost()
+	for _, pair := range [][2]signedOCMPeer{{a, b}, {b, a}} {
+		local, remote := pair[0], pair[1]
+		contacts := signedPeerContacts(local)
+		Expect(contacts).To(HaveLen(1))
+		Expect(proto.Equal(contacts[0].GetId(), ocmuser.LocalUserFederatedID(remote.owner.GetId(), remote.daemon.ExtraAddress))).To(BeTrue())
+		Expect(contacts[0].GetMail()).To(Equal(remote.owner.GetMail()))
+		Expect(contacts[0].GetDisplayName()).To(Equal(remote.owner.GetDisplayName()))
+	}
 	return a, b
+}
+
+func signedPeerContacts(peer signedOCMPeer) []*user.User {
+	return signedRPCOK(peer.gateway.FindAcceptedUsers(peer.ctx, &invite.FindAcceptedUsersRequest{})).GetAcceptedUsers()
+}
+
+// Each strict receiver must fetch the sender's discovery and published key to verify the POST.
+func recordSignedPost(sender, receiver signedOCMPeer, route string, status int) func() {
+	discovery := func() int { return sender.requestCount(http.MethodGet, signedDiscoveryPath, http.StatusOK) }
+	jwks := func() int { return sender.requestCount(http.MethodGet, signedJWKSPath, http.StatusOK) }
+	post := func() int { return receiver.requestCount(http.MethodPost, route, status) }
+	beforeDiscovery, beforeJWKS, beforePost := discovery(), jwks(), post()
+	return func() {
+		Eventually(post).Should(Equal(beforePost+1), "%s POST %s (%d)", receiver.name, route, status)
+		Eventually(discovery).Should(Equal(beforeDiscovery+1), "%s discovery for POST %s", sender.name, route)
+		Eventually(jwks).Should(Equal(beforeJWKS+1), "%s JWKS for POST %s", sender.name, route)
+	}
 }
 
 func readSignedPeerMetadata(hc *http.Client, target string, data any) {
@@ -333,6 +391,7 @@ func createSignedOCMShare(issuer, receiver signedOCMPeer, name string, folder bo
 	}
 	info, err := stat(issuer.ctx, issuer.gateway, resource)
 	Expect(err).NotTo(HaveOccurred())
+	checkPost := recordSignedPost(issuer, receiver, signedSharesPath, http.StatusCreated)
 	sent := signedRPCOK(issuer.gateway.CreateOCMShare(issuer.ctx, &ocm.CreateOCMShareRequest{
 		ResourceId: info.GetId(),
 		Grantee: &storage.Grantee{Type: storage.GranteeType_GRANTEE_TYPE_USER, Id: &storage.Grantee_UserId{
@@ -341,6 +400,7 @@ func createSignedOCMShare(issuer, receiver signedOCMPeer, name string, folder bo
 		AccessMethods:         []*ocm.AccessMethod{share.NewWebDavAccessMethod(initial)},
 		RecipientMeshProvider: signedPeerForCreation(issuer, receiver),
 	})).GetShare()
+	checkPost()
 	listed := signedRPCOK(receiver.gateway.ListReceivedOCMShares(receiver.ctx, &ocm.ListReceivedOCMSharesRequest{}))
 	Expect(listed.GetShares()).To(HaveLen(1))
 	incoming := listed.GetShares()[0]
