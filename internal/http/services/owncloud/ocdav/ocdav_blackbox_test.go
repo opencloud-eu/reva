@@ -599,6 +599,107 @@ var _ = Describe("ocdav", func() {
 				})
 			})
 
+			When("If-None-Match is * and the file exists", func() {
+				BeforeEach(func() {
+					req.Header.Set(net.HeaderIfNoneMatch, "*")
+
+					// like the storage provider: only an upload with IfNotExist is refused
+					client.On("InitiateFileUpload", mock.Anything, mock.MatchedBy(func(req *cs3storageprovider.InitiateFileUploadRequest) bool {
+						return req.GetIfNotExist()
+					})).Return(&cs3gateway.InitiateFileUploadResponse{
+						Status: status.NewAlreadyExists(ctx, errors.New("already exists"), "already exists"),
+					}, nil)
+					client.On("InitiateFileUpload", mock.Anything, mock.Anything).Return(&cs3gateway.InitiateFileUploadResponse{
+						Status: status.NewOK(ctx),
+						Protocols: []*cs3gateway.FileUploadProtocol{
+							{
+								Protocol:       "simple",
+								UploadEndpoint: dataSvr.URL,
+							},
+						},
+					}, nil)
+				})
+
+				It("returns a precondition failed status", func() {
+					handler.Handler().ServeHTTP(rr, req)
+					Expect(rr).To(HaveHTTPStatus(http.StatusPreconditionFailed))
+				})
+
+				It("returns a precondition failed status for an empty upload", func() {
+					req, err = http.NewRequest("PUT", basePath+"/newfile", strings.NewReader(""))
+					Expect(err).ToNot(HaveOccurred())
+					req.Header.Set(net.HeaderContentLength, "0")
+					req.Header.Set(net.HeaderIfNoneMatch, "*")
+					req = req.WithContext(ctx)
+
+					client.On("TouchFile", mock.Anything, mock.Anything).Return(&cs3storageprovider.TouchFileResponse{
+						Status: status.NewAlreadyExists(ctx, errors.New("already exists"), "already exists"),
+					}, nil)
+
+					handler.Handler().ServeHTTP(rr, req)
+					Expect(rr).To(HaveHTTPStatus(http.StatusPreconditionFailed))
+				})
+			})
+
+			When("If-None-Match is * and the file does not exist", func() {
+				It("creates an empty file", func() {
+					req, err = http.NewRequest("PUT", basePath+"/newfile", strings.NewReader(""))
+					Expect(err).ToNot(HaveOccurred())
+					req.Header.Set(net.HeaderContentLength, "0")
+					req.Header.Set(net.HeaderIfNoneMatch, "*")
+					req = req.WithContext(ctx)
+
+					client.On("TouchFile", mock.Anything, mock.Anything).Return(&cs3storageprovider.TouchFileResponse{
+						Status: status.NewOK(ctx),
+					}, nil)
+					client.On("Stat", mock.Anything, mock.Anything).Return(&cs3storageprovider.StatResponse{
+						Status: status.NewOK(ctx),
+						Info: &cs3storageprovider.ResourceInfo{
+							Type:  cs3storageprovider.ResourceType_RESOURCE_TYPE_FILE,
+							Id:    &cs3storageprovider.ResourceId{StorageId: "s", SpaceId: "s", OpaqueId: "f"},
+							Etag:  `"etag"`,
+							Mtime: &cs3types.Timestamp{Seconds: 1},
+						},
+					}, nil)
+
+					handler.Handler().ServeHTTP(rr, req)
+					Expect(rr).To(HaveHTTPStatus(http.StatusCreated))
+				})
+			})
+
+			When("If-Match is set and the file does not exist", func() {
+				It("does not create an empty file", func() {
+					req, err = http.NewRequest("PUT", basePath+"/newfile", strings.NewReader(""))
+					Expect(err).ToNot(HaveOccurred())
+					req.Header.Set(net.HeaderContentLength, "0")
+					req.Header.Set(net.HeaderIfMatch, `"abc"`)
+					req = req.WithContext(ctx)
+
+					client.On("TouchFile", mock.Anything, mock.Anything).Return(&cs3storageprovider.TouchFileResponse{
+						Status: status.NewOK(ctx),
+					}, nil)
+					client.On("Stat", mock.Anything, mock.Anything).Return(&cs3storageprovider.StatResponse{
+						Status: status.NewOK(ctx),
+						Info: &cs3storageprovider.ResourceInfo{
+							Type:  cs3storageprovider.ResourceType_RESOURCE_TYPE_FILE,
+							Id:    &cs3storageprovider.ResourceId{StorageId: "s", SpaceId: "s", OpaqueId: "f"},
+							Etag:  `"etag"`,
+							Mtime: &cs3types.Timestamp{Seconds: 1},
+						},
+					}, nil)
+					// like the storage provider: If-Match never matches a missing file
+					client.On("InitiateFileUpload", mock.Anything, mock.MatchedBy(func(req *cs3storageprovider.InitiateFileUploadRequest) bool {
+						return req.GetIfMatch() == `"abc"`
+					})).Return(&cs3gateway.InitiateFileUploadResponse{
+						Status: status.NewAborted(ctx, errors.New("etag mismatch"), "etag mismatch"),
+					}, nil)
+
+					handler.Handler().ServeHTTP(rr, req)
+					Expect(rr).To(HaveHTTPStatus(http.StatusPreconditionFailed))
+					client.AssertNotCalled(GinkgoT(), "TouchFile", mock.Anything, mock.Anything)
+				})
+			})
+
 		})
 
 		Describe("LOCK", func() {
