@@ -88,7 +88,7 @@ func (i *Ignorer) IsPurging(path string) bool {
 }
 
 func IsLockFile(path string) bool {
-	return strings.HasSuffix(path, ".flock") || strings.HasSuffix(path, ".mlock")
+	return strings.HasSuffix(path, ".flock") || strings.HasSuffix(path, ".mlock") || strings.HasSuffix(path, ".nlock")
 }
 
 func (i *Ignorer) IsMetadata(path string) bool {

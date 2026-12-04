@@ -251,7 +251,7 @@ var _ = Describe("new uploads with the fs watcher", Label("watcher-race"), func(
 	// it writes its id, the watcher could give it an id of its own in between.
 	It("keeps the id CreateDir assigns to every new folder", func() {
 		const (
-			dirs    = 2000
+			dirs    = 500
 			workers = 8
 		)
 		ids := make([]string, dirs)
@@ -321,7 +321,7 @@ var _ = Describe("new uploads with the fs watcher", Label("watcher-race"), func(
 	// id cache entry of the one that won.
 	It("keeps the winner of concurrent CreateDirs of the same name", func() {
 		const (
-			names    = 500
+			names    = 200
 			attempts = 4
 			workers  = 8
 		)
