@@ -1,0 +1,68 @@
+{
+   "enabled": true,
+   "apiVersion": "1.4.0",
+   "endPoint": "https://peer.example/ocm",
+   "provider": "reva",
+   "resourceTypes": [
+      {
+         "name": "file",
+         "shareTypes": [
+            "user"
+         ],
+         "protocols": {
+            "webapp": {},
+            "webapp-receive": {
+               "targets": [
+                  "blank"
+               ]
+            },
+            "webdav": "/remote.php/dav/ocm",
+            "webdav-receive": {
+               "uri": "absolute"
+            }
+         }
+      },
+      {
+         "name": "folder",
+         "shareTypes": [
+            "user"
+         ],
+         "protocols": {
+            "webapp": {},
+            "webapp-receive": {
+               "targets": [
+                  "blank"
+               ]
+            },
+            "webdav": "/remote.php/dav/ocm",
+            "webdav-receive": {
+               "uri": "absolute"
+            }
+         }
+      },
+      {
+         "name": "ro-crate",
+         "shareTypes": [
+            "user"
+         ],
+         "protocols": {
+            "embedded-receive": {}
+         }
+      }
+   ],
+   "capabilities": [
+      "invites",
+      "protocol-object",
+      "invite-wayf",
+      "notifications",
+      "exchange-token",
+      "http-sig"
+   ],
+   "criteria": [
+      "must-invite",
+      "must-use-http-sig"
+   ],
+   "inviteAcceptDialog": "https://peer.example/open-cloud-mesh/accept-invite",
+   "tokenEndPoint": "https://peer.example/ocm/token",
+   "jwksUri": "https://peer.example/.well-known/jwks.json"
+}
