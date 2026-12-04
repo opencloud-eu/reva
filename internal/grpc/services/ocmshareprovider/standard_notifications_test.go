@@ -309,23 +309,43 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 			}
 			viewer := conversions.NewViewerRole().CS3ResourcePermissions()
 			editor := conversions.NewEditorRole().CS3ResourcePermissions()
+			fileEditor := conversions.NewFileEditorRole().CS3ResourcePermissions()
 			type snapshotCase struct {
 				native *storage.ResourcePermissions
 				wire   []string
 			}
 			snapshots := []snapshotCase{{viewer, []string{"read"}}}
+			unsupportedEditor := fileEditor
 			if kind == storage.ResourceType_RESOURCE_TYPE_CONTAINER {
 				snapshots = append(snapshots, snapshotCase{editor, []string{"read", "write"}})
+			} else {
+				snapshots = append(snapshots, snapshotCase{fileEditor, []string{"read", "write"}})
+				unsupportedEditor = editor
 			}
 			snapshots = append(snapshots, snapshotCase{&storage.ResourcePermissions{}, []string{}})
+			decoyBefore := read(decoy)
 			for _, snapshot := range snapshots {
-				res := update(permissionUpdate(snapshot.native))
+				req := permissionUpdate(snapshot.native)
+				var expiry *types.Timestamp
+				if snapshot.native == fileEditor {
+					expiry = utils.TimeToTS(time.Now().Add(time.Hour))
+					req.Field = append(req.Field, &ocm.UpdateOCMShareRequest_UpdateField{
+						Field: &ocm.UpdateOCMShareRequest_UpdateField_Expiration{Expiration: expiry},
+					})
+				}
+				res := update(req)
 				require.Nil(t, res.GetOpaque())
+				local := getLocal()
+				require.True(t, proto.Equal(snapshot.native, local.GetAccessMethods()[0].GetWebdavOptions().GetPermissions()))
+				if expiry != nil {
+					require.True(t, proto.Equal(expiry, local.GetExpiration()))
+				}
 				encoded, err := json.Marshal(snapshot.wire)
 				require.NoError(t, err)
 				expectWire(client.SHARE_CHANGE_PERMISSION, `,"permissions":`+string(encoded), http.StatusCreated, true)
+				require.Empty(t, receivedHTTP)
 				require.True(t, proto.Equal(snapshot.native, read(receivedRef)))
-				require.False(t, read(decoy).GetInitiateFileUpload())
+				require.True(t, proto.Equal(decoyBefore, read(decoy)))
 			}
 
 			reshare := proto.CloneOf(viewer)
@@ -334,7 +354,7 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 			deleteWithoutWrite.Delete = true
 			unsupported := []*storage.ResourcePermissions{
 				conversions.NewUploaderRole().CS3ResourcePermissions(),
-				conversions.NewFileEditorRole().CS3ResourcePermissions(),
+				unsupportedEditor,
 				reshare,
 				deleteWithoutWrite,
 			}
@@ -658,6 +678,9 @@ func TestStandardWebDAVPermissionProjection(t *testing.T) {
 	folderEditor := conversions.NewEditorRole().CS3ResourcePermissions()
 	fileEditor := conversions.NewFileEditorRole().CS3ResourcePermissions()
 	uploader := conversions.NewUploaderRole().CS3ResourcePermissions()
+	opaque := utils.AppendPlainToOpaque(&types.Opaque{}, "resourceType", "file")
+	decoded := (&ocmd.WebDAV{Permissions: []string{"read", "write"}}).ToOCMProtocol(opaque)
+	require.True(t, proto.Equal(fileEditor, decoded.GetWebdavOptions().GetPermissions().GetPermissions()))
 	withExtraRight := func(p *storage.ResourcePermissions, add func(*storage.ResourcePermissions)) *storage.ResourcePermissions {
 		result := proto.CloneOf(p)
 		add(result)
@@ -674,13 +697,19 @@ func TestStandardWebDAVPermissionProjection(t *testing.T) {
 		{name: "folder viewer with grant listing", resourceType: "folder", native: conversions.NewViewerListGrantsRole().CS3ResourcePermissions(), want: []string{"read"}},
 		{name: "folder editor", resourceType: "folder", native: folderEditor, want: []string{"read", "write"}},
 		{name: "folder editor with version listing and restore", resourceType: "folder", native: conversions.NewEditorWithVersionsRole().CS3ResourcePermissions(), want: []string{"read", "write"}},
-		{name: "file editor", resourceType: "file", native: fileEditor},
+		{name: "file editor", resourceType: "file", native: fileEditor, want: []string{"read", "write"}},
+		{name: "file editor with grant listing", resourceType: "file", native: conversions.NewFileEditorListGrantsRole().CS3ResourcePermissions(), want: []string{"read", "write"}},
+		{name: "file editor with grant listing and versions", resourceType: "file", native: conversions.NewFileEditorListGrantsWithVersionsRole().CS3ResourcePermissions(), want: []string{"read", "write"}},
 		{name: "file editor used on a folder", resourceType: "folder", native: fileEditor},
+		{name: "folder editor used on a file", resourceType: "file", native: folderEditor},
+		{name: "file editor on an unknown type", resourceType: "unknown", native: fileEditor},
+		{name: "viewer without a type", native: viewer},
 		{name: "file upload only", resourceType: "file", native: uploader},
 		{name: "folder upload only", resourceType: "folder", native: uploader},
 		{name: "folder editor lite", resourceType: "folder", native: conversions.NewEditorLiteRole().CS3ResourcePermissions()},
 		{name: "folder editor without deletion", resourceType: "folder", native: withExtraRight(folderEditor, func(p *storage.ResourcePermissions) { p.Delete = false })},
 		{name: "viewer with delete", resourceType: "folder", native: withExtraRight(viewer, func(p *storage.ResourcePermissions) { p.Delete = true })},
+		{name: "file viewer with delete", resourceType: "file", native: withExtraRight(viewer, func(p *storage.ResourcePermissions) { p.Delete = true })},
 		{name: "viewer with create", resourceType: "folder", native: withExtraRight(viewer, func(p *storage.ResourcePermissions) { p.CreateContainer = true })},
 		{name: "viewer with reshare", resourceType: "file", native: withExtraRight(viewer, func(p *storage.ResourcePermissions) { p.AddGrant = true })},
 	} {

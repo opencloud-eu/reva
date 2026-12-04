@@ -186,12 +186,15 @@ var errUnrepresentablePermissions = errors.New("this WebDAV permission set canno
 // standardWebDAVPermissions accepts only snapshots whose read and write
 // operations can be represented by the common OCM WebDAV vocabulary.
 func standardWebDAVPermissions(native *storage.ResourcePermissions, resourceType string) ([]string, error) {
-	permissions := append([]string{}, webDAVPermissions(native)...)
-	// A file editor lacks delete. The standard write token includes it.
-	// An upload-only grant cannot be described by the supported role snapshots.
-	if native.GetInitiateFileUpload() && (resourceType != "folder" || !native.GetInitiateFileDownload()) {
+	if resourceType != "file" && resourceType != "folder" {
 		return nil, errUnrepresentablePermissions
 	}
+	// Upload-only grants have no supported snapshot. For files the decoder
+	// below maps read and write to the native File Editor permissions.
+	if native.GetInitiateFileUpload() && !native.GetInitiateFileDownload() {
+		return nil, errUnrepresentablePermissions
+	}
+	permissions := append([]string{}, webDAVPermissions(native)...)
 
 	comparable := &storage.ResourcePermissions{}
 	if native != nil {

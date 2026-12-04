@@ -13,12 +13,15 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
@@ -28,16 +31,20 @@ import (
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
 	storage "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
+	"github.com/opencloud-eu/reva/v3/internal/http/services/datagateway"
 	"github.com/opencloud-eu/reva/v3/internal/http/services/wellknown"
 	"github.com/opencloud-eu/reva/v3/pkg/conversions"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
 	ocmclient "github.com/opencloud-eu/reva/v3/pkg/ocm/client"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/share"
 	ocmuser "github.com/opencloud-eu/reva/v3/pkg/ocm/user"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
+	"github.com/opencloud-eu/reva/v3/pkg/rhttp"
 	"github.com/opencloud-eu/reva/v3/pkg/token/manager/jwt"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/studio-b12/gowebdav"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -46,12 +53,15 @@ import (
 
 const signedNotificationsPath = "/ocm/notifications"
 const signedJWKSPath = "/.well-known/jwks.json"
+const signedMoveTarget = "file-editor-move.txt"
+const signedCollection = "file-editor-collection"
 
 type signedOCMPeer struct {
 	name      string
 	daemon    *Revad
 	gateway   gateway.GatewayAPIClient
 	storage   storage.ProviderAPIClient
+	public    storage.ProviderAPIClient
 	owner     *user.User
 	ctx       context.Context
 	transport http.RoundTripper
@@ -102,15 +112,36 @@ var _ = Describe("ocm share signed notifications", Label("ocm-signed-notificatio
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_NOT_FOUND))
 
+			By("using a folder Editor grant as the authorized control for move, delete and collection creation")
+			updateSignedOCMShare(issuer, sent, editor)
+			control := requireSignedGrant(issuer, receiver, sent, received, editor, editor).GetProtocols()[0].GetWebdavOptions()
+			source := signedDAVJoin(control.GetUri(), "editor-created.txt")
+			destination := signedDAVJoin(control.GetUri(), signedMoveTarget)
+			moved := &storage.Reference{Path: path.Join(folder.Path, signedMoveTarget)}
+			status := signedDAVRequest(issuer, control, "MOVE", source, destination, "")
+			Expect(status).To(Equal(http.StatusCreated))
+			Expect(signedOwnerContent(issuer, moved)).To(Equal("signed notification test"))
+			requireSignedOwnerAbsent(issuer, &storage.Reference{Path: path.Join(folder.Path, "editor-created.txt")})
+			status = signedDAVRequest(issuer, control, "MOVE", destination, source, "")
+			Expect(status).To(Equal(http.StatusCreated))
+			Expect(signedOwnerContent(issuer, &storage.Reference{Path: path.Join(folder.Path, "editor-created.txt")})).To(Equal("signed notification test"))
+			requireSignedOwnerAbsent(issuer, moved)
+			collection := signedDAVJoin(control.GetUri(), signedCollection)
+			status = signedDAVRequest(issuer, control, "MKCOL", collection, "", "")
+			Expect(status).To(Equal(http.StatusCreated))
+			collectionRef := &storage.Reference{Path: path.Join(folder.Path, signedCollection)}
+			info, err = stat(issuer.ctx, issuer.gateway, collectionRef)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(info.GetType()).To(Equal(storage.ResourceType_RESOURCE_TYPE_CONTAINER))
+			status = signedDAVRequest(issuer, control, http.MethodDelete, collection, "", "")
+			Expect(status).To(Equal(http.StatusNoContent))
+			requireSignedOwnerAbsent(issuer, collectionRef)
+
 			By("withdrawing the folder grant and invalidating new authentication")
 			withdrawSignedOCMShare(issuer, receiver, sent, received)
 
-			By("delivering a file Viewer snapshot without broadening the file grant")
-			_, sent, received = createSignedOCMShare(issuer, receiver, "signed-folder/editor-created.txt", false)
-			response = updateSignedOCMShare(issuer, sent, viewer)
-			Expect(utils.ReadPlainFromOpaque(response.GetOpaque(), ocmclient.NotificationWarningKey)).To(BeEmpty())
-			requireSignedGrant(issuer, receiver, sent, received, viewer, viewer)
-			withdrawSignedOCMShare(issuer, receiver, sent, received)
+			By(issuer.name + " sending a File Editor snapshot to " + receiver.name)
+			proveSignedFileEditor(issuer, receiver)
 		}
 	})
 
@@ -225,9 +256,11 @@ func startSignedOCMPeers(wrongSigningKey bool) (signedOCMPeer, signedOCMPeer) {
 		Expect(err).NotTo(HaveOccurred())
 		storageClient, err := pool.GetStorageProviderServiceClient(daemon.GrpcAddress)
 		Expect(err).NotTo(HaveOccurred())
+		publicClient, err := pool.GetStorageProviderServiceClient(processes[name+"-public"].GrpcAddress)
+		Expect(err).NotTo(HaveOccurred())
 		tokenManager, err := jwt.New(map[string]any{"secret": daemon.ID})
 		Expect(err).NotTo(HaveOccurred())
-		peer := signedOCMPeer{name: name, daemon: daemon, gateway: gatewayClient, storage: storageClient, owner: owner, ctx: ctxWithAuthToken(tokenManager, owner), transport: transport}
+		peer := signedOCMPeer{name: name, daemon: daemon, gateway: gatewayClient, storage: storageClient, public: publicClient, owner: owner, ctx: ctxWithAuthToken(tokenManager, owner), transport: transport}
 		signedRPCOK(peer.gateway.CreateHome(peer.ctx, &storage.CreateHomeRequest{}))
 
 		var metadata wellknown.OcmDiscoveryData
@@ -297,10 +330,6 @@ func createSignedOCMShare(issuer, receiver signedOCMPeer, name string, folder bo
 	initial := conversions.NewViewerRole().CS3ResourcePermissions()
 	if folder {
 		signedRPCOK(issuer.gateway.CreateContainer(issuer.ctx, &storage.CreateContainerRequest{Ref: resource}))
-	} else {
-		// Reuse the file written through the folder grant. Begin at File Editor
-		// through share creation so the signed Viewer snapshot changes its rights.
-		initial = conversions.NewFileEditorRole().CS3ResourcePermissions()
 	}
 	info, err := stat(issuer.ctx, issuer.gateway, resource)
 	Expect(err).NotTo(HaveOccurred())
@@ -319,6 +348,133 @@ func createSignedOCMShare(issuer, receiver signedOCMPeer, name string, folder bo
 	Expect(incoming.GetCreator().GetIdp()).To(Equal(issuer.daemon.ExtraAddress))
 	Expect(incoming.GetResourceType()).To(Equal(info.GetType())) //nolint:staticcheck // CS3 compatibility field used by the receiver selector.
 	return resource, sent, signedOCMShareRef(incoming.GetId())
+}
+
+func proveSignedFileEditor(issuer, receiver signedOCMPeer) {
+	const overwritten = "file overwritten after a signed File Editor update"
+	viewer := conversions.NewViewerRole().CS3ResourcePermissions()
+	editor := conversions.NewFileEditorRole().CS3ResourcePermissions()
+	file, sent, received := createSignedOCMShare(issuer, receiver, "signed-folder/editor-created.txt", false)
+	requireSignedGrant(issuer, receiver, sent, received, viewer, viewer)
+	before := receiver.requestCount(http.MethodPost, signedNotificationsPath, http.StatusCreated)
+	result := updateSignedOCMShare(issuer, sent, editor)
+	Expect(utils.ReadPlainFromOpaque(result.GetOpaque(), ocmclient.NotificationWarningKey)).To(BeEmpty())
+	Eventually(func() int { return receiver.requestCount(http.MethodPost, signedNotificationsPath, http.StatusCreated) }).Should(Equal(before + 1))
+	dav := requireSignedGrant(issuer, receiver, sent, received, editor, editor).GetProtocols()[0].GetWebdavOptions()
+
+	status := signedDAVRequest(issuer, dav, http.MethodPut, dav.GetUri(), "", overwritten)
+	Expect(status).To(BeNumerically(">=", http.StatusOK))
+	Expect(status).To(BeNumerically("<", http.StatusMultipleChoices))
+	Expect(signedOwnerContent(issuer, file)).To(Equal(overwritten))
+
+	status = signedDAVRequest(issuer, dav, http.MethodDelete, dav.GetUri(), "", "")
+	Expect(status).To(Equal(http.StatusForbidden))
+	Expect(signedOwnerContent(issuer, file)).To(Equal(overwritten))
+
+	// A file URI is itself a share root. HTTP may refuse a move or MKCOL
+	// during path validation, so also check the public storage permission
+	// errors using the real credential and provider, below the DAV routing.
+	moveTarget := &storage.Reference{Path: path.Join(path.Dir(file.Path), signedMoveTarget)}
+	status = signedDAVRequest(issuer, dav, "MOVE", dav.GetUri(), signedDAVJoin(dav.GetUri(), signedMoveTarget), "")
+	GinkgoWriter.Printf("%s file share DAV MOVE returned %d\n", issuer.name, status)
+	Expect(status).To(BeElementOf(http.StatusForbidden, http.StatusNotFound, http.StatusConflict))
+	Expect(signedOwnerContent(issuer, file)).To(Equal(overwritten))
+	requireSignedOwnerAbsent(issuer, moveTarget)
+
+	status = signedDAVRequest(issuer, dav, "MKCOL", signedDAVJoin(dav.GetUri(), signedCollection), "", "")
+	GinkgoWriter.Printf("%s file share DAV MKCOL returned %d\n", issuer.name, status)
+	Expect(status).To(BeElementOf(http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusConflict))
+	collection := &storage.Reference{Path: path.Join(path.Dir(file.Path), signedCollection)}
+	Expect(signedOwnerContent(issuer, file)).To(Equal(overwritten))
+	requireSignedOwnerAbsent(issuer, collection)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	auth := signedRPCOK(issuer.gateway.Authenticate(ctx, &gateway.AuthenticateRequest{
+		Type: "ocmshares", ClientId: sent.GetId().GetOpaqueId(), ClientSecret: dav.GetSharedSecret(),
+	}))
+	shareCtx := metadata.AppendToOutgoingContext(ctx, ctxpkg.TokenHeader, auth.GetToken())
+	src := &storage.Reference{ResourceId: sent.GetResourceId(), Path: "."}
+	remove, err := issuer.public.Delete(shareCtx, &storage.DeleteRequest{Ref: src})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(remove.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_PERMISSION_DENIED))
+	Expect(remove.GetStatus().GetMessage()).To(Equal("share does not grant Delete permission"))
+	Expect(signedOwnerContent(issuer, file)).To(Equal(overwritten))
+	move, err := issuer.public.Move(shareCtx, &storage.MoveRequest{
+		Source: src, Destination: &storage.Reference{ResourceId: sent.GetResourceId(), Path: signedMoveTarget},
+	})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(move.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_PERMISSION_DENIED))
+	Expect(move.GetStatus().GetMessage()).To(Equal("share does not grant Move permission"))
+	Expect(signedOwnerContent(issuer, file)).To(Equal(overwritten))
+	requireSignedOwnerAbsent(issuer, moveTarget)
+	mkdir, err := issuer.public.CreateContainer(shareCtx, &storage.CreateContainerRequest{
+		Ref: &storage.Reference{ResourceId: sent.GetResourceId(), Path: signedCollection},
+	})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(mkdir.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_PERMISSION_DENIED))
+	Expect(mkdir.GetStatus().GetMessage()).To(Equal("share does not grant CreateContainer permission"))
+	Expect(signedOwnerContent(issuer, file)).To(Equal(overwritten))
+	requireSignedOwnerAbsent(issuer, collection)
+	cancel()
+
+	result = updateSignedOCMShare(issuer, sent, viewer)
+	Expect(utils.ReadPlainFromOpaque(result.GetOpaque(), ocmclient.NotificationWarningKey)).To(BeEmpty())
+	requireSignedGrant(issuer, receiver, sent, received, viewer, viewer)
+	status = signedDAVRequest(issuer, dav, http.MethodPut, dav.GetUri(), "", "Viewer must not overwrite")
+	Expect(status).To(BeElementOf(http.StatusForbidden, http.StatusNotFound))
+	Expect(signedOwnerContent(issuer, file)).To(Equal(overwritten))
+	withdrawSignedOCMShare(issuer, receiver, sent, received)
+}
+
+func signedDAVJoin(base, name string) string {
+	target, err := url.JoinPath(base, name)
+	Expect(err).NotTo(HaveOccurred())
+	return target
+}
+
+func signedDAVRequest(issuer signedOCMPeer, dav *ocm.WebDAVProtocol, method, target, destination, body string) int {
+	client := &http.Client{Transport: issuer.transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	req, err := http.NewRequest(method, target, strings.NewReader(body))
+	Expect(err).NotTo(HaveOccurred(), "%s request construction", method)
+	req.Header.Set("Authorization", "Bearer "+dav.GetSharedSecret())
+	if destination != "" {
+		req.Header.Set("Destination", destination)
+		req.Header.Set("Overwrite", "F")
+	}
+	resp, err := client.Do(req)
+	Expect(err).NotTo(HaveOccurred(), "%s request", method)
+	defer resp.Body.Close()
+	_, err = io.Copy(io.Discard, resp.Body)
+	Expect(err).NotTo(HaveOccurred(), "%s response body", method)
+	return resp.StatusCode
+}
+
+func signedOwnerContent(issuer signedOCMPeer, ref *storage.Reference) string {
+	ctx, cancel := context.WithTimeout(issuer.ctx, 5*time.Second)
+	defer cancel()
+	init := signedRPCOK(issuer.gateway.InitiateFileDownload(ctx, &storage.InitiateFileDownloadRequest{Ref: ref}))
+	Expect(init.GetProtocols()).NotTo(BeEmpty())
+	protocol := init.GetProtocols()[len(init.GetProtocols())-1]
+	request, err := rhttp.NewRequest(ctx, http.MethodGet, protocol.GetDownloadEndpoint(), nil)
+	Expect(err).NotTo(HaveOccurred())
+	request.Header.Set(datagateway.TokenTransportHeader, protocol.GetToken())
+	client := &http.Client{Transport: issuer.transport}
+	response, err := client.Do(request)
+	Expect(err).NotTo(HaveOccurred())
+	defer response.Body.Close()
+	Expect(response.StatusCode).To(Equal(http.StatusOK))
+	data, err := io.ReadAll(response.Body)
+	Expect(err).NotTo(HaveOccurred())
+	return string(data)
+}
+
+func requireSignedOwnerAbsent(issuer signedOCMPeer, ref *storage.Reference) {
+	result, err := issuer.gateway.Stat(issuer.ctx, &storage.StatRequest{Ref: ref})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(result.GetStatus().GetCode()).To(Equal(rpc.Code_CODE_NOT_FOUND))
 }
 
 func signedOCMShareRef(id *ocm.ShareId) *ocm.ShareReference {
