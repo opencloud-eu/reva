@@ -4,7 +4,6 @@
 package wellknown
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -20,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
 )
 
 func TestOCMDiscoveryResourceTypes(t *testing.T) {
@@ -113,8 +113,9 @@ func TestOCMKeyPublication(t *testing.T) {
 
 	log := zerolog.Nop()
 	service, err := New(map[string]any{"ocmprovider": map[string]any{
-		"endpoint":          "https://example.org:8443/base",
-		"http_sig_key_file": keyFile,
+		"endpoint":      "https://example.org:8443/base",
+		"signing_key":   keyFile,
+		"http_sig_mode": "strict",
 	}}, &log)
 	if err != nil {
 		t.Fatal(err)
@@ -170,36 +171,36 @@ func TestOCMKeyPublication(t *testing.T) {
 		{"empty port", "https://example.org:"},
 		{"port out of range", "https://example.org:65536"},
 		{"credentials", "https://user:secret@example.org"},
+		{"fragment", "https://example.org/#"},
 		{"insecure", "http://example.org"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var logs bytes.Buffer
-			log := zerolog.New(&logs)
 			service, err := New(map[string]any{"ocmprovider": map[string]any{
-				"endpoint":          tt.endpoint,
-				"http_sig_key_file": keyFile,
+				"endpoint":    tt.endpoint,
+				"signing_key": keyFile,
 			}}, &log)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Contains(logs.Bytes(), []byte("wellknown.ocmprovider.endpoint")) || bytes.Contains(logs.Bytes(), []byte("user:secret")) {
-				t.Fatalf("unexpected startup log: %s", &logs)
-			}
-			handler := service.Handler()
-			response := httptest.NewRecorder()
-			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/.well-known/ocm", nil))
-			var discovery map[string]json.RawMessage
-			if err := json.Unmarshal(response.Body.Bytes(), &discovery); err != nil {
-				t.Fatal(err)
-			}
-			if _, advertised := discovery["jwksUri"]; advertised || (tt.endpoint == "" && string(discovery["enabled"]) != "false") {
-				t.Fatalf("unexpected discovery: %s", response.Body)
-			}
-			response = httptest.NewRecorder()
-			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, jwksPath, nil))
-			if response.Code != http.StatusOK || !slices.Contains(service.Unprotected(), jwksPath) {
-				t.Fatal("configured JWKS is unavailable")
-			}
+			require.Nil(t, service)
+			require.ErrorContains(t, err, "wellknown.ocmprovider.endpoint")
+			require.NotContains(t, err.Error(), "user:secret")
+		})
+	}
+}
+
+func TestOCMDiscoveryModeValidation(t *testing.T) {
+	log := zerolog.Nop()
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{mode: "strict", want: "strict http_sig_mode requires signing_key"},
+		{mode: "unknown", want: "http_sig_mode must be permissive or strict"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			service, err := New(map[string]any{"ocmprovider": map[string]any{
+				"endpoint": "https://example.org", "http_sig_mode": tc.mode,
+			}}, &log)
+			require.Nil(t, service)
+			require.ErrorContains(t, err, tc.want)
 		})
 	}
 }
@@ -242,10 +243,11 @@ func TestOCMInvalidSigningKeyFailsStartup(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			service, err := New(map[string]any{"ocmprovider": map[string]any{"http_sig_key_file": path}}, &log)
-			if service != nil || err == nil {
-				t.Fatalf("got service %v and error %v for %s signing key", service, err, name)
-			}
+			service, err := New(map[string]any{"ocmprovider": map[string]any{
+				"endpoint": "https://example.org", "signing_key": path,
+			}}, &log)
+			require.Nil(t, service)
+			require.ErrorContains(t, err, "wellknown.ocmprovider.signing_key")
 		})
 	}
 }

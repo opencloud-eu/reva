@@ -67,26 +67,29 @@ func (h *notifHandler) init(c *config) error {
 		return err
 	}
 	h.gatewayClient = func() (gateway.GatewayAPIClient, error) { return gatewaySelector.Next() }
-	switch c.NotificationsSignatureMode {
+	switch c.HTTPSigMode {
 	case "", "permissive":
 	case "strict":
+		if !c.HTTPSig {
+			return errors.New("strict http_sig_mode requires http_sig")
+		}
 		h.strict = true
 	default:
-		return errors.New("notifications_signature_mode must be permissive or strict")
+		return errors.New("http_sig_mode must be permissive or strict")
 	}
-	if !c.StandardNotifications {
+	if !c.HTTPSig {
 		return nil
 	}
-	endpoint, err := peer.ParseURL(c.PublicURL)
+	endpoint, err := peer.ParseURL(c.Endpoint)
 	if err != nil {
-		return errors.New("standard_notifications requires an absolute HTTPS oc_url")
+		return errors.New("http_sig requires an absolute HTTPS endpoint")
 	}
 	h.publicURL = endpoint.String()
-	h.attester, err = ocmnotification.NewAttester(sharedconf.GetJWTSecret(""))
+	h.client, err = peer.New(c.Insecure, 5*time.Second, c.HTTPSigPrivatePeers)
 	if err != nil {
 		return err
 	}
-	h.client, err = peer.New(c.Insecure, 5*time.Second, c.NotificationPrivatePeers)
+	h.attester, err = ocmnotification.NewAttester(sharedconf.GetJWTSecret(""))
 	return err
 }
 

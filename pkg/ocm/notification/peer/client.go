@@ -48,13 +48,13 @@ func New(insecure bool, timeout time.Duration, privatePeers map[string][]string)
 	for provider, addresses := range privatePeers {
 		domain, err := providerdomain.CanonicalOCMHost(provider)
 		if err != nil {
-			return nil, errors.New("invalid provider in notification_private_peers")
+			return nil, errors.New("invalid provider in http_sig_private_peers")
 		}
 		for _, address := range addresses {
 			socket, err := netip.ParseAddrPort(address)
 			if err != nil || socket.Port() == 0 || socket.Addr().Zone() != "" ||
 				socket.Addr().IsUnspecified() || socket.Addr().IsMulticast() {
-				return nil, errors.New("notification_private_peers requires explicit IP addresses and ports")
+				return nil, errors.New("http_sig_private_peers requires explicit IP addresses and ports")
 			}
 			c.privatePeers[domain] = append(c.privatePeers[domain], netip.AddrPortFrom(socket.Addr().Unmap(), socket.Port()))
 		}

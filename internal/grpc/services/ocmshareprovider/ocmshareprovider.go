@@ -58,19 +58,17 @@ func init() {
 }
 
 type config struct {
-	Driver                     string                            `mapstructure:"driver"`
-	Drivers                    map[string]map[string]interface{} `mapstructure:"drivers"`
-	ClientTimeout              int                               `mapstructure:"client_timeout"`
-	ClientInsecure             bool                              `mapstructure:"client_insecure"`
-	GatewaySVC                 string                            `mapstructure:"gatewaysvc"      validate:"required"`
-	ProviderDomain             string                            `mapstructure:"provider_domain" validate:"required" docs:"The same domain registered in the provider authorizer"`
-	WebDAVEndpoint             string                            `mapstructure:"webdav_endpoint" validate:"required"`
-	WebappTemplate             string                            `mapstructure:"webapp_template"`
-	StandardNotifications      bool                              `mapstructure:"standard_notifications" docs:"false;Discover peers before sending signed standard OCM notifications."`
-	NotificationsSignatureMode string                            `mapstructure:"notifications_signature_mode" docs:"permissive;Set strict to prohibit unsigned OCM notifications."`
-	HTTPSigKeyFile             string                            `mapstructure:"http_sig_key_file" docs:";Use the same PKCS#8 Ed25519 key as wellknown.ocmprovider.http_sig_key_file."`
-	NotificationPrivatePeers   map[string][]string               `mapstructure:"notification_private_peers" docs:";Map peer domains to explicit private IP addresses and ports."`
-	DisableNewUserShares       bool                              `mapstructure:"disable_new_user_shares" docs:"false;Reject the creation of new federated shares. Existing shares are not affected."`
+	Driver               string                            `mapstructure:"driver"`
+	Drivers              map[string]map[string]interface{} `mapstructure:"drivers"`
+	ClientTimeout        int                               `mapstructure:"client_timeout"`
+	ClientInsecure       bool                              `mapstructure:"client_insecure"`
+	GatewaySVC           string                            `mapstructure:"gatewaysvc"      validate:"required"`
+	ProviderDomain       string                            `mapstructure:"provider_domain" validate:"required" docs:"The same domain registered in the provider authorizer"`
+	WebDAVEndpoint       string                            `mapstructure:"webdav_endpoint" validate:"required"`
+	WebappTemplate       string                            `mapstructure:"webapp_template"`
+	SigningKey           string                            `mapstructure:"signing_key" docs:";Use the same PKCS#8 Ed25519 key as wellknown.ocmprovider.signing_key."`
+	HTTPSigPrivatePeers  map[string][]string               `mapstructure:"http_sig_private_peers" docs:";Map peer domains to explicit private IP addresses and ports."`
+	DisableNewUserShares bool                              `mapstructure:"disable_new_user_shares" docs:"false;Reject the creation of new federated shares. Existing shares are not affected."`
 }
 
 type service struct {

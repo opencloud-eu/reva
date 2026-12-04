@@ -35,7 +35,6 @@ type notificationSender struct {
 	peers   *peer.Client
 	key     *httpsig.Key
 	timeout time.Duration
-	strict  bool
 }
 
 type outboundNotification struct {
@@ -46,44 +45,30 @@ type outboundNotification struct {
 }
 
 func newNotificationSender(c *config, log *zerolog.Logger) (*notificationSender, error) {
-	switch c.NotificationsSignatureMode {
-	case "", "permissive", "strict":
-	default:
-		return nil, errors.New("notifications_signature_mode must be permissive or strict")
-	}
-	strict := c.NotificationsSignatureMode == "strict"
-	if !c.StandardNotifications && !strict {
+	if c.SigningKey == "" {
 		return nil, nil
 	}
-	sender := &notificationSender{timeout: time.Duration(c.ClientTimeout) * time.Second, strict: strict}
-	if !c.StandardNotifications {
-		return sender, nil
+	timeout := time.Duration(c.ClientTimeout) * time.Second
+	if timeout <= 0 {
+		return nil, errors.New("signing_key requires a positive client_timeout")
 	}
-	if sender.timeout <= 0 {
-		return nil, errors.New("standard_notifications requires a positive client_timeout")
-	}
-	var err error
-	sender.domain, err = providerdomain.CanonicalOCMHost(c.ProviderDomain)
+	domain, err := providerdomain.CanonicalOCMHost(c.ProviderDomain)
 	if err != nil {
-		return nil, errors.New("standard_notifications requires a valid provider_domain")
+		return nil, errors.New("signing_key requires a valid provider_domain")
 	}
-	if _, err := peer.ParseURL("https://" + sender.domain); err != nil {
-		return nil, errors.New("standard_notifications requires a valid provider_domain")
+	if _, err := peer.ParseURL("https://" + domain); err != nil {
+		return nil, errors.New("signing_key requires a valid provider_domain")
 	}
-	sender.peers, err = peer.New(c.ClientInsecure, sender.timeout, c.NotificationPrivatePeers)
+	peers, err := peer.New(c.ClientInsecure, timeout, c.HTTPSigPrivatePeers)
 	if err != nil {
 		return nil, err
 	}
-	if c.HTTPSigKeyFile != "" {
-		sender.key, err = httpsig.LoadKey(c.HTTPSigKeyFile)
-		if err != nil {
-			return nil, errors.New("could not load OCM signing key from http_sig_key_file")
-		}
-		log.Info().Str("kid", sender.key.ID).Msg("Loaded OCM notification signing key")
-	} else {
-		log.Warn().Msg("Set ocmshareprovider.http_sig_key_file to enable standard notification delivery")
+	key, err := httpsig.LoadKey(c.SigningKey)
+	if err != nil {
+		return nil, errors.New("could not load OCM signing key from ocmshareprovider.signing_key")
 	}
-	return sender, nil
+	log.Info().Str("kid", key.ID).Msg("Loaded OCM notification signing key")
+	return &notificationSender{domain: domain, peers: peers, key: key, timeout: timeout}, nil
 }
 
 func shareIDReference(sh *ocm.Share) *ocm.ShareReference {
@@ -91,9 +76,6 @@ func shareIDReference(sh *ocm.Share) *ocm.ShareReference {
 }
 
 func (s *service) prepareNotification(ctx context.Context, sh *ocm.Share, needResourceType bool) (*outboundNotification, error) {
-	if s.notifications.peers == nil {
-		return nil, errors.New("strict OCM notification policy requires standard_notifications")
-	}
 	g, err := s.gatewaySelector.Next()
 	if err != nil {
 		return nil, errors.New("could not contact the OCM gateway")
@@ -139,7 +121,7 @@ func (s *notificationSender) prepare(ctx context.Context, g gateway.GatewayAPICl
 		return notice, nil
 	}
 
-	if s.strict || slices.Contains(discovery.Capabilities, "http-sig") || slices.Contains(discovery.Capabilities, "http-request-signatures") ||
+	if slices.Contains(discovery.Capabilities, "http-sig") || slices.Contains(discovery.Capabilities, "http-request-signatures") ||
 		slices.Contains(discovery.Criteria, "must-use-http-sig") || slices.Contains(discovery.Criteria, "http-request-signatures") {
 		return nil, errors.New("OCM peer has no usable signed notification endpoint")
 	}

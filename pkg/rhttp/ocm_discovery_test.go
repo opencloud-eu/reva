@@ -23,17 +23,19 @@ func TestDiscoveryAdvertisesRegisteredNotificationIngress(t *testing.T) {
 		name       string
 		registered bool
 		enabled    bool
+		mode       string
 	}{
 		{name: "discovery only"},
 		{name: "disabled ingress", registered: true},
 		{name: "enabled ingress", registered: true, enabled: true},
+		{name: "strict enabled ingress", registered: true, enabled: true, mode: "strict"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			services := map[string]any{
 				"wellknown": map[string]any{"ocmprovider": map[string]any{"endpoint": "https://local.example"}},
 			}
 			if tc.registered {
-				services["ocmd"] = map[string]any{"standard_notifications": tc.enabled, "oc_url": "https://local.example"}
+				services["ocmd"] = map[string]any{"http_sig": tc.enabled, "http_sig_mode": tc.mode, "endpoint": "https://local.example"}
 			}
 			server, err := New(map[string]any{"services": services}, zerolog.Nop(), noop.NewTracerProvider())
 			require.NoError(t, err)

@@ -72,6 +72,7 @@ users = "fixtures/ocm-share/ocm-users.demo.json"
 [grpc.services.ocminvitemanager]
 driver = "json"
 provider_domain = "{{grpc_address+1}}"
+signing_key = "{{ocm.key}}"
 
 [grpc.services.ocminvitemanager.drivers.json]
 file = "{{invites.json}}"
@@ -86,11 +87,9 @@ providers = "{{file_providers}}"
 driver = "json"
 provider_domain = "{{grpc_address+1}}"
 webdav_endpoint = "https://{{public_http_address}}"
-standard_notifications = true
-notifications_signature_mode = "strict"
-http_sig_key_file = "{{root}}/{{signing_file}}"
+signing_key = "{{root}}/{{signing_file}}"
 
-[grpc.services.ocmshareprovider.notification_private_peers]
+[grpc.services.ocmshareprovider.http_sig_private_peers]
 "{{signed-a+1_address}}" = ["127.0.0.1:{{signed-a+1_port}}", "[::1]:{{signed-a+1_port}}"]
 "{{signed-b+1_address}}" = ["127.0.0.1:{{signed-b+1_port}}", "[::1]:{{signed-b+1_port}}"]
 
@@ -115,17 +114,18 @@ driver = "json"
 providers = "{{file_providers}}"
 
 [http.services.ocmd]
-oc_url = "https://{{grpc_address+1}}"
-standard_notifications = true
-notifications_signature_mode = "strict"
+endpoint = "https://{{grpc_address+1}}"
+http_sig = true
+http_sig_mode = "strict"
 
-[http.services.ocmd.notification_private_peers]
+[http.services.ocmd.http_sig_private_peers]
 "{{signed-a+1_address}}" = ["127.0.0.1:{{signed-a+1_port}}", "[::1]:{{signed-a+1_port}}"]
 "{{signed-b+1_address}}" = ["127.0.0.1:{{signed-b+1_port}}", "[::1]:{{signed-b+1_port}}"]
 
 [http.services.wellknown.ocmprovider]
 endpoint = "https://{{grpc_address+1}}"
-http_sig_key_file = "{{ocm.key}}"
+signing_key = "{{ocm.key}}"
+http_sig_mode = "strict"
 
 [http.services.datagateway]
 

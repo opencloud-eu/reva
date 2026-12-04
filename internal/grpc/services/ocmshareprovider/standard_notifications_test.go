@@ -106,14 +106,54 @@ func standardKeyFile(t *testing.T) string {
 	return path
 }
 
+func TestOCMShareProviderSigningStartup(t *testing.T) {
+	log := zerolog.Nop()
+	validKey := standardKeyFile(t)
+	missingKey := filepath.Join(t.TempDir(), "missing.pem")
+	for _, tc := range []struct {
+		name  string
+		key   string
+		peers map[string][]string
+		want  string
+	}{
+		{name: "disabled"},
+		{name: "enabled with key", key: validKey},
+		{name: "missing key file", key: missingKey, want: "signing_key"},
+		{name: "invalid private socket", key: validKey, peers: map[string][]string{"peer.example": {"127.0.0.1"}}, want: "http_sig_private_peers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, err := New(map[string]any{
+				"gatewaysvc": "127.0.0.1:19000", "provider_domain": "local.example",
+				"webdav_endpoint": "https://local.example", "signing_key": tc.key,
+				"http_sig_private_peers": tc.peers,
+				"drivers":                map[string]any{"json": map[string]any{"file": filepath.Join(t.TempDir(), "shares.json")}},
+			}, nil, &log)
+			if tc.want != "" {
+				require.Nil(t, svc)
+				require.ErrorContains(t, err, tc.want)
+				return
+			}
+			require.NoError(t, err)
+			sender := svc.(*service).notifications
+			if tc.key == "" {
+				require.Nil(t, sender)
+				return
+			}
+			require.NotNil(t, sender)
+			require.NotNil(t, sender.key)
+			require.NotEmpty(t, sender.key.ID)
+		})
+	}
+}
+
 func standardSender(t *testing.T, s *service, local, target, keyPath string, g *standardGateway) {
 	t.Helper()
 	id := testGatewaySelector(t, g)
 	s.gatewaySelector, _ = pool.GatewaySelector(id)
 	log := zerolog.Nop()
 	sender, err := newNotificationSender(&config{
-		StandardNotifications: true, ClientInsecure: true, ClientTimeout: 5, ProviderDomain: local,
-		NotificationPrivatePeers: map[string][]string{target: {target}}, HTTPSigKeyFile: keyPath,
+		ClientInsecure: true, ClientTimeout: 5, ProviderDomain: local,
+		HTTPSigPrivatePeers: map[string][]string{target: {target}}, SigningKey: keyPath,
 	}, &log)
 	require.NoError(t, err)
 	s.notifications = sender
@@ -165,7 +205,7 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 			defer localTLS.Close()
 			senderDomain := strings.TrimPrefix(localTLS.URL, "https://")
 			published, err := wellknown.New(map[string]any{"ocmprovider": map[string]any{
-				"endpoint": localTLS.URL, "http_sig_key_file": keyPath,
+				"endpoint": localTLS.URL, "signing_key": keyPath,
 			}}, &log)
 			require.NoError(t, err)
 			localMux.Handle("/", published.Handler())
@@ -190,8 +230,8 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 			ingressGateway := &standardGateway{backend: backend.(core.OcmCoreAPIServer)}
 			ingressID := testGatewaySelector(t, ingressGateway)
 			receiver, err := ocmd.New(map[string]any{
-				"gatewaysvc": ingressID, "oc_url": receiverTLS.URL, "standard_notifications": true, "insecure": true,
-				"notification_private_peers": map[string][]string{senderDomain: {senderDomain}},
+				"gatewaysvc": ingressID, "endpoint": receiverTLS.URL, "http_sig": true, "insecure": true,
+				"http_sig_private_peers": map[string][]string{senderDomain: {senderDomain}},
 			}, &log)
 			require.NoError(t, err)
 			metadata, err := wellknown.New(map[string]any{"ocmprovider": map[string]any{"endpoint": receiverTLS.URL}}, &log)
@@ -436,20 +476,19 @@ type notificationRepositoryWithoutValidation struct {
 func TestStandardNotificationModeSelection(t *testing.T) {
 	keyFile := standardKeyFile(t)
 	for _, tc := range []struct {
-		name                                            string
-		capabilities, criteria                          []string
-		directoryDomain                                 string
-		discoverStatus                                  int
-		endpoint                                        string
-		withoutKey, strict, privateBlocked, unversioned bool
-		withoutValidation, webapp, mixed, legacyExpiry  bool
-		wantStat, wantPost                              bool
-		wantCode                                        rpc.Code
+		name                                           string
+		capabilities, criteria                         []string
+		directoryDomain                                string
+		discoverStatus                                 int
+		endpoint                                       string
+		withoutKey, privateBlocked, unversioned        bool
+		withoutValidation, webapp, mixed, legacyExpiry bool
+		wantStat, wantPost                             bool
+		wantCode                                       rpc.Code
 	}{
 		{name: "exact directory legacy", directoryDomain: "exact", wantPost: true, wantCode: rpc.Code_CODE_OK},
 		{name: "legacy expiry keeps its notification", directoryDomain: "exact", legacyExpiry: true, wantPost: true, wantCode: rpc.Code_CODE_OK},
 		{name: "synthesized directory lookup", directoryDomain: "^.*$", wantCode: rpc.Code_CODE_INTERNAL},
-		{name: "strict legacy declined", directoryDomain: "exact", strict: true, wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "http sig capability", directoryDomain: "exact", capabilities: []string{"http-sig"}, wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "http sig required", directoryDomain: "exact", criteria: []string{"must-use-http-sig"}, wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "signatures required", directoryDomain: "exact", criteria: []string{"http-request-signatures"}, wantCode: rpc.Code_CODE_INTERNAL},
@@ -530,12 +569,10 @@ func TestStandardNotificationModeSelection(t *testing.T) {
 				}
 				g.entries = []*directory.ProviderInfo{info}
 			}
-			key := keyFile
+			standardSender(t, s, "LOCAL.EXAMPLE", domain, keyFile, g)
 			if tc.withoutKey {
-				key = ""
+				s.notifications.key = nil
 			}
-			standardSender(t, s, "LOCAL.EXAMPLE", domain, key, g)
-			s.notifications.strict = tc.strict
 			if tc.privateBlocked {
 				s.notifications.peers, err = peer.New(true, s.notifications.timeout, nil)
 				require.NoError(t, err)
