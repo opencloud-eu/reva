@@ -34,6 +34,7 @@ import (
 	ocmsvc "github.com/opencloud-eu/reva/v3/internal/grpc/services/ocmcore"
 	"github.com/opencloud-eu/reva/v3/internal/http/services/ocmd"
 	"github.com/opencloud-eu/reva/v3/internal/http/services/wellknown"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/conversions"
 	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/client"
@@ -142,6 +143,112 @@ func TestOCMShareProviderSigningStartup(t *testing.T) {
 			require.NotNil(t, sender)
 			require.NotNil(t, sender.key)
 			require.NotEmpty(t, sender.key.ID)
+		})
+	}
+}
+
+func TestCreateOCMShareHTTPSignatures(t *testing.T) {
+	keyFile := standardKeyFile(t)
+	key, err := httpsig.LoadKey(keyFile)
+	require.NoError(t, err)
+	jwks, err := key.JWKS()
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name     string
+		sign     bool
+		response int
+		wantCode rpc.Code
+	}{
+		{name: "disabled", response: http.StatusCreated, wantCode: rpc.Code_CODE_OK},
+		{name: "signed without discovery", sign: true, response: http.StatusCreated, wantCode: rpc.Code_CODE_OK},
+		{name: "signed unauthorized rolls back", sign: true, response: http.StatusUnauthorized, wantCode: rpc.Code_CODE_INVALID_ARGUMENT},
+		{name: "peer error rolls back without leaking content", sign: true, response: http.StatusTeapot, wantCode: rpc.Code_CODE_INTERNAL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type receivedShare struct {
+				request *http.Request
+				body    []byte
+				err     error
+			}
+			requests := make(chan receivedShare, 4)
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				requests <- receivedShare{request: r.Clone(r.Context()), body: body, err: err}
+				w.WriteHeader(tc.response)
+				if tc.response == http.StatusCreated {
+					_, _ = io.WriteString(w, `{"recipientDisplayName":"Recipient"}`)
+					return
+				}
+				_, _ = io.WriteString(w, "redact-peer-content")
+			}))
+			defer server.Close()
+
+			owner := &user.User{Id: &user.UserId{Idp: "local.example", OpaqueId: "owner"}, DisplayName: "Alice & Bob"}
+			gateway := &standardGateway{stat: func(*storage.StatRequest) *storage.StatResponse {
+				return &storage.StatResponse{
+					Status: &rpc.Status{Code: rpc.Code_CODE_OK},
+					Info:   &storage.ResourceInfo{Owner: owner.GetId(), Path: "/document<&>.txt", Type: storage.ResourceType_RESOURCE_TYPE_FILE},
+				}
+			}}
+			keyPath := ""
+			if tc.sign {
+				keyPath = keyFile
+			}
+			var logs bytes.Buffer
+			log := zerolog.New(&logs)
+			svc, err := New(map[string]any{
+				"gatewaysvc": testGatewaySelector(t, gateway), "provider_domain": "local.example",
+				"webdav_endpoint": "https://local.example", "signing_key": keyPath, "client_insecure": true,
+				"drivers": map[string]any{"json": map[string]any{"file": filepath.Join(t.TempDir(), "shares.json")}},
+			}, nil, &log)
+			require.NoError(t, err)
+			s := svc.(*service)
+			ctx := appctx.WithLogger(ctxpkg.ContextSetUser(t.Context(), owner), &log)
+			result, err := s.CreateOCMShare(ctx, &ocm.CreateOCMShareRequest{
+				ResourceId: &storage.ResourceId{StorageId: "local", OpaqueId: "resource"},
+				Grantee: &storage.Grantee{
+					Type: storage.GranteeType_GRANTEE_TYPE_USER, Id: &storage.Grantee_UserId{
+						UserId: &user.UserId{Idp: "peer.example", OpaqueId: "recipient"},
+					},
+				},
+				AccessMethods:         []*ocm.AccessMethod{notificationAccess(false)},
+				RecipientMeshProvider: notificationPeer(server.URL + "/public%20prefix?token=redact-target").GetProviderInfo(),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantCode, result.GetStatus().GetCode(), result.GetStatus().GetMessage())
+			require.NotContains(t, result.GetStatus().GetMessage(), "redact-")
+			require.False(t, strings.Contains(logs.String(), "redact-"), "logs contain the target query or peer response")
+			require.False(t, strings.Contains(logs.String(), "document"), "logs contain the outbound payload")
+			require.Len(t, requests, 1)
+			got := <-requests
+			require.NoError(t, got.err)
+			require.Equal(t, http.MethodPost, got.request.Method)
+			require.Equal(t, "/public%20prefix/shares?token=redact-target", got.request.RequestURI)
+			require.EqualValues(t, len(got.body), got.request.ContentLength)
+			var payload client.NewShareRequest
+			require.NoError(t, json.Unmarshal(got.body, &payload))
+			require.Equal(t, "document<&>.txt", payload.Name)
+			require.Equal(t, "recipient@peer.example", payload.ShareWith)
+			var expected bytes.Buffer
+			require.NoError(t, json.NewEncoder(&expected).Encode(payload))
+			require.Equal(t, expected.Bytes(), got.body)
+			if tc.sign {
+				require.NoError(t, httpsig.Verify(got.request, got.body, server.URL, func() ([]byte, error) { return jwks, nil }))
+			} else {
+				require.Empty(t, got.request.Header.Get("Signature"))
+				require.Empty(t, got.request.Header.Get("Signature-Input"))
+				require.Empty(t, got.request.Header.Get("Content-Digest"))
+			}
+
+			shares, err := s.repo.ListShares(ctx, owner, nil)
+			require.NoError(t, err)
+			if tc.wantCode == rpc.Code_CODE_OK {
+				require.Len(t, shares, 1)
+				require.Equal(t, result.GetShare().GetId().GetOpaqueId(), payload.ProviderID)
+				require.False(t, strings.Contains(logs.String(), result.GetShare().GetToken()), "logs contain the share token")
+			} else {
+				require.Empty(t, shares)
+			}
 		})
 	}
 }
@@ -475,6 +582,10 @@ type notificationRepositoryWithoutValidation struct {
 
 func TestStandardNotificationModeSelection(t *testing.T) {
 	keyFile := standardKeyFile(t)
+	key, err := httpsig.LoadKey(keyFile)
+	require.NoError(t, err)
+	jwks, err := key.JWKS()
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name                                           string
 		capabilities, criteria                         []string
@@ -489,9 +600,10 @@ func TestStandardNotificationModeSelection(t *testing.T) {
 		{name: "exact directory legacy", directoryDomain: "exact", wantPost: true, wantCode: rpc.Code_CODE_OK},
 		{name: "legacy expiry keeps its notification", directoryDomain: "exact", legacyExpiry: true, wantPost: true, wantCode: rpc.Code_CODE_OK},
 		{name: "synthesized directory lookup", directoryDomain: "^.*$", wantCode: rpc.Code_CODE_INTERNAL},
-		{name: "http sig capability", directoryDomain: "exact", capabilities: []string{"http-sig"}, wantCode: rpc.Code_CODE_INTERNAL},
-		{name: "http sig required", directoryDomain: "exact", criteria: []string{"must-use-http-sig"}, wantCode: rpc.Code_CODE_INTERNAL},
-		{name: "signatures required", directoryDomain: "exact", criteria: []string{"http-request-signatures"}, wantCode: rpc.Code_CODE_INTERNAL},
+		{name: "http sig capability with legacy route", directoryDomain: "exact", capabilities: []string{"http-sig"}, wantPost: true, wantCode: rpc.Code_CODE_OK},
+		{name: "http sig required with legacy route", directoryDomain: "exact", criteria: []string{"must-use-http-sig"}, wantPost: true, wantCode: rpc.Code_CODE_OK},
+		{name: "signatures required with legacy route", directoryDomain: "exact", criteria: []string{"http-request-signatures"}, wantPost: true, wantCode: rpc.Code_CODE_OK},
+		{name: "http sig capability without a notification route", capabilities: []string{"http-sig"}, wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "missing signing key", directoryDomain: "exact", withoutKey: true, capabilities: []string{"notifications", "http-sig"}, wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "no key cannot fall back", directoryDomain: "exact", withoutKey: true, wantCode: rpc.Code_CODE_INTERNAL},
 		{name: "failed discovery", directoryDomain: "exact", discoverStatus: http.StatusServiceUnavailable, wantCode: rpc.Code_CODE_INTERNAL},
@@ -525,11 +637,15 @@ func TestStandardNotificationModeSelection(t *testing.T) {
 					Enabled: true, Endpoint: target, Capabilities: tc.capabilities, Criteria: tc.criteria,
 				})
 			})
-			received := make(chan string, 2)
+			type legacyDelivery struct {
+				request *http.Request
+				body    []byte
+			}
+			received := make(chan legacyDelivery, 2)
 			mux.HandleFunc("/legacy/notifications", func(w http.ResponseWriter, r *http.Request) {
 				posts.Add(1)
-				if body, err := io.ReadAll(r.Body); err == nil && r.Header.Get("Signature") == "" {
-					received <- string(body)
+				if body, err := io.ReadAll(r.Body); err == nil {
+					received <- legacyDelivery{request: r.Clone(r.Context()), body: body}
 				}
 				w.WriteHeader(http.StatusNoContent)
 			})
@@ -605,7 +721,15 @@ func TestStandardNotificationModeSelection(t *testing.T) {
 			if tc.wantPost {
 				require.EqualValues(t, 1, posts.Load())
 				select {
-				case body := <-received:
+				case delivery := <-received:
+					require.NoError(t, httpsig.Verify(delivery.request, delivery.body, endpoint.URL, func() ([]byte, error) { return jwks, nil }))
+					require.EqualValues(t, len(delivery.body), delivery.request.ContentLength)
+					expected, err := s.legacyNotification(ctx, client.SHARE_CHANGE_PERMISSION, persisted).ToJSON()
+					require.NoError(t, err)
+					expectedBytes, err := io.ReadAll(expected)
+					require.NoError(t, err)
+					require.Equal(t, expectedBytes, delivery.body)
+					body := string(delivery.body)
 					if tc.legacyExpiry {
 						require.Contains(t, body, `"permissions":["read"]`)
 						require.True(t, proto.Equal(req.Field[0].GetExpiration(), persisted.GetExpiration()))

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencloud-eu/reva/v3/internal/http/services/ocmd"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,6 +21,64 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestOCMInvalidSigningKeyPreventsDispatch(t *testing.T) {
+	c := &OCMClient{
+		client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("request reached the transport with an invalid signing key")
+			return nil, nil
+		})},
+		signingKey: &httpsig.Key{},
+	}
+	const endpoint = "https://peer.example/ocm?credential=redact-target"
+
+	_, err := c.InviteAccepted(t.Context(), endpoint, &InviteAcceptedRequest{Token: "redact-invite-token"})
+	require.EqualError(t, err, "could not sign OCM request")
+	_, err = c.NewShare(t.Context(), endpoint, &NewShareRequest{
+		Protocols: ocmd.Protocols{&ocmd.WebDAV{SharedSecret: "redact-share-token"}},
+	})
+	require.EqualError(t, err, "could not sign OCM request")
+	outcome, err := c.NotifyRemoteWithOutcome(t.Context(), endpoint, &NotificationRequest{ProviderId: "test-id"})
+	require.Equal(t, DeliveryNotSent, outcome)
+	require.EqualError(t, err, "could not sign OCM notification")
+}
+
+func TestUnsignedLegacyNotificationRetainsBodyAndRedirectPolicy(t *testing.T) {
+	type observed struct {
+		method, path, body string
+		header             http.Header
+		err                error
+	}
+	requests := make(chan observed, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		requests <- observed{method: r.Method, path: r.URL.Path, body: string(body), header: r.Header.Clone(), err: err}
+		if r.URL.Path == "/ocm/notifications" {
+			http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	c := New(&Config{Timeout: time.Second})
+	outcome, err := c.NotifyRemoteWithOutcome(t.Context(), server.URL+"/ocm", &NotificationRequest{
+		NotificationType: SHARE_UNSHARED, ResourceType: "file", ProviderId: "test-id",
+	})
+	require.Equal(t, DeliveryUnknown, outcome)
+	require.EqualError(t, err, "OCM notification acknowledgment came from a redirect")
+	require.Len(t, requests, 2)
+	for _, path := range []string{"/ocm/notifications", "/redirected"} {
+		got := <-requests
+		require.NoError(t, got.err)
+		require.Equal(t, path, got.path)
+		require.Equal(t, http.MethodPost, got.method)
+		require.Equal(t, `{"notificationType":"SHARE_UNSHARED","resourceType":"file","providerId":"test-id"}`+"\n", got.body)
+		require.Empty(t, got.header.Get("Signature"))
+		require.Empty(t, got.header.Get("Signature-Input"))
+		require.Empty(t, got.header.Get("Content-Digest"))
+	}
 }
 
 func TestNotificationDeliveryClassification(t *testing.T) {

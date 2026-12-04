@@ -66,7 +66,6 @@ type service struct {
 	conf            *config
 	repo            invite.Repository
 	ocmClient       *client.OCMClient
-	signingKey      *httpsig.Key
 	gatewaySelector *pool.Selector[gateway.GatewayAPIClient]
 }
 
@@ -126,11 +125,10 @@ func New(m map[string]interface{}, ss *grpc.Server, _ *zerolog.Logger) (rgrpc.Se
 	service := &service{
 		conf: &c,
 		repo: repo,
-		ocmClient: client.New(&client.Config{
+		ocmClient: client.NewWithSigningKey(&client.Config{
 			Timeout:  time.Duration(c.OCMClientTimeout) * time.Second,
 			Insecure: c.OCMClientInsecure,
-		}),
-		signingKey:      signingKey,
+		}, signingKey),
 		gatewaySelector: gatewaySelector,
 	}
 	return service, nil

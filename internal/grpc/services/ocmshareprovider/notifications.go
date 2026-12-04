@@ -40,7 +40,7 @@ type notificationSender struct {
 type outboundNotification struct {
 	peer         string
 	endpoint     *url.URL
-	signed       bool
+	standard     bool
 	resourceType string
 }
 
@@ -101,7 +101,7 @@ func (s *notificationSender) prepare(ctx context.Context, g gateway.GatewayAPICl
 		return nil, errors.New("OCM notification signing key is unavailable")
 	}
 	if slices.Contains(discovery.Capabilities, "notifications") {
-		notice := &outboundNotification{peer: domain, endpoint: endpoint, signed: true}
+		notice := &outboundNotification{peer: domain, endpoint: endpoint, standard: true}
 		if !needResourceType {
 			return notice, nil
 		}
@@ -121,10 +121,6 @@ func (s *notificationSender) prepare(ctx context.Context, g gateway.GatewayAPICl
 		return notice, nil
 	}
 
-	if slices.Contains(discovery.Capabilities, "http-sig") || slices.Contains(discovery.Capabilities, "http-request-signatures") ||
-		slices.Contains(discovery.Criteria, "must-use-http-sig") || slices.Contains(discovery.Criteria, "http-request-signatures") {
-		return nil, errors.New("OCM peer has no usable signed notification endpoint")
-	}
 	// Use directory entries directly, as GetInfoByDomain can synthesize
 	// an entry from a regex match.
 	info, err := g.ListAllProviders(ctx, &ocmprovider.ListAllProvidersRequest{})
@@ -216,8 +212,8 @@ func (s *service) sendNotification(ctx context.Context, notice *outboundNotifica
 
 	var outcome client.DeliveryOutcome
 	var err error
-	if !notice.signed {
-		outcome, err = client.NotifyLegacyPeer(ctx, hc, notice.endpoint, s.legacyNotification(ctx, kind, sh))
+	if !notice.standard {
+		outcome, err = client.NotifySignedLegacyPeer(ctx, hc, notice.endpoint, sender.key, s.legacyNotification(ctx, kind, sh))
 	} else {
 		file := client.StandardNotificationFile{ProviderID: sh.GetId().GetOpaqueId(), Permissions: permissions}
 		outcome, err = client.NotifySignedPeer(ctx, hc, notice.endpoint, sender.key, client.StandardNotification{
@@ -263,7 +259,7 @@ func (s *service) updateWithNotification(ctx context.Context, user *userpb.User,
 	}
 
 	ref := shareIDReference(current)
-	if notice.signed && !permissionUpdate {
+	if notice.standard && !permissionUpdate {
 		// Standard notifications carry permission snapshots. Expiry is local.
 		if _, _, err := repository.UpdateShareWithPrevious(noticeCtx, user, ref, req.Field...); err != nil {
 			return shareUpdateError(ctx, err), nil
@@ -273,7 +269,7 @@ func (s *service) updateWithNotification(ctx context.Context, user *userpb.User,
 
 	var previous, written *ocm.Share
 	var permissions *[]string
-	if !notice.signed {
+	if !notice.standard {
 		previous, written, err = repository.UpdateShareWithPrevious(noticeCtx, user, ref, req.Field...)
 	} else {
 		validating, ok := repository.(share.ValidatingVersionedRepository)
@@ -303,7 +299,7 @@ func (s *service) updateWithNotification(ctx context.Context, user *userpb.User,
 	if err != nil {
 		return shareUpdateError(ctx, err), nil
 	}
-	if notice.signed && permissions == nil {
+	if notice.standard && permissions == nil {
 		return shareUpdateWarning(ctx, written, "OCM standard notifications cannot convey a Webapp permission change"), nil
 	}
 	outcome := s.sendNotification(noticeCtx, notice, client.SHARE_CHANGE_PERMISSION, written, permissions)

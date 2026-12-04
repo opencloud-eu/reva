@@ -38,6 +38,7 @@ import (
 	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/client"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/share"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/share/repository/registry"
 	ocmuser "github.com/opencloud-eu/reva/v3/pkg/ocm/user"
@@ -123,10 +124,14 @@ func New(m map[string]interface{}, ss *grpc.Server, log *zerolog.Logger) (rgrpc.
 		return nil, err
 	}
 
-	client := client.New(&client.Config{
+	var signingKey *httpsig.Key
+	if notifications != nil {
+		signingKey = notifications.key
+	}
+	ocmClient := client.NewWithSigningKey(&client.Config{
 		Timeout:  time.Duration(c.ClientTimeout) * time.Second,
 		Insecure: c.ClientInsecure,
-	})
+	}, signingKey)
 
 	gatewaySelector, err := pool.GatewaySelector(c.GatewaySVC)
 	if err != nil {
@@ -142,7 +147,7 @@ func New(m map[string]interface{}, ss *grpc.Server, log *zerolog.Logger) (rgrpc.
 	service := &service{
 		conf:            &c,
 		repo:            repo,
-		client:          client,
+		client:          ocmClient,
 		gatewaySelector: gatewaySelector,
 		webappTmpl:      tpl,
 		walker:          walker,
