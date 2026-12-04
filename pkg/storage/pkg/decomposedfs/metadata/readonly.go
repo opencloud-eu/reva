@@ -35,8 +35,8 @@ func IsReadOnly(ctx context.Context) bool {
 // lockExisting locks the lock file at path like lockFile, but never creates it: locked is
 // false, and there is no error, when there is no lock file to lock. It is how the backends
 // lock to read under WithReadOnly.
-func lockExisting(n MetadataNode, path string, flag int, m *backendMetrics) (l *heldLock, locked bool, err error) {
-	l, err = lockFile(n, path, flag&^os.O_CREATE, m)
+func lockExisting(path string, flag int, lm lockMetrics) (l *heldLock, locked bool, err error) {
+	l, err = lockFile(path, flag&^os.O_CREATE, lm)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return nil, false, nil
