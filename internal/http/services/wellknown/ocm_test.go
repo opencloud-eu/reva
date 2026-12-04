@@ -112,55 +112,58 @@ func TestOCMKeyPublication(t *testing.T) {
 	}
 
 	log := zerolog.Nop()
-	service, err := New(map[string]any{"ocmprovider": map[string]any{
-		"endpoint":      "https://example.org:8443/base",
-		"signing_key":   keyFile,
-		"http_sig_mode": "strict",
-	}}, &log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Contains(service.Unprotected(), jwksPath) {
-		t.Fatalf("JWKS path missing from unprotected routes: %v", service.Unprotected())
-	}
+	for _, tc := range []struct {
+		name, mode string
+		criteria   []string
+	}{
+		{name: "default"},
+		{name: "permissive", mode: "permissive"},
+		{name: "strict", mode: "strict", criteria: []string{"must-use-http-sig"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, err := New(map[string]any{"ocmprovider": map[string]any{
+				"endpoint":      "https://example.org:8443/base",
+				"signing_key":   keyFile,
+				"http_sig_mode": tc.mode,
+			}}, &log)
+			require.NoError(t, err)
+			require.Contains(t, service.Unprotected(), jwksPath)
 
-	handler := service.Handler()
-	for _, path := range []string{"/.well-known/ocm", "/ocm-provider"} {
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
-		var discovery OcmDiscoveryData
-		if err := json.Unmarshal(response.Body.Bytes(), &discovery); err != nil {
-			t.Fatal(err)
-		}
-		if response.Code != http.StatusOK || !discovery.Enabled || discovery.JWKSURI != "https://example.org:8443/.well-known/jwks.json" {
-			t.Fatalf("%s status %d, discovery %s", path, response.Code, response.Body)
-		}
-		if !slices.Equal(discovery.Capabilities, []string{"invites", "webdav-uri", "protocol-object", "invite-wayf"}) || len(discovery.Criteria) != 0 {
-			t.Fatalf("unexpected discovery capabilities or criteria: %s", response.Body)
-		}
-	}
+			handler := service.Handler()
+			for _, path := range []string{"/.well-known/ocm", "/ocm-provider"} {
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+				require.Equal(t, http.StatusOK, response.Code, path)
+				var discovery OcmDiscoveryData
+				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &discovery))
+				require.True(t, discovery.Enabled, path)
+				require.Equal(t, "https://example.org:8443/base/ocm", discovery.Endpoint, path)
+				require.Equal(t, "https://example.org:8443/.well-known/jwks.json", discovery.JWKSURI, path)
+				require.ElementsMatch(t, []string{"invites", "webdav-uri", "protocol-object", "invite-wayf", "http-sig"}, discovery.Capabilities, path)
+				require.Equal(t, tc.criteria, discovery.Criteria, path)
+				require.Equal(t, []resourceTypes{
+					{Name: "file", ShareTypes: []string{"user"}, Protocols: map[string]string{"webdav": "/base/remote.php/dav/ocm"}},
+					{Name: "folder", ShareTypes: []string{"user"}, Protocols: map[string]string{"webdav": "/base/remote.php/dav/ocm"}},
+				}, discovery.ResourceTypes, path)
+			}
 
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, jwksPath, nil))
-	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "application/jwk-set+json" {
-		t.Fatalf("JWKS status %d, headers %v", response.Code, response.Header())
-	}
-	var jwks struct {
-		Keys []map[string]string `json:"keys"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &jwks); err != nil {
-		t.Fatal(err)
-	}
-	if len(jwks.Keys) != 1 {
-		t.Fatalf("got %d published keys, want 1", len(jwks.Keys))
-	}
-	key := jwks.Keys[0]
-	if _, private := key["d"]; private {
-		t.Fatal("JWKS contains private key material")
-	}
-	if key["kty"] != "OKP" || key["crv"] != "Ed25519" || key["alg"] != "Ed25519" || key["kid"] == "" ||
-		key["x"] != base64.RawURLEncoding.EncodeToString(public) {
-		t.Fatalf("unexpected public key: %v", key)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, jwksPath, nil))
+			require.Equal(t, http.StatusOK, response.Code)
+			require.Equal(t, "application/jwk-set+json", response.Header().Get("Content-Type"))
+			var jwks struct {
+				Keys []map[string]string `json:"keys"`
+			}
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &jwks))
+			require.Len(t, jwks.Keys, 1)
+			key := jwks.Keys[0]
+			require.NotContains(t, key, "d")
+			require.Equal(t, "OKP", key["kty"])
+			require.Equal(t, "Ed25519", key["crv"])
+			require.Equal(t, "Ed25519", key["alg"])
+			require.NotEmpty(t, key["kid"])
+			require.Equal(t, base64.RawURLEncoding.EncodeToString(public), key["x"])
+		})
 	}
 
 	for _, tt := range []struct{ name, endpoint string }{
@@ -220,16 +223,17 @@ func TestOCMWithoutSigningKey(t *testing.T) {
 	if response.Code != http.StatusNotFound {
 		t.Fatalf("JWKS status %d, want 404", response.Code)
 	}
-	response = httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/.well-known/ocm", nil))
-	var discovery map[string]json.RawMessage
-	if err := json.Unmarshal(response.Body.Bytes(), &discovery); err != nil {
-		t.Fatal(err)
-	}
-	for _, field := range []string{"jwksUri", "criteria"} {
-		if _, ok := discovery[field]; ok {
-			t.Errorf("discovery includes %s without a signing key", field)
-		}
+	for _, path := range []string{"/.well-known/ocm", "/ocm-provider"} {
+		response = httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusOK, response.Code, path)
+		var discovery map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &discovery))
+		require.NotContains(t, discovery, "jwksUri", path)
+		require.NotContains(t, discovery, "criteria", path)
+		var capabilities []string
+		require.NoError(t, json.Unmarshal(discovery["capabilities"], &capabilities))
+		require.ElementsMatch(t, []string{"invites", "webdav-uri", "protocol-object", "invite-wayf"}, capabilities, path)
 	}
 }
 

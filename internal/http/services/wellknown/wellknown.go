@@ -97,6 +97,10 @@ func (s *svc) routerInit(log *zerolog.Logger) error {
 			return fmt.Errorf("encode OCM JWKS: %w", err)
 		}
 		s.ocm.data.JWKSURI = (&url.URL{Scheme: endpoint.Scheme, Host: endpoint.Host, Path: jwksPath}).String()
+		s.ocm.data.Capabilities = append(s.ocm.data.Capabilities, "http-sig")
+		if provider.HTTPSigMode == "strict" {
+			s.ocm.data.Criteria = append(s.ocm.data.Criteria, "must-use-http-sig")
+		}
 		s.router.Get(jwksPath, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/jwk-set+json")
 			if _, err := w.Write(jwks); err != nil {
