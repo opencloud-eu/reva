@@ -557,40 +557,22 @@ func (b HybridBackend) LockfilePath(n MetadataNode) string {
 	return filepath.Join(base, "locks", n.GetID()+".mlock")
 }
 
+// NamesLockfilePath returns the path of the lock file of the names in the folder n, see LockNames
+func (b HybridBackend) NamesLockfilePath(n MetadataNode) string {
+	base := b.metadataPathFunc(n)
+
+	return filepath.Join(base, "locks", n.GetID()+".nlock")
+}
+
 // Lock locks the metadata for the given path
 func (b HybridBackend) Lock(n MetadataNode) (UnlockFunc, error) {
 	if n.LockHeld() {
 		return func() error { return nil }, nil
 	}
 
-	metaLockPath := b.LockfilePath(n)
-	mlock, err := lockFile(n, metaLockPath, os.O_RDWR|os.O_CREATE, b.metrics)
+	mlock, err := b.lockFile(n, b.LockfilePath(n), nodeLock)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			// The lock file's parent directories don't exist yet (or anymore).
-			// We may only create the space's metadata directories, never the
-			// space's base directory itself: locking a node (i.e. the space
-			// root) whose space has been removed (or has not been created yet)
-			// must not resurrect the spaca.
-			base := b.metadataPathFunc(n)
-			if base == "" {
-				return nil, err
-			}
-			// base is the space's metadata directory (e.g. <spaceRoot>/.oc-nodes).
-			// Create it and the locks directory one level at a time: unlike MkdirAll,
-			// Mkdir fails when the space root is removed concurrently.
-			for _, dir := range []string{base, filepath.Dir(metaLockPath)} {
-				if err = os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-					return nil, err
-				}
-			}
-			mlock, err = lockFile(n, metaLockPath, os.O_RDWR|os.O_CREATE, b.metrics)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, err
-		}
+		return nil, err
 	}
 	n.SetLockHeld(true)
 	return func() error {
@@ -598,6 +580,44 @@ func (b HybridBackend) Lock(n MetadataNode) (UnlockFunc, error) {
 		// Warning: do not remove the lockfile or we may lock the same file more than once, https://github.com/opencloud-eu/opencloud/issues/1793
 		return mlock.Close()
 	}, nil
+}
+
+// LockNames locks the names in the folder n, see NamesLocker. It is a lock file of its own, so it never
+// waits for the metadata lock of n, and n.LockHeld() does not apply to it.
+func (b HybridBackend) LockNames(n MetadataNode) (UnlockFunc, error) {
+	nlock, err := b.lockFile(n, b.NamesLockfilePath(n), namesLock)
+	if err != nil {
+		return nil, err
+	}
+	// Warning: do not remove the lockfile or we may lock the same file more than once, https://github.com/opencloud-eu/opencloud/issues/1793
+	return nlock.Close, nil
+}
+
+// lockFile locks the lock file at path, creating it and the metadata directories it is in if needed
+func (b HybridBackend) lockFile(n MetadataNode, path string, kind lockKind) (*heldLock, error) {
+	lm := b.metrics.locks(n, kind)
+	l, err := lockFile(path, os.O_RDWR|os.O_CREATE, lm)
+	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		return l, err
+	}
+	// The lock file's parent directories don't exist yet (or anymore).
+	// We may only create the space's metadata directories, never the
+	// space's base directory itself: locking a node (i.e. the space
+	// root) whose space has been removed (or has not been created yet)
+	// must not resurrect the space.
+	base := b.metadataPathFunc(n)
+	if base == "" {
+		return nil, err
+	}
+	// base is the space's metadata directory (e.g. <spaceRoot>/.oc-nodes).
+	// Create it and the locks directory one level at a time: unlike MkdirAll,
+	// Mkdir fails when the space root is removed concurrently.
+	for _, dir := range []string{base, filepath.Dir(path)} {
+		if err = os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+	}
+	return lockFile(path, os.O_RDWR|os.O_CREATE, lm)
 }
 
 // lockToRead locks n to read its metadata, like Lock. Under WithReadOnly, it doesn't create the
@@ -608,7 +628,7 @@ func (b HybridBackend) lockToRead(ctx context.Context, n MetadataNode) (unlock U
 		unlock, err = b.Lock(n)
 		return unlock, err == nil, err
 	}
-	mlock, locked, err := lockExisting(n, b.LockfilePath(n), os.O_RDWR, b.metrics)
+	mlock, locked, err := lockExisting(b.LockfilePath(n), os.O_RDWR, b.metrics.locks(n, nodeLock))
 	if err != nil {
 		return nil, false, err
 	}
