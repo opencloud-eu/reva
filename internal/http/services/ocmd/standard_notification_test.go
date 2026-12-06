@@ -8,7 +8,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -23,6 +25,7 @@ import (
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	ocmcore "github.com/cs3org/go-cs3apis/cs3/ocm/core/v1beta1"
+	invitepb "github.com/cs3org/go-cs3apis/cs3/ocm/invite/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	"github.com/opencloud-eu/reva/v3/internal/http/services/wellknown"
@@ -36,9 +39,10 @@ import (
 
 type notificationGateway struct {
 	gateway.GatewayAPIClient
-	allowed  bool
-	mutation func(*ocmcore.UpdateOCMCoreShareRequest)
-	delete   func(*ocmcore.DeleteOCMCoreShareRequest)
+	allowed       bool
+	mutation      func(*ocmcore.UpdateOCMCoreShareRequest)
+	delete        func(*ocmcore.DeleteOCMCoreShareRequest)
+	removeContact func(*invitepb.DeleteAcceptedUserRequest)
 }
 
 func (g *notificationGateway) IsProviderAllowed(context.Context, *provider.IsProviderAllowedRequest, ...grpc.CallOption) (*provider.IsProviderAllowedResponse, error) {
@@ -61,6 +65,11 @@ func (g *notificationGateway) UpdateOCMCoreShare(_ context.Context, req *ocmcore
 func (g *notificationGateway) DeleteOCMCoreShare(_ context.Context, req *ocmcore.DeleteOCMCoreShareRequest, _ ...grpc.CallOption) (*ocmcore.DeleteOCMCoreShareResponse, error) {
 	g.delete(req)
 	return &ocmcore.DeleteOCMCoreShareResponse{Status: &rpc.Status{Code: rpc.Code_CODE_OK}}, nil
+}
+
+func (g *notificationGateway) DeleteAcceptedUser(_ context.Context, req *invitepb.DeleteAcceptedUserRequest, _ ...grpc.CallOption) (*invitepb.DeleteAcceptedUserResponse, error) {
+	g.removeContact(req)
+	return &invitepb.DeleteAcceptedUserResponse{Status: &rpc.Status{Code: rpc.Code_CODE_OK}}, nil
 }
 
 func testNotificationKey(t *testing.T) *httpsig.Key {
@@ -107,12 +116,15 @@ func TestStandardNotifications(t *testing.T) {
 
 	attester, err := ocmnotification.NewAttester("test-only-notification-secret")
 	require.NoError(t, err)
+	contactAttester, err := ocmnotification.NewContactAttester("test-only-notification-secret")
+	require.NoError(t, err)
 	g := &notificationGateway{allowed: true}
 	const publicURL = "https://receiver.example"
 	h := notifHandler{
-		attester:      attester,
-		gatewayClient: func() (gateway.GatewayAPIClient, error) { return g, nil },
-		signatures:    &inboundSignatures{endpoint: publicURL, client: client},
+		attester:        attester,
+		contactAttester: contactAttester,
+		gatewayClient:   func() (gateway.GatewayAPIClient, error) { return g, nil },
+		signatures:      &inboundSignatures{endpoint: publicURL, client: client},
 	}
 	const standard = `{"notificationType":"SHARE_CHANGE_PERMISSION","senderDomain":"SENDER","resourceType":"folder","shareType":"user","notification":{"file":{"providerId":"remote-id","permissions":[]}}}`
 	const legacy = `{"notificationType":"SHARE_UNSHARED","providerId":"remote-id","notification":{"grantee":"user@host"}}`
@@ -143,6 +155,17 @@ func TestStandardNotifications(t *testing.T) {
 			mutations++
 			require.Equal(t, "remote-id", req.GetId())
 			require.Equal(t, "user@host", utils.ReadPlainFromOpaque(req.GetOpaque(), "grantee"))
+		}
+		g.removeContact = func(req *invitepb.DeleteAcceptedUserRequest) {
+			mutations++
+			require.Equal(t, "a@directory", req.GetRemoteUserId().GetOpaqueId())
+			require.Equal(t, sender, req.GetRemoteUserId().GetIdp())
+			claims, err := contactAttester.AuthorizeDelete(context.Background(), req)
+			require.NoError(t, err)
+			require.Equal(t, "receiver.example", claims.TargetDomain)
+			require.Equal(t, "b", claims.TargetID)
+			digest := sha256.Sum256([]byte(data))
+			require.Equal(t, hex.EncodeToString(digest[:]), claims.BodyDigest)
 		}
 		r := httptest.NewRequest(http.MethodPost, target+"/ocm/notifications", strings.NewReader(data))
 		r.Header.Set("Content-Type", "application/json")
@@ -196,8 +219,13 @@ func TestStandardNotifications(t *testing.T) {
 	mixed := strings.Replace(body, `"notification":{`, `"providerId":"legacy","notification":{"grantee":"legacy@host",`, 1)
 	require.Equal(t, result{401, 0, 2}, run(t, mixed, other, false, publicURL))
 	require.Equal(t, result{400, 0, 0}, run(t, strings.Replace(body, "[]", `["unrecognized"]`, 1), key, false, publicURL))
-	contact := `{"notificationType":"CONTACT_REMOVED","senderDomain":"` + sender + `","shareType":"user","notification":{"user":{"userId":"a@example.org","targetUserId":"b@example.org"}}}`
-	require.Equal(t, result{501, 0, 2}, run(t, contact, key, false, publicURL))
+	contact := `{"notificationType":"CONTACT_REMOVED","senderDomain":"` + sender + `","shareType":"user","notification":{"user":{"userId":"a@directory@` + sender + `","targetUserId":"b@receiver.example"}}}`
+	require.Equal(t, result{201, 1, 2}, run(t, contact, key, false, publicURL))
+	require.Equal(t, result{401, 0, 0}, run(t, contact, nil, false, publicURL))
+	require.Equal(t, result{400, 0, 2}, run(t, strings.Replace(contact, "a@directory@"+sender, "a@directory@other.example", 1), key, false, publicURL))
+	require.Equal(t, result{400, 0, 2}, run(t, strings.Replace(contact, "b@receiver.example", "b@receiver.example:8443", 1), key, false, publicURL))
+	departure := `{"notificationType":"USER_REMOVED","senderDomain":"` + sender + `","shareType":"user","notification":{"user":{"userId":"a@directory@` + sender + `"}}}`
+	require.Equal(t, result{501, 0, 2}, run(t, departure, key, false, publicURL))
 	require.Equal(t, result{201, 0, 2}, run(t, strings.Replace(body, "SHARE_CHANGE_PERMISSION", "FUTURE_EVENT", 1), key, false, publicURL))
 
 	federationNotice := func(event, address, payload string) string {
@@ -231,6 +259,7 @@ func TestStandardNotifications(t *testing.T) {
 
 	g.allowed = false
 	require.Equal(t, result{403, 0, 0}, run(t, body, key, false, publicURL))
+	require.Equal(t, result{403, 0, 0}, run(t, contact, key, false, publicURL))
 	g.allowed = true
 	jwksURI.Store("https://unlisted.example/jwks")
 	require.Equal(t, result{401, 0, 1}, run(t, body, key, false, publicURL))

@@ -47,6 +47,10 @@ func (g *inviteReplayGateway) AcceptInvite(ctx context.Context, req *invitepb.Ac
 	return g.manager.AcceptInvite(ctx, req)
 }
 
+func (g *inviteReplayGateway) DeleteAcceptedUser(ctx context.Context, req *invitepb.DeleteAcceptedUserRequest, _ ...grpc.CallOption) (*invitepb.DeleteAcceptedUserResponse, error) {
+	return g.manager.DeleteAcceptedUser(ctx, req)
+}
+
 func TestSignedInviteReplayStoresOneContact(t *testing.T) {
 	key, err := httpsig.LoadKey(inviteSigningKeyFile(t))
 	require.NoError(t, err)
@@ -74,8 +78,11 @@ func TestSignedInviteReplayStoresOneContact(t *testing.T) {
 	pool.GetSelector("GatewaySelector", gatewayID, func(grpc.ClientConnInterface) gateway.GatewayAPIClient { return g })
 	t.Cleanup(func() { pool.RemoveSelector("GatewaySelector" + gatewayID) })
 	log := zerolog.Nop()
+	require.NoError(t, sharedconf.Decode(map[string]any{"jwt_secret": "test-invite-replay-secret"}))
+	const receiverAuthority = "receiver.example:8443"
+	const receiver = "https://" + receiverAuthority
 	manager, err := New(map[string]any{
-		"driver": "json", "gatewaysvc": gatewayID, "provider_domain": "local.example",
+		"driver": "json", "gatewaysvc": gatewayID, "provider_domain": receiverAuthority,
 		"drivers": map[string]any{"json": map[string]any{"file": filepath.Join(t.TempDir(), "invites.json")}},
 	}, nil, &log)
 	require.NoError(t, err)
@@ -83,8 +90,6 @@ func TestSignedInviteReplayStoresOneContact(t *testing.T) {
 	token := CreateToken(time.Minute, owner, "single contact")
 	require.NoError(t, g.manager.repo.AddToken(t.Context(), token))
 
-	require.NoError(t, sharedconf.Decode(map[string]any{"jwt_secret": "test-invite-replay-secret"}))
-	const receiver = "https://receiver.example:8443"
 	ingress, err := ocmd.New(map[string]any{
 		"gatewaysvc": gatewayID, "http_sig": true, "http_sig_mode": "strict", "endpoint": receiver, "insecure": true,
 		"http_sig_private_peers": map[string][]string{authority: {authority}},
@@ -114,4 +119,25 @@ func TestSignedInviteReplayStoresOneContact(t *testing.T) {
 	require.Equal(t, authority, contacts[0].GetId().GetIdp())
 	require.EqualValues(t, 2, discoveries.Load())
 	require.EqualValues(t, 2, keyFetches.Load())
+
+	removal, err := json.Marshal(map[string]any{
+		"notificationType": "CONTACT_REMOVED", "senderDomain": authority, "shareType": "user",
+		"notification": map[string]any{"user": map[string]string{
+			"userId": "recipient@peer.example@" + authority, "targetUserId": "inviter@local.example@" + receiverAuthority,
+		}},
+	})
+	require.NoError(t, err)
+	for range 2 {
+		req := httptest.NewRequest(http.MethodPost, receiver+"/ocm/notifications", bytes.NewReader(removal))
+		req.Header.Set("Content-Type", "application/json")
+		require.NoError(t, key.Sign(req, removal))
+		req.RequestURI = req.URL.RequestURI()
+		req.URL.Path = "/notifications"
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+		contacts, err := g.manager.repo.FindRemoteUsers(t.Context(), owner, "")
+		require.NoError(t, err)
+		require.Empty(t, contacts)
+	}
 }
