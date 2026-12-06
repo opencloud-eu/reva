@@ -446,7 +446,7 @@ func (s *service) GetOCMShareByToken(ctx context.Context, req *ocm.GetOCMShareBy
 		},
 	})
 	if err != nil {
-		if errors.Is(err, share.ErrShareNotFound) {
+		if errors.As(err, new(errtypes.IsNotFound)) {
 			return &ocm.GetOCMShareByTokenResponse{
 				Status: status.NewNotFound(ctx, "share does not exist"),
 			}, nil
