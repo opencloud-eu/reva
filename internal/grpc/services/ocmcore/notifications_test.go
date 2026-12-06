@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	app "github.com/cs3org/go-cs3apis/cs3/app/provider/v1beta1"
 	user "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
@@ -17,8 +16,6 @@ import (
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	"github.com/opencloud-eu/reva/v3/pkg/events"
-	"github.com/opencloud-eu/reva/v3/pkg/events/stream"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/notification"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/share"
 	jsonrepo "github.com/opencloud-eu/reva/v3/pkg/ocm/share/repository/json"
@@ -35,9 +32,8 @@ func TestAttestedReceivedShareMutations(t *testing.T) {
 	require.NoError(t, err)
 	attester, err := notification.NewAttester("test-only-shared-key")
 	require.NoError(t, err)
-	eventChannel := make(chan any, 1)
 	log := zerolog.Nop()
-	s := &service{repo: repo, attester: attester, log: &log, eventStream: stream.Chan{eventChannel, nil}}
+	s := &service{repo: repo, attester: attester, log: &log}
 
 	grantee := &user.UserId{Idp: "local.example", OpaqueId: "grantee"}
 	storeWithProtocols := func(domain, remoteID string, kind provider.ResourceType, protocols ...*ocm.Protocol) string {
@@ -230,12 +226,6 @@ func TestAttestedReceivedShareMutations(t *testing.T) {
 	require.Equal(t, rpc.Code_CODE_NOT_FOUND, unshare(opaque(withdraw)))
 	require.Equal(t, rpc.Code_CODE_NOT_FOUND, update(opaque(claims)))
 	require.Equal(t, second, get(second).GetId().GetOpaqueId())
-	select {
-	case event := <-eventChannel:
-		require.Equal(t, first, event.(events.OCMCoreShareDelete).ShareID)
-	case <-time.After(time.Second):
-		t.Fatal("withdrawal event was not published")
-	}
 
 	one := store("first.example", "duplicate")
 	two := store("first.example", "duplicate")

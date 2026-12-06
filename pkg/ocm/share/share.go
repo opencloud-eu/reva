@@ -111,6 +111,18 @@ type RemoteShare struct {
 	ShareType    ocm.ShareType
 }
 
+// ReceivedPermissionUpdate is the acknowledged result of a remote permission update.
+type ReceivedPermissionUpdate struct {
+	Changed bool
+	Share   *ocm.ReceivedShare
+}
+
+// RemotePermissionReceiptRepository provides the stored recipient and snapshot
+// from the same transaction that applied the permissions.
+type RemotePermissionReceiptRepository interface {
+	UpdateReceivedShareByRemoteWithReceipt(context.Context, RemoteShare, func(*ocm.ReceivedShare) ([]*ocm.Protocol, error)) (*ReceivedPermissionUpdate, error)
+}
+
 // RemoteRepository supports operations that select and mutate a received share
 // by its remote identity within one repository transaction.
 type RemoteRepository interface {
