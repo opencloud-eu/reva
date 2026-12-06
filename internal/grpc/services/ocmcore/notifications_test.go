@@ -25,6 +25,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestAttestedReceivedShareMutations(t *testing.T) {
@@ -39,13 +40,13 @@ func TestAttestedReceivedShareMutations(t *testing.T) {
 	s := &service{repo: repo, attester: attester, log: &log, eventStream: stream.Chan{eventChannel, nil}}
 
 	grantee := &user.UserId{Idp: "local.example", OpaqueId: "grantee"}
-	storeWithProtocols := func(domain, remoteID string, protocols ...*ocm.Protocol) string {
+	storeWithProtocols := func(domain, remoteID string, kind provider.ResourceType, protocols ...*ocm.Protocol) string {
 		t.Helper()
 		received, err := repo.StoreReceivedShare(ctx, &ocm.ReceivedShare{
 			RemoteShareId: remoteID,
 			Creator:       &user.UserId{Idp: domain, OpaqueId: "sender"},
 			Grantee:       &provider.Grantee{Type: provider.GranteeType_GRANTEE_TYPE_USER, Id: &provider.Grantee_UserId{UserId: grantee}},
-			ResourceType:  provider.ResourceType_RESOURCE_TYPE_CONTAINER,
+			ResourceType:  kind,
 			ShareType:     ocm.ShareType_SHARE_TYPE_USER,
 			Protocols:     protocols,
 		})
@@ -58,7 +59,7 @@ func TestAttestedReceivedShareMutations(t *testing.T) {
 		webDAV := share.NewWebDAVProtocol("https://source.example/dav", "test-token", &ocm.SharePermissions{
 			Permissions: &provider.ResourcePermissions{InitiateFileDownload: true},
 		})
-		return storeWithProtocols(domain, remoteID, webDAV, webApp)
+		return storeWithProtocols(domain, remoteID, provider.ResourceType_RESOURCE_TYPE_CONTAINER, webDAV, webApp)
 	}
 
 	first := store("FIRST.EXAMPLE", "remote-id")
@@ -112,16 +113,16 @@ func TestAttestedReceivedShareMutations(t *testing.T) {
 	other = claims
 	other.ShareType = "group"
 	require.Equal(t, rpc.Code_CODE_NOT_FOUND, update(opaque(other)))
-	other = claims
-	other.Permissions = &[]string{"share"}
-	require.Equal(t, rpc.Code_CODE_UNIMPLEMENTED, update(opaque(other)))
 
 	noChange := claims
 	noChange.Permissions = nil
+	initialNeighbor := get(second)
 	before := get(first).GetMtime()
 	require.Equal(t, rpc.Code_CODE_OK, update(opaque(noChange)))
 	require.Equal(t, before, get(first).GetMtime())
 	require.True(t, get(first).GetProtocols()[0].GetWebdavOptions().GetPermissions().GetPermissions().GetInitiateFileDownload())
+	noChange.ProviderID = "missing-grant"
+	require.Equal(t, rpc.Code_CODE_NOT_FOUND, update(opaque(noChange)))
 
 	require.Equal(t, rpc.Code_CODE_OK, update(utils.AppendPlainToOpaque(opaque(claims), "sdom", "second.example")))
 	webdav := get(first).GetProtocols()[0].GetWebdavOptions()
@@ -147,7 +148,67 @@ func TestAttestedReceivedShareMutations(t *testing.T) {
 		require.Equal(t, before, get(id).GetMtime())
 	}
 	requireNoWrite(first, opaque(claims), rpc.Code_CODE_OK)
-	webAppOnly := storeWithProtocols("first.example", "webapp-only", webApp)
+
+	fileGrant := storeWithProtocols("first.example", "file-id", provider.ResourceType_RESOURCE_TYPE_FILE,
+		share.NewWebDAVProtocol("https://source.example/dav/file", "test-token", &ocm.SharePermissions{
+			Permissions: &provider.ResourcePermissions{InitiateFileDownload: true},
+		}))
+	fileClaims := claims
+	fileClaims.ProviderID = "file-id"
+	fileClaims.ResourceType = "file"
+	read := &provider.ResourcePermissions{
+		GetPath: true, GetQuota: true, InitiateFileDownload: true,
+		ListContainer: true, ListRecycle: true, Stat: true,
+	}
+	fileOverwrite := proto.CloneOf(read)
+	fileOverwrite.InitiateFileUpload = true
+	folderUpload := proto.CloneOf(fileOverwrite)
+	folderUpload.CreateContainer = true
+	coarseFile := proto.CloneOf(fileOverwrite)
+	coarseFile.RestoreRecycleItem = true
+	coarseFolder := proto.CloneOf(folderUpload)
+	coarseFolder.RestoreRecycleItem, coarseFolder.Move, coarseFolder.Delete = true, true, true
+	for _, tc := range []struct {
+		name   string
+		id     string
+		claims notification.Claims
+		wire   []string
+		want   *provider.ResourcePermissions
+	}{
+		{"file read and update", fileGrant, fileClaims, []string{"read", "update"}, fileOverwrite},
+		{"folder read, create and update", first, claims, []string{"read", "create", "update"}, folderUpload},
+		{"coarse file read and write", fileGrant, fileClaims, []string{"read", "write"}, coarseFile},
+		{"coarse folder write covers create and update", first, claims, []string{"read", "create", "write"}, coarseFolder},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.claims.Permissions = &tc.wire
+			payload := opaque(tc.claims)
+			require.Equal(t, rpc.Code_CODE_OK, update(payload))
+			got := get(tc.id).GetProtocols()[0].GetWebdavOptions().GetPermissions()
+			require.True(t, proto.Equal(&ocm.SharePermissions{Permissions: tc.want}, got), "unexpected persisted permission snapshot: %v", got)
+			requireNoWrite(tc.id, payload, rpc.Code_CODE_OK)
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		id     string
+		claims notification.Claims
+		wire   []string
+	}{
+		{"folder update without create", first, claims, []string{"read", "update"}},
+		{"folder create without update", first, claims, []string{"read", "create"}},
+		{"file cannot create", fileGrant, fileClaims, []string{"read", "create", "update"}},
+		{"folder reshare remains unsupported", first, claims, []string{"read", "share"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := get(tc.id)
+			tc.claims.Permissions = &tc.wire
+			requireNoWrite(tc.id, opaque(tc.claims), rpc.Code_CODE_UNIMPLEMENTED)
+			require.True(t, proto.Equal(previous, get(tc.id)), "unsupported snapshot changed the stored grant")
+		})
+	}
+	require.True(t, proto.Equal(initialNeighbor, get(second)), "same provider ID on another sender changed")
+	webAppOnly := storeWithProtocols("first.example", "webapp-only", provider.ResourceType_RESOURCE_TYPE_CONTAINER, webApp)
 	webAppClaims := claims
 	webAppClaims.ProviderID = "webapp-only"
 	requireNoWrite(webAppOnly, opaque(webAppClaims), rpc.Code_CODE_UNIMPLEMENTED)
@@ -158,7 +219,7 @@ func TestAttestedReceivedShareMutations(t *testing.T) {
 	empty := claims
 	empty.Permissions = &[]string{}
 	require.Equal(t, rpc.Code_CODE_OK, update(opaque(empty)))
-	require.False(t, get(first).GetProtocols()[0].GetWebdavOptions().GetPermissions().GetPermissions().GetInitiateFileUpload())
+	require.True(t, proto.Equal(&ocm.SharePermissions{Permissions: &provider.ResourcePermissions{}}, get(first).GetProtocols()[0].GetWebdavOptions().GetPermissions()), "explicit empty snapshot must clear all permissions")
 	requireNoWrite(first, opaque(empty), rpc.Code_CODE_OK)
 	webAppClaims.Permissions = &[]string{}
 	requireNoWrite(webAppOnly, opaque(webAppClaims), rpc.Code_CODE_UNIMPLEMENTED)
