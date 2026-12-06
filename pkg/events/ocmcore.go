@@ -82,3 +82,17 @@ func (OCMCoreShareUpdated) Unmarshal(v []byte) (interface{}, error) {
 	err := json.Unmarshal(v, &e)
 	return e, err
 }
+
+// OCMContactRemoved is emitted for an acknowledged inbound contact removal.
+type OCMContactRemoved struct {
+	Executant *user.UserId
+	Recipient *user.UserId
+	Timestamp *types.Timestamp
+}
+
+// Unmarshal decodes an OCM contact removal event.
+func (OCMContactRemoved) Unmarshal(v []byte) (interface{}, error) {
+	e := OCMContactRemoved{}
+	err := json.Unmarshal(v, &e)
+	return e, err
+}

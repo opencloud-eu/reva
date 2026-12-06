@@ -10,12 +10,17 @@ import (
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	rpcpb "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
+	"github.com/opencloud-eu/reva/v3/internal/ocmnotify"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/events"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/invite"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/notification"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/providerdomain"
 	ocmuser "github.com/opencloud-eu/reva/v3/pkg/ocm/user"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
 	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
+	"github.com/opencloud-eu/reva/v3/pkg/utils"
+	"google.golang.org/protobuf/proto"
 )
 
 func (s *service) deleteNotifiedContact(ctx context.Context, claims *notification.ContactClaims) *rpcpb.Status {
@@ -41,10 +46,11 @@ func (s *service) deleteNotifiedContact(ctx context.Context, claims *notificatio
 		return status.NewOK(ctx)
 	}
 
+	var receipt *invite.RemoteUserRemoval
 	if verified, ok := s.repo.(invite.VerifiedContactRepository); ok {
-		_, err = verified.DeleteVerifiedRemoteUser(ctx, owner, actor, invite.ContactRemovalOptions{MatchActorAlias: true})
+		receipt, err = verified.DeleteVerifiedRemoteUser(ctx, owner, actor, invite.ContactRemovalOptions{MatchActorAlias: true})
 	} else {
-		_, err = remover.DeleteRemoteUserWithReceipt(ctx, owner, actor)
+		receipt, err = remover.DeleteRemoteUserWithReceipt(ctx, owner, actor)
 	}
 	if errors.Is(err, invite.ErrContactIdentityConflict) {
 		return status.NewPermissionDenied(ctx, nil, "contact owner cannot be verified")
@@ -52,7 +58,32 @@ func (s *service) deleteNotifiedContact(ctx context.Context, claims *notificatio
 	if err != nil {
 		return status.NewInternal(ctx, "error removing contact pair")
 	}
+	s.publishContactRemoved(ctx, receipt, owner, actor)
 	return status.NewOK(ctx)
+}
+
+func (s *service) publishContactRemoved(ctx context.Context, receipt *invite.RemoteUserRemoval, owner, actor *userpb.UserId) {
+	if s.eventStream == nil || s.gatewaySelector == nil || receipt == nil || !receipt.Changed ||
+		!proto.Equal(receipt.Initiator, owner) {
+		return
+	}
+	executant := receipt.RemoteUser
+	domain, err := invite.ContactProvider(executant.GetIdp())
+	if err != nil || domain != actor.GetIdp() ||
+		(executant.GetOpaqueId() != actor.GetOpaqueId() && !invite.ContactAlias(executant.GetOpaqueId(), actor.GetOpaqueId(), domain)) {
+		return
+	}
+	timestamp := utils.TSNow()
+	recipient := ocmnotify.VerifiedLocalRecipient(ctx, s.gatewaySelector, receipt.Initiator)
+	if recipient == nil {
+		return
+	}
+
+	if err := events.Publish(ctx, s.eventStream, events.OCMContactRemoved{
+		Executant: executant, Recipient: recipient, Timestamp: timestamp,
+	}); err != nil {
+		appctx.GetLogger(ctx).Error().Err(err).Msg("failed to publish the inbound OCM contact removal event")
+	}
 }
 
 func (s *service) resolveNotifiedOwner(ctx context.Context, identities invite.ContactIdentityRepository, claims *notification.ContactClaims, actor *userpb.UserId) (*userpb.UserId, error) {
