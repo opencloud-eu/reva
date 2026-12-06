@@ -199,6 +199,36 @@ func TestStandardNotifications(t *testing.T) {
 	contact := `{"notificationType":"CONTACT_REMOVED","senderDomain":"` + sender + `","shareType":"user","notification":{"user":{"userId":"a@example.org","targetUserId":"b@example.org"}}}`
 	require.Equal(t, result{501, 0, 2}, run(t, contact, key, false, publicURL))
 	require.Equal(t, result{201, 0, 2}, run(t, strings.Replace(body, "SHARE_CHANGE_PERMISSION", "FUTURE_EVENT", 1), key, false, publicURL))
+
+	federationNotice := func(event, address, payload string) string {
+		return `{"notificationType":"` + event + `","senderDomain":"` + sender + `",` + address + `,"notification":` + payload + `}`
+	}
+	const (
+		federationAddress = `"resourceType":"federation"`
+		federationPayload = `{"federation":{"federationId":"research-1"}}`
+	)
+	for _, tc := range []struct {
+		name, event, address, payload string
+		want                          result
+	}{
+		{"valid server left", "OCM_SERVER_LEFT", federationAddress, federationPayload, result{501, 0, 2}},
+		{"missing federation ID", "OCM_SERVER_LEFT", federationAddress, `{"federation":{}}`, result{400, 0, 0}},
+		{"invalid federation ID", "OCM_SERVER_LEFT", federationAddress, `{"federation":{"federationId":"Research_1"}}`, result{400, 0, 0}},
+		{"wrong resource type", "OCM_SERVER_LEFT", `"resourceType":"file"`, federationPayload, result{400, 0, 0}},
+		{"share type must be absent", "OCM_SERVER_LEFT", federationAddress + `,"shareType":"user"`, federationPayload, result{400, 0, 0}},
+		{"valid server added", "OCM_SERVER_ADDED", federationAddress, federationPayload, result{501, 0, 2}},
+		{"missing added federation ID", "OCM_SERVER_ADDED", federationAddress, `{"federation":{"url":"https://old.example"}}`, result{400, 0, 0}},
+		{"invalid added federation ID", "OCM_SERVER_ADDED", federationAddress, `{"federation":{"federationId":"research_1","url":"https://old.example"}}`, result{400, 0, 0}},
+		{"server added with legacy URL", "OCM_SERVER_ADDED", federationAddress, `{"federation":{"federationId":"research-1","name":"Research","mlsGroupId":"group-1","url":"https://old.example"}}`, result{501, 0, 2}},
+		{"future event", "FUTURE_FEDERATION_EVENT", federationAddress, `{}`, result{201, 0, 2}},
+		{"previous spelling with URL", "OCM_SERVER_REMOVED", federationAddress, `{"federation":{"federationId":"research-1","url":"https://old.example"}}`, result{501, 0, 2}},
+		{"previous spelling without URL", "OCM_SERVER_REMOVED", federationAddress, federationPayload, result{400, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, run(t, federationNotice(tc.event, tc.address, tc.payload), key, false, publicURL))
+		})
+	}
+
 	g.allowed = false
 	require.Equal(t, result{403, 0, 0}, run(t, body, key, false, publicURL))
 	g.allowed = true
