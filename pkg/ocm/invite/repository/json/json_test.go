@@ -396,7 +396,7 @@ func TestContactSaveFailureKeepsPair(t *testing.T) {
 		require.NoError(t, err)
 		defer unlock()
 		model.File = t.TempDir()
-		return model.deleteRemoteUser(owner, actor)
+		return model.deleteRemoteUser(owner, actor, invite.ContactRemovalOptions{})
 	}()
 	require.Error(t, err)
 	require.Nil(t, receipt)

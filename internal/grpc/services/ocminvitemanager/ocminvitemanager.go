@@ -52,14 +52,15 @@ func init() {
 }
 
 type config struct {
-	Driver            string                            `mapstructure:"driver"`
-	Drivers           map[string]map[string]interface{} `mapstructure:"drivers"`
-	TokenExpiration   string                            `mapstructure:"token_expiration"`
-	OCMClientTimeout  int                               `mapstructure:"ocm_timeout"`
-	OCMClientInsecure bool                              `mapstructure:"ocm_insecure"`
-	SigningKey        string                            `mapstructure:"signing_key" docs:";Use the same PKCS#8 Ed25519 key as wellknown.ocmprovider.signing_key."`
-	GatewaySVC        string                            `mapstructure:"gatewaysvc"       validate:"required"`
-	ProviderDomain    string                            `mapstructure:"provider_domain"  validate:"required" docs:"The same domain registered in the provider authorizer"`
+	Driver              string                            `mapstructure:"driver"`
+	Drivers             map[string]map[string]interface{} `mapstructure:"drivers"`
+	TokenExpiration     string                            `mapstructure:"token_expiration"`
+	OCMClientTimeout    int                               `mapstructure:"ocm_timeout"`
+	OCMClientInsecure   bool                              `mapstructure:"ocm_insecure"`
+	HTTPSigPrivatePeers map[string][]string               `mapstructure:"http_sig_private_peers" docs:";Explicit private IP:port addresses allowed for each signed OCM notification peer."`
+	SigningKey          string                            `mapstructure:"signing_key" docs:";Use the same PKCS#8 Ed25519 key as wellknown.ocmprovider.signing_key."`
+	GatewaySVC          string                            `mapstructure:"gatewaysvc"       validate:"required"`
+	ProviderDomain      string                            `mapstructure:"provider_domain"  validate:"required" docs:"The same domain registered in the provider authorizer"`
 
 	tokenExpiration time.Duration
 }
@@ -70,6 +71,7 @@ type service struct {
 	ocmClient       *client.OCMClient
 	gatewaySelector *pool.Selector[gateway.GatewayAPIClient]
 	contactAttester *notification.ContactAttester
+	contactNotifier *contactNotifier
 }
 
 func (c *config) ApplyDefaults() {
@@ -125,6 +127,10 @@ func New(m map[string]interface{}, ss *grpc.Server, _ *zerolog.Logger) (rgrpc.Se
 		return nil, err
 	}
 
+	contactNotifier, err := newContactNotifier(&c, signingKey)
+	if err != nil {
+		return nil, err
+	}
 	contactAttester, _ := notification.NewContactAttester(sharedconf.GetJWTSecret(""))
 	service := &service{
 		conf: &c,
@@ -135,6 +141,7 @@ func New(m map[string]interface{}, ss *grpc.Server, _ *zerolog.Logger) (rgrpc.Se
 		}, signingKey),
 		gatewaySelector: gatewaySelector,
 		contactAttester: contactAttester,
+		contactNotifier: contactNotifier,
 	}
 	return service, nil
 }
@@ -426,7 +433,12 @@ func (s *service) DeleteAcceptedUser(ctx context.Context, req *invitepb.DeleteAc
 		return &invitepb.DeleteAcceptedUserResponse{Status: s.deleteNotifiedContact(ctx, claims)}, nil
 	}
 	user := ctxpkg.ContextMustGetUser(ctx)
-	if err := s.repo.DeleteRemoteUser(ctx, user.Id, req.RemoteUserId); err != nil {
+	if err := s.deleteLocalContact(ctx, user.Id, req.GetRemoteUserId()); err != nil {
+		if s.contactNotifier != nil {
+			return &invitepb.DeleteAcceptedUserResponse{
+				Status: status.NewStatusFromErrType(ctx, "error deleting remote user", err),
+			}, nil
+		}
 		return &invitepb.DeleteAcceptedUserResponse{
 			Status: status.NewInternal(ctx, "error deleting remote users: "+err.Error()),
 		}, nil

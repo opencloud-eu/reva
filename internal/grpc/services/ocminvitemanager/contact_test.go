@@ -86,6 +86,15 @@ func TestDeleteAcceptedContactSelectsExactPair(t *testing.T) {
 	require.Equal(t, rpc.Code_CODE_PERMISSION_DENIED, statusCode(ctx, request))
 	require.Equal(t, rpc.Code_CODE_OK, statusCode(local(ambiguous), &invitepb.DeleteAcceptedUserRequest{RemoteUserId: claims.Actor()}))
 
+	alias := claims.Actor()
+	alias.OpaqueId += "@https://" + claims.SenderDomain
+	require.NoError(t, repo.AddRemoteUser(ctx, owner, &userpb.User{Id: alias}))
+	require.Equal(t, rpc.Code_CODE_PERMISSION_DENIED, statusCode(ctx, request))
+	contacts, err := repo.FindRemoteUsers(ctx, owner, "")
+	require.NoError(t, err)
+	require.Len(t, contacts, 3)
+	require.Equal(t, rpc.Code_CODE_OK, statusCode(local(owner), &invitepb.DeleteAcceptedUserRequest{RemoteUserId: alias}))
+
 	require.Equal(t, rpc.Code_CODE_OK, statusCode(ctx, request))
 	require.Equal(t, rpc.Code_CODE_OK, statusCode(ctx, request))
 	reopened, err := invitejson.New(map[string]any{"file": file})
@@ -106,7 +115,7 @@ type contactDirectory struct {
 }
 
 func (d *contactDirectory) GetUserByClaim(_ context.Context, req *userpb.GetUserByClaimRequest, _ ...grpc.CallOption) (*userpb.GetUserByClaimResponse, error) {
-	if req.GetClaim() != "userid" || req.GetValue() != "historical-owner" {
+	if req.GetClaim() != "userid" || req.GetValue() != d.owner.GetOpaqueId() {
 		return &userpb.GetUserByClaimResponse{Status: &rpc.Status{Code: rpc.Code_CODE_NOT_FOUND}}, nil
 	}
 	return &userpb.GetUserByClaimResponse{Status: &rpc.Status{Code: rpc.Code_CODE_OK}, User: &userpb.User{Id: d.owner}}, nil

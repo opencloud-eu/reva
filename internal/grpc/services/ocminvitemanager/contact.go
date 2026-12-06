@@ -41,7 +41,11 @@ func (s *service) deleteNotifiedContact(ctx context.Context, claims *notificatio
 		return status.NewOK(ctx)
 	}
 
-	_, err = remover.DeleteRemoteUserWithReceipt(ctx, owner, actor)
+	if verified, ok := s.repo.(invite.VerifiedContactRepository); ok {
+		_, err = verified.DeleteVerifiedRemoteUser(ctx, owner, actor, invite.ContactRemovalOptions{MatchActorAlias: true})
+	} else {
+		_, err = remover.DeleteRemoteUserWithReceipt(ctx, owner, actor)
+	}
 	if errors.Is(err, invite.ErrContactIdentityConflict) {
 		return status.NewPermissionDenied(ctx, nil, "contact owner cannot be verified")
 	}
@@ -71,13 +75,21 @@ func (s *service) resolveNotifiedOwner(ctx context.Context, identities invite.Co
 			continue
 		}
 		if owner.GetOpaqueId() != id || (sharedconf.MultiTenantEnabled() && owner.GetTenantId() == "") ||
-			(claims.TargetID != owner.GetOpaqueId() && claims.TargetID != ocmuser.FormatOCMUser(owner)) ||
+			!matchesNotifiedTarget(claims, owner) ||
 			match != nil {
 			return nil, invite.ErrContactIdentityConflict
 		}
 		match = owner
 	}
 	return match, nil
+}
+
+func matchesNotifiedTarget(claims *notification.ContactClaims, owner *userpb.UserId) bool {
+	opaque := owner.GetOpaqueId()
+	formatted := ocmuser.FormatOCMUser(owner)
+	return claims.TargetID == opaque || claims.TargetID == formatted ||
+		(invite.ContactAlias(formatted, opaque, claims.TargetDomain) &&
+			invite.ContactAlias(claims.TargetID, opaque, claims.TargetDomain))
 }
 
 func (s *service) resolveHistoricalOwner(ctx context.Context, id string) (*userpb.UserId, error) {

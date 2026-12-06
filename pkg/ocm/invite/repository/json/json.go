@@ -55,6 +55,7 @@ type manager struct {
 }
 
 var (
+	_ invite.VerifiedContactRepository = (*manager)(nil)
 	_ invite.ExactContactRepository    = (*manager)(nil)
 	_ invite.ContactIdentityRepository = (*manager)(nil)
 )
@@ -363,6 +364,10 @@ func (m *manager) DeleteRemoteUser(ctx context.Context, local, remote *userpb.Us
 }
 
 func (m *manager) DeleteRemoteUserWithReceipt(ctx context.Context, local, remote *userpb.UserId) (*invite.RemoteUserRemoval, error) {
+	return m.DeleteVerifiedRemoteUser(ctx, local, remote, invite.ContactRemovalOptions{})
+}
+
+func (m *manager) DeleteVerifiedRemoteUser(ctx context.Context, local, remote *userpb.UserId, options invite.ContactRemovalOptions) (*invite.RemoteUserRemoval, error) {
 	if err := invite.ValidateContact(local, remote); err != nil {
 		return nil, err
 	}
@@ -371,18 +376,15 @@ func (m *manager) DeleteRemoteUserWithReceipt(ctx context.Context, local, remote
 		return nil, err
 	}
 	defer unlock()
-	return model.deleteRemoteUser(local, remote)
+	return model.deleteRemoteUser(local, remote, options)
 }
 
 // deleteRemoteUser operates on the model loaded under the sidecar lock.
 // The caller discards the model when the operation returns.
-func (model *inviteModel) deleteRemoteUser(local, remote *userpb.UserId) (*invite.RemoteUserRemoval, error) {
+func (model *inviteModel) deleteRemoteUser(local, remote *userpb.UserId, options invite.ContactRemovalOptions) (*invite.RemoteUserRemoval, error) {
 	key := local.GetOpaqueId()
 	users := model.AcceptedUsers[key]
-	if err := model.ContactOwners.Authorize(local, users); err != nil {
-		return nil, err
-	}
-	index, err := invite.ContactIndex(users, remote, true)
+	index, err := model.ContactOwners.SelectRemoval(local, remote, users, options)
 	if err != nil {
 		return nil, err
 	}
@@ -390,8 +392,9 @@ func (model *inviteModel) deleteRemoteUser(local, remote *userpb.UserId) (*invit
 		return &invite.RemoteUserRemoval{}, nil
 	}
 	stored := users[index].GetId()
+	ownerKey := invite.ContactOwnerKey(key, stored)
 	model.AcceptedUsers[key] = list.Remove(users, index)
-	delete(model.ContactOwners, invite.ContactOwnerKey(key, stored))
+	delete(model.ContactOwners, ownerKey)
 	if err := model.save(); err != nil {
 		return nil, err
 	}

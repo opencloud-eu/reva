@@ -54,6 +54,7 @@ type manager struct {
 }
 
 var (
+	_ invite.VerifiedContactRepository = (*manager)(nil)
 	_ invite.ExactContactRepository    = (*manager)(nil)
 	_ invite.ContactIdentityRepository = (*manager)(nil)
 )
@@ -143,7 +144,11 @@ func (m *manager) DeleteRemoteUser(ctx context.Context, local, remote *userpb.Us
 	return err
 }
 
-func (m *manager) DeleteRemoteUserWithReceipt(_ context.Context, local, remote *userpb.UserId) (*invite.RemoteUserRemoval, error) {
+func (m *manager) DeleteRemoteUserWithReceipt(ctx context.Context, local, remote *userpb.UserId) (*invite.RemoteUserRemoval, error) {
+	return m.DeleteVerifiedRemoteUser(ctx, local, remote, invite.ContactRemovalOptions{})
+}
+
+func (m *manager) DeleteVerifiedRemoteUser(_ context.Context, local, remote *userpb.UserId, options invite.ContactRemovalOptions) (*invite.RemoteUserRemoval, error) {
 	if err := invite.ValidateContact(local, remote); err != nil {
 		return nil, err
 	}
@@ -152,10 +157,7 @@ func (m *manager) DeleteRemoteUserWithReceipt(_ context.Context, local, remote *
 
 	key := local.GetOpaqueId()
 	users := m.acceptedUsers[key]
-	if err := m.contactOwners.Authorize(local, users); err != nil {
-		return nil, err
-	}
-	index, err := invite.ContactIndex(users, remote, true)
+	index, err := m.contactOwners.SelectRemoval(local, remote, users, options)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +165,8 @@ func (m *manager) DeleteRemoteUserWithReceipt(_ context.Context, local, remote *
 		return &invite.RemoteUserRemoval{}, nil
 	}
 	stored := users[index].GetId()
+	ownerKey := invite.ContactOwnerKey(key, stored)
 	m.acceptedUsers[key] = list.Remove(users, index)
-	delete(m.contactOwners, invite.ContactOwnerKey(key, stored))
+	delete(m.contactOwners, ownerKey)
 	return &invite.RemoteUserRemoval{Changed: true, Initiator: proto.CloneOf(local), RemoteUser: proto.CloneOf(stored)}, nil
 }
