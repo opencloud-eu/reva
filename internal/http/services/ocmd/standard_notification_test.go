@@ -228,7 +228,7 @@ func TestStandardNotifications(t *testing.T) {
 	require.Equal(t, result{501, 0, 2}, run(t, departure, key, false, publicURL))
 	require.Equal(t, result{201, 0, 2}, run(t, strings.Replace(body, "SHARE_CHANGE_PERMISSION", "FUTURE_EVENT", 1), key, false, publicURL))
 
-	federationNotice := func(event, address, payload string) string {
+	notice := func(event, address, payload string) string {
 		return `{"notificationType":"` + event + `","senderDomain":"` + sender + `",` + address + `,"notification":` + payload + `}`
 	}
 	const (
@@ -253,7 +253,51 @@ func TestStandardNotifications(t *testing.T) {
 		{"previous spelling without URL", "OCM_SERVER_REMOVED", federationAddress, federationPayload, result{400, 0, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, run(t, federationNotice(tc.event, tc.address, tc.payload), key, false, publicURL))
+			require.Equal(t, tc.want, run(t, notice(tc.event, tc.address, tc.payload), key, false, publicURL))
+		})
+	}
+
+	const (
+		requestScope = `"resourceType":"collection","shareType":"user","collectionId":"example-collection"`
+		declineScope = `"resourceType":"collection","collectionId":"example-collection"`
+	)
+	requestPayload := `{"collection":{"owner":"owner@receiver.example","shareWith":"a@directory@` + sender + `","permissions":["read","view"]},"message":"Please share"}`
+	declinePayload := `{"collection":{"shareWith":"owner@receiver.example"}}`
+	declineWithFile := `{"collection":{"shareWith":"owner@receiver.example"},"file":{"providerId":"remote-id"}}`
+	for _, tc := range []struct {
+		name, event, scope, payload string
+		want                        result
+	}{
+		{"valid collection request", "REQUEST_SHARE", requestScope, requestPayload, result{501, 0, 2}},
+		{"request without collection ID", "REQUEST_SHARE", `"resourceType":"collection","shareType":"user"`, requestPayload, result{400, 0, 0}},
+		{"request with nonstring collection ID", "REQUEST_SHARE", strings.Replace(requestScope, `"example-collection"`, "3", 1), requestPayload, result{400, 0, 0}},
+		{"request without share type", "REQUEST_SHARE", declineScope, requestPayload, result{400, 0, 0}},
+		{"request outside collection scope", "REQUEST_SHARE", strings.Replace(requestScope, `"resourceType":"collection"`, `"resourceType":"folder"`, 1), requestPayload, result{400, 0, 0}},
+		{"request with collection size", "REQUEST_SHARE", requestScope + `,"collectionSize":1`, requestPayload, result{400, 0, 0}},
+		{"request without collection", "REQUEST_SHARE", requestScope, `{}`, result{400, 0, 0}},
+		{"request without owner", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, `"owner":"owner@receiver.example",`, "", 1), result{400, 0, 0}},
+		{"request with malformed recipient", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, "a@directory@"+sender, "party", 1), result{400, 0, 0}},
+		{"request without permissions", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, `,"permissions":["read","view"]`, "", 1), result{400, 0, 0}},
+		{"request with empty permissions", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, `["read","view"]`, "[]", 1), result{501, 0, 2}},
+		{"request with null permissions", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, `["read","view"]`, "null", 1), result{400, 0, 0}},
+		{"request with nonarray permissions", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, `["read","view"]`, `"read"`, 1), result{400, 0, 0}},
+		{"request with unknown permission", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, `"view"`, `"unknown"`, 1), result{400, 0, 0}},
+		{"request with nonstring message", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, `"Please share"`, "3", 1), result{400, 0, 0}},
+		{"request owner must be local", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, "owner@receiver.example", "owner@receiver.example:8443", 1), result{400, 0, 2}},
+		{"request recipient must be at the verified sender", "REQUEST_SHARE", requestScope, strings.Replace(requestPayload, "a@directory@"+sender, "a@directory@other.example", 1), result{400, 0, 2}},
+		{"valid collection decline", "SHARE_DECLINED", declineScope, declinePayload, result{501, 0, 2}},
+		{"collection decline with known share ID stays inert", "SHARE_DECLINED", requestScope + `,"providerId":"remote-id"`, declineWithFile, result{501, 0, 2}},
+		{"collection decline without collection ID", "SHARE_DECLINED", `"resourceType":"collection"`, declineWithFile, result{400, 0, 0}},
+		{"collection decline without recipient stays inert", "SHARE_DECLINED", declineScope, `{"collection":{},"file":{"providerId":"remote-id"}}`, result{400, 0, 0}},
+		{"collection decline recipient must be local", "SHARE_DECLINED", declineScope, strings.Replace(declinePayload, "owner@receiver.example", "owner@other.example", 1), result{400, 0, 2}},
+		{"ordinary share decline", "SHARE_DECLINED", `"resourceType":"folder","shareType":"user"`, `{"file":{"providerId":"remote-id"}}`, result{501, 0, 2}},
+		{"future event scalar extension", "FUTURE_EXAMPLE", `"resourceType":"folder","shareType":"user"`, `{"count":3}`, result{201, 0, 2}},
+		{"future event does not require the collection payload", "FUTURE_EXAMPLE", `"resourceType":"collection"`, `{"count":3}`, result{201, 0, 2}},
+		{"future event still needs an object envelope payload", "FUTURE_EXAMPLE", `"resourceType":"folder"`, "3", result{400, 0, 0}},
+		{"future event validates optional envelope field types", "FUTURE_EXAMPLE", `"resourceType":"folder","collectionId":3`, `{"count":3}`, result{400, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, run(t, notice(tc.event, tc.scope, tc.payload), key, false, publicURL))
 		})
 	}
 
