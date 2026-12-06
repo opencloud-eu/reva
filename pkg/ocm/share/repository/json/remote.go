@@ -5,11 +5,9 @@ package json
 
 import (
 	"context"
-	"time"
 
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
-	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/providerdomain"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/share"
 )
@@ -40,9 +38,12 @@ func (m *mgr) UpdateReceivedShareByRemote(ctx context.Context, ref share.RemoteS
 	if err != nil || protocols == nil {
 		return err
 	}
+	mtime, err := nextShareMtime(received.GetMtime())
+	if err != nil {
+		return err
+	}
 	received.Protocols = protocols
-	now := time.Now()
-	received.Mtime = &typespb.Timestamp{Seconds: uint64(now.Unix()), Nanos: uint32(now.Nanosecond())}
+	received.Mtime = mtime
 	return m.save()
 }
 

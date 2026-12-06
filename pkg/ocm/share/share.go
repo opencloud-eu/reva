@@ -62,6 +62,16 @@ type Repository interface {
 	UpdateReceivedShare(ctx context.Context, user *userpb.User, share *ocm.ReceivedShare, fieldMask *field_mask.FieldMask) (*ocm.ReceivedShare, error)
 }
 
+// ExplicitDeclineKey carries recipient intent through the authenticated CS3 update
+// used by the OCS decline action.
+const ExplicitDeclineKey = "ocm-explicit-decline"
+
+// ReceivedVersionedRepository returns the persisted versions of an update to an
+// exact recipient share. A failed or unconfirmed save must return an error.
+type ReceivedVersionedRepository interface {
+	UpdateReceivedShareWithPrevious(context.Context, *userpb.User, *ocm.ReceivedShare, *field_mask.FieldMask) (before, written *ocm.ReceivedShare, err error)
+}
+
 // VersionedRepository supports conditional rollback of an outgoing share update.
 type VersionedRepository interface {
 	UpdateShareWithPrevious(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, fields ...*ocm.UpdateOCMShareRequest_UpdateField) (previous, written *ocm.Share, err error)
