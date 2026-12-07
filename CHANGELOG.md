@@ -14,6 +14,7 @@
 
 ### 🐛 Bug Fixes
 
+- fix(appauth): cache token IDs instead of password objects [[#1124](https://github.com/opencloud-eu/reva/pull/1124)]
 - fix(posix): only stop the inotifywait processes of crashed posix watchers [[#1108](https://github.com/opencloud-eu/reva/pull/1108)]
 - fix(ocm): name the executant in the ocm core share delete event [[#1075](https://github.com/opencloud-eu/reva/pull/1075)]
 - fix(revisions): let "auto" thin out by the days of the local time zone [[#1097](https://github.com/opencloud-eu/reva/pull/1097)]
