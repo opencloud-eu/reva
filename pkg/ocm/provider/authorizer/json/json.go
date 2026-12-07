@@ -24,7 +24,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -108,95 +107,150 @@ func normalizeDomain(d string) (string, error) {
 	return u.Host, nil
 }
 
+// splitHostPort splits an optional port off a normalized domain.
+func splitHostPort(domain string) (host, port string) {
+	if h, p, err := net.SplitHostPort(domain); err == nil {
+		return h, p
+	}
+	return domain, ""
+}
+
+// matchWildcard reports whether pattern is a wildcard domain like
+// "*.example.org" that covers host. The wildcard stands for exactly one
+// label: "*.example.org" covers "cloud.example.org", but neither
+// "example.org" nor "a.cloud.example.org". It must be followed by at least
+// two labels, so "*.org" covers nothing. Only a leading "*." is a wildcard,
+// any other "*" is compared as it is.
+func matchWildcard(pattern, host string) bool {
+	suffix, ok := strings.CutPrefix(pattern, "*.")
+	if !ok || !strings.Contains(suffix, ".") {
+		return false
+	}
+	label, rest, ok := strings.Cut(host, ".")
+	return ok && label != "" && rest == suffix
+}
+
+// matchDomain reports whether the configured domain of a provider matches
+// domain, and whether it did so as a wildcard. Domains are compared without
+// regard to case. A configured port must match, a configured domain without a
+// port matches the host on any port. With portOptional a domain without a port
+// also matches a configured domain with one, e.g. "server" matches
+// "server:9200": a lookup may leave out the port, a peer that presents itself
+// without the configured port may not.
+func matchDomain(configured, domain string, portOptional bool) (matched, wildcard bool) {
+	configuredHost, configuredPort := splitHostPort(strings.ToLower(configured))
+	host, port := splitHostPort(strings.ToLower(domain))
+	switch {
+	case configuredPort == port:
+	case configuredPort == "":
+	case port == "" && portOptional:
+	default:
+		return false, false
+	}
+	if configuredHost == host {
+		return true, false
+	}
+	if matchWildcard(configuredHost, host) {
+		return true, true
+	}
+	return false, false
+}
+
+// findProvider returns the provider configured for the normalized domain, or
+// nil, see matchDomain for portOptional. An exact match wins over a wildcard,
+// wherever it is in the list. For a wildcard the hosts and paths of the
+// services are rewritten to the domain.
+func (a *authorizer) findProvider(normalizedDomain string, portOptional bool) *ocmprovider.ProviderInfo {
+	var wildcardMatch *ocmprovider.ProviderInfo
+	for _, p := range a.providers {
+		matched, wildcard := matchDomain(p.Domain, normalizedDomain, portOptional)
+		switch {
+		case !matched:
+		case !wildcard:
+			return p
+		case wildcardMatch == nil:
+			wildcardMatch = p
+		}
+	}
+	if wildcardMatch == nil {
+		return nil
+	}
+	return resolveWildcard(wildcardMatch, normalizedDomain)
+}
+
+// resolveWildcard returns a copy of the wildcard provider p with the wildcard
+// host replaced by the host of the normalized domain, keeping the ports of the
+// configured services.
+func resolveWildcard(p *ocmprovider.ProviderInfo, normalizedDomain string) *ocmprovider.ProviderInfo {
+	pattern, _ := splitHostPort(p.Domain)
+	host, _ := splitHostPort(normalizedDomain)
+	services := make([]*ocmprovider.Service, 0, len(p.Services))
+	for _, s := range p.Services {
+		services = append(services, &ocmprovider.Service{
+			Host: strings.ReplaceAll(s.Host, pattern, host),
+			Endpoint: &ocmprovider.ServiceEndpoint{
+				Type:        s.Endpoint.Type,
+				Name:        s.Endpoint.Name,
+				Path:        strings.ReplaceAll(s.Endpoint.Path, pattern, host),
+				IsMonitored: s.Endpoint.IsMonitored,
+				Properties:  s.Endpoint.Properties,
+			},
+			ApiVersion:          s.ApiVersion,
+			AdditionalEndpoints: s.AdditionalEndpoints,
+		})
+	}
+	return &ocmprovider.ProviderInfo{
+		Name:         p.Name,
+		FullName:     p.FullName,
+		Description:  p.Description,
+		Organization: p.Organization,
+		Domain:       normalizedDomain,
+		Homepage:     p.Homepage,
+		Email:        p.Email,
+		Services:     services,
+		Properties:   p.Properties,
+	}
+}
+
 func (a *authorizer) GetInfoByDomain(_ context.Context, domain string) (*ocmprovider.ProviderInfo, error) {
 	normalizedDomain, err := normalizeDomain(domain)
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range a.providers {
-		// we can exit early if this an exact match
-		if strings.Contains(p.Domain, normalizedDomain) {
-			return p, nil
-		}
-
-		// check if the domain matches a regex
-		if ok, err := regexp.MatchString(p.Domain, normalizedDomain); ok && err == nil {
-			// overwrite wildcards with the actual domain
-			var services []*ocmprovider.Service
-			for _, s := range p.Services {
-				services = append(services, &ocmprovider.Service{
-					Host: strings.ReplaceAll(s.Host, p.Domain, normalizedDomain),
-					Endpoint: &ocmprovider.ServiceEndpoint{
-						Type:        s.Endpoint.Type,
-						Name:        s.Endpoint.Name,
-						Path:        strings.ReplaceAll(s.Endpoint.Path, p.Domain, normalizedDomain),
-						IsMonitored: s.Endpoint.IsMonitored,
-						Properties:  s.Endpoint.Properties,
-					},
-					ApiVersion:          s.ApiVersion,
-					AdditionalEndpoints: s.AdditionalEndpoints,
-				})
-			}
-			return &ocmprovider.ProviderInfo{
-				Name:         p.Name,
-				FullName:     p.FullName,
-				Description:  p.Description,
-				Organization: p.Organization,
-				Domain:       normalizedDomain,
-				Homepage:     p.Homepage,
-				Email:        p.Email,
-				Services:     services,
-				Properties:   p.Properties,
-			}, nil
-		}
+	if p := a.findProvider(normalizedDomain, true); p != nil {
+		return p, nil
 	}
 	return nil, errtypes.NotFound(domain)
 }
 
 func (a *authorizer) IsProviderAllowed(ctx context.Context, pi *ocmprovider.ProviderInfo) error {
 	log := appctx.GetLogger(ctx)
-	var err error
 	normalizedDomain, err := normalizeDomain(pi.Domain)
 	if err != nil {
 		return err
 	}
-	var providerAuthorized bool
+	var p *ocmprovider.ProviderInfo
 	if normalizedDomain != "" {
-		for _, p := range a.providers {
-			if ok, err := regexp.MatchString(p.Domain, normalizedDomain); ok && err == nil {
-				providerAuthorized = true
-				break
-			}
+		if p = a.findProvider(normalizedDomain, false); p == nil {
+			return errtypes.NotFound(pi.GetDomain())
 		}
-	} else {
-		providerAuthorized = true
 	}
 
 	switch {
-	case !providerAuthorized:
-		return errtypes.NotFound(pi.GetDomain())
 	case !a.conf.VerifyRequestHostname:
 		return nil
 	case len(pi.Services) == 0:
 		return ErrNoIP
-	}
-
-	var ocmHost string
-	for _, p := range a.providers {
-		log.Debug().Msgf("Comparing '%s' to '%s'", p.Domain, normalizedDomain)
-		if p.Domain == normalizedDomain {
-			ocmHost, err = a.getOCMHost(p)
-			if err != nil {
-				return err
-			}
-			break
-		}
-	}
-	if ocmHost == "" {
+	case p == nil:
 		return errtypes.InternalError("json: ocm host not specified for mesh provider")
 	}
 
-	providerAuthorized = false
+	log.Debug().Str("domain", normalizedDomain).Str("provider", p.Domain).Msg("verifying the request hostname of the ocm provider")
+	ocmHost, err := a.getOCMHost(p)
+	if err != nil {
+		return err
+	}
+
 	var ipList []string
 	if hostIPs, ok := a.providerIPs.Load(ocmHost); ok {
 		ipList = hostIPs.([]string)
@@ -217,15 +271,10 @@ func (a *authorizer) IsProviderAllowed(ctx context.Context, pi *ocmprovider.Prov
 
 	for _, ip := range ipList {
 		if ip == pi.Services[0].Host {
-			providerAuthorized = true
-			break
+			return nil
 		}
 	}
-	if !providerAuthorized {
-		return errtypes.NotFound("OCM Host")
-	}
-
-	return nil
+	return errtypes.NotFound("OCM Host")
 }
 
 func (a *authorizer) ListAllProviders(ctx context.Context) ([]*ocmprovider.ProviderInfo, error) {

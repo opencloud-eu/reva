@@ -25,5 +25,61 @@
         }
       }
     ]
+  },
+  {
+    "domain": "sub.server.prv",
+    "services": [
+      {
+        "endpoint": {
+          "type": {
+            "name": "OCM"
+          },
+          "path": "https://sub.server.prv:443/ocm/"
+        },
+        "host": "sub.server.prv:443"
+      }
+    ]
+  },
+  {
+    "domain": "*.wild.server.prv",
+    "services": [
+      {
+        "endpoint": {
+          "type": {
+            "name": "OCM"
+          },
+          "path": "https://*.wild.server.prv:443/ocm/"
+        },
+        "host": "*.wild.server.prv:443"
+      }
+    ]
+  },
+  {
+    "domain": "exact.wild.server.prv",
+    "services": [
+      {
+        "endpoint": {
+          "type": {
+            "name": "OCM"
+          },
+          "path": "https://exact.wild.server.prv:8443/ocm/"
+        },
+        "host": "exact.wild.server.prv:8443"
+      }
+    ]
+  },
+  {
+    "domain": "*.org",
+    "services": [
+      {
+        "endpoint": {
+          "type": {
+            "name": "OCM"
+          },
+          "path": "https://*.org:443/ocm/"
+        },
+        "host": "*.org:443"
+      }
+    ]
   }
 ]
