@@ -126,6 +126,13 @@ type Tree struct {
 	// deletes old revisions after a change on disk created a new one, disabled without a strategy
 	revisionsCleanup *revisioncleanup.Service
 
+	// called by createDirNode between creating a folder and setting its id, for tests only
+	dirCreated func(path string)
+	// called by createDirNode after it released the names in the parent, for tests only
+	namesReleased func(path string)
+	// called by assimilate between claiming the id of a new item and caching it, for tests only
+	idClaimed func(path string)
+
 	es  events.Stream
 	log *zerolog.Logger
 }
@@ -694,7 +701,9 @@ func (t *Tree) listFolder(ctx context.Context, n *node.Node, forUser bool) ([]*n
 					// we don't know about this node yet, assimilate it on the fly
 					t.log.Info().Err(err).Str("path", path).Msg("encountered an item unknown to the storage while listing the directory, assimilating it")
 					err = t.assimilateFunc(scanItem{Path: path})
-					if err != nil {
+					// a request that creates a folder writes its id before it caches it, an assimilation in
+					// between finds the id and waits for the request's node lock, then skips the known item
+					if err != nil && !errors.Is(err, _errSkipAlreadyKnown) {
 						t.log.Error().Err(err).Str("path", path).Msg("failed to assimilate node")
 						continue
 					}
@@ -782,6 +791,10 @@ func (t *Tree) Delete(ctx context.Context, n *node.Node) error {
 
 	// Remove metadata mlock file if it exists
 	_ = os.Remove(t.lookup.MetadataBackend().LockfilePath(n))
+	// and the lock file of the names in a folder
+	if nl, ok := t.lookup.MetadataBackend().(metadata.NamesLocker); ok {
+		_ = os.Remove(nl.NamesLockfilePath(n))
+	}
 
 	err := t.trashbin.MoveToTrash(ctx, n, path)
 	if err != nil {
@@ -996,7 +1009,15 @@ func releaseNewNodeLock(ctx context.Context, n *node.Node, unlock metadata.Unloc
 	}
 }
 
-// TODO check if node exists?
+// lockNames locks the names in the folder parentID, see metadata.NamesLocker
+func (t *Tree) lockNames(spaceID, parentID string) (metadata.UnlockFunc, error) {
+	nl, ok := t.lookup.MetadataBackend().(metadata.NamesLocker)
+	if !ok {
+		return nil, fmt.Errorf("posixfs: the %s metadata backend cannot lock the names in a folder", t.lookup.MetadataBackend().Name())
+	}
+	return nl.LockNames(&assimilationNode{spaceID: spaceID, nodeId: parentID})
+}
+
 func (t *Tree) createDirNode(ctx context.Context, n *node.Node) (err error) {
 	if t.Ignorer.IsIgnored(filepath.Join(n.ParentPath(), n.Name)) {
 		return errtypes.PermissionDenied(n.ID)
@@ -1013,6 +1034,17 @@ func (t *Tree) createDirNode(ctx context.Context, n *node.Node) (err error) {
 	}
 	path := filepath.Join(parentPath, n.Name)
 
+	// A folder cannot be created with its id already set, so the watcher can find it without one. Lock the
+	// names in the parent before the folder exists and hold the lock until the id is written: the assimilation
+	// of a new item takes the same lock before it looks at the item again and gives it an id of its own. The
+	// names lock comes before the node lock, like in the assimilation.
+	unlockNames, err := t.lockNames(n.SpaceID, n.ParentID)
+	if err != nil {
+		return err
+	}
+	releaseNames := releaseOnce(unlockNames)
+	defer releaseNames()
+
 	// lock the meta file
 	unlock, err := t.lookup.MetadataBackend().Lock(n)
 	if err != nil {
@@ -1022,28 +1054,69 @@ func (t *Tree) createDirNode(ctx context.Context, n *node.Node) (err error) {
 		_ = unlock()
 	}()
 
-	if err := os.MkdirAll(path, 0700); err != nil {
+	if err := os.MkdirAll(parentPath, 0700); err != nil {
 		return errors.Wrap(err, "posixfs: error creating node")
+	}
+	// Mkdir, not MkdirAll: a folder that already has the name is not ours
+	if err := os.Mkdir(path, 0700); err != nil {
+		if os.IsExist(err) {
+			return errtypes.AlreadyExists(n.Name)
+		}
+		return errors.Wrap(err, "posixfs: error creating node")
+	}
+
+	if t.dirCreated != nil {
+		t.dirCreated(path)
+	}
+
+	// Write mtime from filesystem to metadata to preven re-assimilation
+	d, err := os.Open(path)
+	if err != nil {
+		// without its inode we cannot tell whether the folder at path is still the one we created, so we
+		// leave it: it has no id, and the watcher assimilates it
+		return err
+	}
+	defer func() {
+		_ = d.Close()
+	}()
+	created, err := d.Stat()
+	if err != nil {
+		return err
+	}
+
+	// From here a failure rolls the folder back, before we release the locks
+	rollback := true
+	defer func() {
+		if err != nil && rollback {
+			t.rollbackDirNode(ctx, n, d, path, created)
+		}
+	}()
+
+	// Write the id before anything else. Both this and the assimilation set the id with XATTR_CREATE, so
+	// should anything give the folder an id without taking the names lock, whoever is first owns the folder
+	// and it never gets two ids. Then the folder is known under the other id and is not ours to remove: the
+	// name is taken, like for new files in InitNewNode.
+	if err = xattr.FSetWithFlags(d, prefixes.IDAttr, []byte(n.ID), xattr.XATTR_CREATE); err != nil {
+		if errors.Is(err, syscall.EEXIST) {
+			rollback = false
+			return errtypes.AlreadyExists(n.Name)
+		}
+		return errors.Wrap(err, "posixfs: could not set the id of the new node")
+	}
+
+	// the folder has our id, from here on the assimilation waits for our node lock. Release the names before
+	// caching the id, which is a round trip to the id cache's store, so that it doesn't hold up other new items
+	// in the parent.
+	releaseNames()
+	if t.namesReleased != nil {
+		t.namesReleased(path)
 	}
 
 	if err := idcache.Set(ctx, n.SpaceID, n.ID, path); err != nil {
 		t.log.Error().Err(err).Str("spaceID", n.SpaceID).Str("id", n.ID).Str("path", path).Msg("could not cache id")
 	}
 
-	// Write mtime from filesystem to metadata to preven re-assimilation
-	d, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = d.Close()
-	}()
-
-	fi, err := d.Stat()
-	if err != nil {
-		return err
-	}
-	mtime := fi.ModTime()
+	mtime := created.ModTime()
 
 	attributes := n.NodeMetadata(ctx)
 	attributes[prefixes.MTimeAttr] = []byte(mtime.UTC().Format(time.RFC3339Nano))
@@ -1054,5 +1127,52 @@ func (t *Tree) createDirNode(ctx context.Context, n *node.Node) (err error) {
 	if t.options.TreeTimeAccounting || t.options.TreeSizeAccounting {
 		attributes[prefixes.PropagationAttr] = []byte("1") // mark the node for propagation
 	}
-	return n.SetXattrsWithContext(ctx, attributes)
+	err = n.SetXattrsWithContext(ctx, attributes)
+	return err
+}
+
+// rollbackDirNode undoes a createDirNode that failed after it created the folder d at path, whose inode is
+// created. It removes the folder if it is still at path and empty: a client may have renamed it and put another
+// one in its place, or put something into it, through the posix mount, and that is not ours to delete. If our
+// folder stays, it loses the attributes we wrote, so the watcher assimilates it with an id of its own. The
+// caller holds the node lock of n.
+func (t *Tree) rollbackDirNode(ctx context.Context, n *node.Node, d *os.File, path string, created os.FileInfo) {
+	log := t.log.With().Str("spaceID", n.SpaceID).Str("id", n.ID).Str("path", path).Logger()
+
+	fi, err := os.Lstat(path)
+	if err == nil && !os.SameFile(created, fi) {
+		err = errors.New("the folder at the path is not the one we created")
+	}
+	if err == nil {
+		err = os.Remove(path)
+	}
+	if err != nil {
+		log.Debug().Err(err).Msg("leaving the folder of a failed create to the watcher")
+		// through d, which is our folder wherever it is now
+		if id, idErr := xattr.FGet(d, prefixes.IDAttr); idErr == nil && string(id) == n.ID {
+			removeOcAttributes(d, log)
+		}
+	}
+	if dErr := t.lookup.IDCache.Delete(ctx, n.SpaceID, n.ID); dErr != nil {
+		log.Error().Err(dErr).Msg("could not remove a failed create from the id cache")
+	}
+}
+
+// removeOcAttributes removes all our attributes from f, the id last, so that nothing finds the id without the rest
+func removeOcAttributes(f *os.File, log zerolog.Logger) {
+	names, err := xattr.FList(f)
+	if err != nil {
+		log.Error().Err(err).Msg("could not list the attributes of a failed create")
+		return
+	}
+	for _, name := range names {
+		if strings.HasPrefix(name, prefixes.OcPrefix) && name != prefixes.IDAttr {
+			if err := xattr.FRemove(f, name); err != nil && !metadata.IsAttrUnset(err) {
+				log.Error().Err(err).Str("attribute", name).Msg("could not remove an attribute of a failed create")
+			}
+		}
+	}
+	if err := xattr.FRemove(f, prefixes.IDAttr); err != nil && !metadata.IsAttrUnset(err) {
+		log.Error().Err(err).Msg("could not remove the id of a failed create")
+	}
 }
