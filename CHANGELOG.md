@@ -1,6 +1,6 @@
 # Changelog
 
-## [3.1.0](https://github.com/opencloud-eu/reva/releases/tag/v3.1.0) - 2026-12-04
+## [3.1.0](https://github.com/opencloud-eu/reva/releases/tag/v3.1.0) - 2026-12-07
 
 ### ❤️ Thanks to all contributors! ❤️
 
@@ -14,6 +14,7 @@
 
 ### 🐛 Bug Fixes
 
+- fix(posix): only stop the inotifywait processes of crashed posix watchers [[#1108](https://github.com/opencloud-eu/reva/pull/1108)]
 - fix(ocm): name the executant in the ocm core share delete event [[#1075](https://github.com/opencloud-eu/reva/pull/1075)]
 - fix(revisions): let "auto" thin out by the days of the local time zone [[#1097](https://github.com/opencloud-eu/reva/pull/1097)]
 - fix(sciencemesh): use a gateway selector in the shares handler [[#1100](https://github.com/opencloud-eu/reva/pull/1100)]
