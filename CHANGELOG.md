@@ -1,12 +1,14 @@
 # Changelog
 
-## [2.46.11](https://github.com/opencloud-eu/reva/releases/tag/v2.46.11) - 2026-12-04
+## [2.46.11](https://github.com/opencloud-eu/reva/releases/tag/v2.46.11) - 2026-12-07
 
 ### ❤️ Thanks to all contributors! ❤️
 
-@v-scharf
+@rhafer, @v-scharf
 
+### 🐛 Bug Fixes
 
+- [stable-2.46] Fix app-token caching [[#1115](https://github.com/opencloud-eu/reva/pull/1115)]
 
 ## [2.46.10](https://github.com/opencloud-eu/reva/releases/tag/v2.46.10) - 2026-11-17
 
