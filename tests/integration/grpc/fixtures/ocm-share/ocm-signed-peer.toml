@@ -1,0 +1,142 @@
+[log]
+mode = "json"
+
+[shared]
+gatewaysvc = "{{grpc_address}}"
+jwt_secret = "{{id}}"
+
+[grpc]
+address = "{{grpc_address}}"
+
+[grpc.services.gateway]
+authregistrysvc = "{{grpc_address}}"
+userprovidersvc = "{{grpc_address}}"
+ocminvitemanagersvc = "{{grpc_address}}"
+ocmproviderauthorizersvc = "{{grpc_address}}"
+ocmshareprovidersvc = "{{grpc_address}}"
+ocmcoresvc = "{{grpc_address}}"
+storageregistrysvc = "{{grpc_address}}"
+permissionssvc = "{{grpc_address}}"
+datagateway = "https://{{grpc_address+1}}/datagateway"
+
+[grpc.services.permissions]
+driver = "demo"
+
+[grpc.services.storageregistry]
+driver = "spaces"
+
+[grpc.services.storageregistry.drivers.spaces]
+home_template = "/users/{{.Id.OpaqueId}}"
+
+[grpc.services.storageregistry.drivers.spaces.providers."{{grpc_address}}".spaces]
+personal = { mount_point = "/users", path_template = "/users/{{.Space.Owner.Id.OpaqueId}}" }
+
+[grpc.services.storageregistry.drivers.spaces.providers."{{public_address}}".spaces]
+mountpoint = { mount_point = "/public", path_template = "/public/{{.Space.Root.OpaqueId}}" }
+grant = { mount_point = "." }
+
+[grpc.services.storageprovider]
+driver = "decomposed"
+mount_path = "/home"
+mount_id = "{{id}}"
+data_server_url = "https://{{grpc_address+1}}/data"
+
+[grpc.services.storageprovider.drivers.decomposed]
+root = "{{root}}/storage"
+treetime_accounting = true
+treesize_accounting = true
+permissionssvc = "{{grpc_address}}"
+
+[grpc.services.storageprovider.drivers.decomposed.filemetadatacache]
+cache_store = "noop"
+
+[grpc.services.authregistry]
+driver = "static"
+
+[grpc.services.authregistry.drivers.static.rules]
+ocmshares = "{{grpc_address}}"
+machine = "{{machine_address}}"
+
+[grpc.services.authprovider]
+auth_manager = "ocmshares"
+
+[grpc.services.authprovider.auth_managers.ocmshares]
+gatewaysvc = "{{grpc_address}}"
+
+[grpc.services.userprovider]
+driver = "json"
+
+[grpc.services.userprovider.drivers.json]
+users = "fixtures/ocm-share/ocm-users.demo.json"
+
+[grpc.services.ocminvitemanager]
+driver = "json"
+provider_domain = "{{grpc_address+1}}"
+signing_key = "{{ocm.key}}"
+
+[grpc.services.ocminvitemanager.drivers.json]
+file = "{{invites.json}}"
+
+[grpc.services.ocmproviderauthorizer]
+driver = "json"
+
+[grpc.services.ocmproviderauthorizer.drivers.json]
+providers = "{{file_providers}}"
+
+[grpc.services.ocmshareprovider]
+driver = "json"
+provider_domain = "{{grpc_address+1}}"
+webdav_endpoint = "https://{{public_http_address}}"
+signing_key = "{{ocm.key}}"
+
+[grpc.services.ocmshareprovider.http_sig_private_peers]
+"{{signed-a+1_address}}" = ["127.0.0.1:{{signed-a+1_port}}", "[::1]:{{signed-a+1_port}}"]
+"{{signed-b+1_address}}" = ["127.0.0.1:{{signed-b+1_port}}", "[::1]:{{signed-b+1_port}}"]
+
+[grpc.services.ocmshareprovider.drivers.json]
+file = "{{shares.json}}"
+
+[grpc.services.ocmcore]
+driver = "json"
+
+[grpc.services.ocmcore.drivers.json]
+file = "{{shares.json}}"
+
+[http]
+address = "{{grpc_address+1}}"
+certfile = "{{tls.crt}}"
+keyfile = "{{tls.key}}"
+
+[http.middlewares.providerauthorizer]
+driver = "json"
+
+[http.middlewares.providerauthorizer.drivers.json]
+providers = "{{file_providers}}"
+
+[http.services.ocmd]
+endpoint = "https://{{grpc_address+1}}"
+http_sig = true
+http_sig_mode = "strict"
+
+[http.services.ocmd.http_sig_private_peers]
+"{{signed-a+1_address}}" = ["127.0.0.1:{{signed-a+1_port}}", "[::1]:{{signed-a+1_port}}"]
+"{{signed-b+1_address}}" = ["127.0.0.1:{{signed-b+1_port}}", "[::1]:{{signed-b+1_port}}"]
+
+[http.services.wellknown.ocmprovider]
+endpoint = "https://{{grpc_address+1}}"
+signing_key = "{{ocm.key}}"
+http_sig_mode = "strict"
+
+[http.services.datagateway]
+
+[http.services.dataprovider]
+driver = "decomposed"
+
+[http.services.dataprovider.drivers.decomposed]
+root = "{{root}}/storage"
+treetime_accounting = true
+treesize_accounting = true
+permissionssvc = "{{grpc_address}}"
+
+[http.services.dataprovider.drivers.decomposed.filemetadatacache]
+cache_store = "noop"
