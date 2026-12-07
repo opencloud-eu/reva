@@ -325,7 +325,7 @@ func (b MessagePackBackend) Lock(n MetadataNode) (UnlockFunc, error) {
 	}
 
 	metaLockPath := b.LockfilePath(n)
-	mlock, err := lockFile(n, metaLockPath, os.O_RDWR|os.O_CREATE, b.metrics)
+	mlock, err := lockFile(metaLockPath, os.O_RDWR|os.O_CREATE, b.metrics.locks(n, nodeLock))
 	if err != nil {
 		return nil, err
 	}

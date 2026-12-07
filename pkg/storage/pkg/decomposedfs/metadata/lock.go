@@ -8,22 +8,33 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rogpeppe/go-internal/lockedfile"
+	"github.com/rs/zerolog/log"
 )
 
-// lockFile opens and locks the lock file of a node like lockedfile.OpenFile, recording in the metrics how long
-// it waits for the lock and, once the returned lock is closed, how long the lock has been held
-func lockFile(n MetadataNode, path string, flag int, m *backendMetrics) (*heldLock, error) {
-	lm := m.locks(n)
+// lockWaitWarning is how long lockFile waits for a lock before it logs a warning with the path of the lock
+// file. Locks have no timeout: flock blocks until the lock is free, so the warning is what tells which lock
+// a request or the watcher hangs on. Once the lock is taken after such a warning, the total wait is logged.
+var lockWaitWarning = 10 * time.Second
 
-	m.locksWaiting.Inc()
+// lockFile opens and locks the lock file of a node like lockedfile.OpenFile, recording in lm how long it waits
+// for the lock and, once the returned lock is closed, how long the lock has been held
+func lockFile(path string, flag int, lm lockMetrics) (*heldLock, error) {
+	lm.waiting.Inc()
 	start := time.Now()
+	warning := time.AfterFunc(lockWaitWarning, func() {
+		log.Warn().Str("path", path).Dur("waiting", time.Since(start)).Msg("still waiting for a lock")
+	})
 	f, err := lockedfile.OpenFile(path, flag, 0600)
-	m.locksWaiting.Dec()
+	warned := !warning.Stop()
+	lm.waiting.Dec()
 	if err != nil {
 		return nil, err
 	}
 	locked := time.Now()
 	lm.wait.Observe(locked.Sub(start).Seconds())
+	if warned {
+		log.Warn().Str("path", path).Dur("waited", locked.Sub(start)).Msg("got a lock after a long wait")
+	}
 	return &heldLock{f: f, held: lm.held, since: locked}, nil
 }
 

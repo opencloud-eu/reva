@@ -4,12 +4,17 @@
 package metadata_test
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path"
+	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 
 	"github.com/opencloud-eu/reva/v3/pkg/storage/cache"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
@@ -157,4 +162,126 @@ var _ = Describe("Metrics", func() {
 			})
 		})
 	}
+
+	Describe("the names lock of the hybrid backend", func() {
+		var (
+			tmpdir  string
+			backend metadata.HybridBackend
+			folder  *testNode
+		)
+
+		metric := func(name string, labels ...string) float64 {
+			v, err := helpers.MetricValue(name, append([]string{"backend", "hybrid"}, labels...)...)
+			Expect(err).ToNot(HaveOccurred())
+			return v
+		}
+
+		BeforeEach(func() {
+			var err error
+			tmpdir, err = os.MkdirTemp(os.TempDir(), "NamesLockTest-")
+			Expect(err).ToNot(HaveOccurred())
+			backend = metadata.NewHybridBackend(1024, func(n metadata.MetadataNode) string {
+				return path.Join(tmpdir, ".meta")
+			}, cache.Config{Database: tmpdir})
+			folder = &testNode{spaceID: "123", id: "456", path: path.Join(tmpdir, "folder")}
+			Expect(os.Mkdir(folder.InternalPath(), 0700)).To(Succeed())
+		})
+
+		AfterEach(func() {
+			Expect(os.RemoveAll(tmpdir)).To(Succeed())
+		})
+
+		It("is a lock file of its own, which doesn't wait for the node lock", func() {
+			unlock, err := backend.Lock(folder)
+			Expect(err).ToNot(HaveOccurred())
+			defer func() { _ = unlock() }()
+
+			unlockNames, err := backend.LockNames(folder)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(unlockNames()).To(Succeed())
+			Expect(backend.NamesLockfilePath(folder)).ToNot(Equal(backend.LockfilePath(folder)))
+			Expect(backend.NamesLockfilePath(folder)).To(BeAnExistingFile())
+		})
+
+		It("excludes another holder of the names lock and records it in the names lock metrics", func() {
+			waits := metric("reva_metadata_names_lock_wait_seconds", "space_root", "false")
+			nodeWaits := metric("reva_metadata_lock_wait_seconds", "space_root", "false")
+
+			unlock, err := backend.LockNames(folder)
+			Expect(err).ToNot(HaveOccurred())
+
+			locked := make(chan struct{})
+			go func() {
+				defer GinkgoRecover()
+				unlock, err := backend.LockNames(&testNode{spaceID: folder.spaceID, id: folder.id, path: folder.path})
+				Expect(err).ToNot(HaveOccurred())
+				close(locked)
+				Expect(unlock()).To(Succeed())
+			}()
+
+			Eventually(func() float64 { return metric("reva_metadata_names_lock_waiting") }).Should(BeNumerically(">=", 1))
+			Consistently(locked, "100ms").ShouldNot(BeClosed())
+			Expect(unlock()).To(Succeed())
+			Eventually(locked).Should(BeClosed())
+
+			Expect(metric("reva_metadata_names_lock_wait_seconds", "space_root", "false")).To(Equal(waits + 2))
+			Expect(metric("reva_metadata_lock_wait_seconds", "space_root", "false")).To(Equal(nodeWaits))
+		})
+	})
+
+	Describe("a long wait for a lock", func() {
+		It("is logged with the path of the lock file", func() {
+			var (
+				mu  sync.Mutex
+				buf bytes.Buffer
+			)
+			logger := log.Logger
+			log.Logger = zerolog.New(&lockedWriter{mu: &mu, w: &buf})
+			restore := metadata.SetLockWaitWarningForTest(50 * time.Millisecond)
+			DeferCleanup(func() {
+				log.Logger = logger
+				restore()
+			})
+			logged := func() string {
+				mu.Lock()
+				defer mu.Unlock()
+				return buf.String()
+			}
+
+			tmpdir, err := os.MkdirTemp(os.TempDir(), "LockWaitTest-")
+			Expect(err).ToNot(HaveOccurred())
+			DeferCleanup(func() { _ = os.RemoveAll(tmpdir) })
+			backend := metadata.NewMessagePackBackend(cache.Config{Database: tmpdir})
+			n := &testNode{spaceID: "123", id: "456", path: path.Join(tmpdir, "file")}
+			Expect(os.WriteFile(n.InternalPath(), nil, 0600)).To(Succeed())
+
+			unlock, err := backend.Lock(n)
+			Expect(err).ToNot(HaveOccurred())
+			locked := make(chan struct{})
+			go func() {
+				defer GinkgoRecover()
+				unlock, err := backend.Lock(&testNode{spaceID: n.spaceID, id: n.id, path: n.path})
+				Expect(err).ToNot(HaveOccurred())
+				close(locked)
+				Expect(unlock()).To(Succeed())
+			}()
+
+			Eventually(logged).Should(And(ContainSubstring("still waiting for a lock"), ContainSubstring(backend.LockfilePath(n))))
+			Expect(unlock()).To(Succeed())
+			Eventually(locked).Should(BeClosed())
+			Eventually(logged).Should(ContainSubstring("got a lock after a long wait"))
+		})
+	})
 })
+
+// lockedWriter guards w with mu, the test reads what the logger writes from another goroutine
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
