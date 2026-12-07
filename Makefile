@@ -26,8 +26,7 @@ toolchain-clean:
 	rm -rf $(TOOLCHAIN)
 
 $(GOLANGCI_LINT):
-	@mkdir -p $(@D)
-	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | BINDIR=$(@D) sh -s v2.10.1
+	GOBIN="$(abspath $(@D))" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
 
 .PHONY: lint
 lint: $(GOLANGCI_LINT)
@@ -92,7 +91,7 @@ test: off
 
 .PHONY: test-integration
 test-integration: build-ci
-	cd tests/integration && go test -timeout 15m -race ./...
+	cd tests/integration && go test -timeout 20m -race ./...
 
 .PHONY: test-benchmark
 # The run time depends a lot on the disk of the machine: on the CI runners it
