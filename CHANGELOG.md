@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.52.5](https://github.com/opencloud-eu/reva/releases/tag/v2.52.5) - 2026-12-08
+
+### ❤️ Thanks to all contributors! ❤️
+
+@Supportlik, @v-scharf
+
+### 🐛 Bug Fixes
+
+- [stable-2.52] fix(decomposedfs): replace the space index atomically [[#1083](https://github.com/opencloud-eu/reva/pull/1083)]
+
 ## [2.52.4](https://github.com/opencloud-eu/reva/releases/tag/v2.52.4) - 2026-11-17
 
 ### ❤️ Thanks to all contributors! ❤️
