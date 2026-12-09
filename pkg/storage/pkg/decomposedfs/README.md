@@ -355,8 +355,11 @@ Detected changes are queued (`ScanDebouncer`) and *assimilated* (`tree/assimilat
 With `enable_fs_revisions` a revision is created from the previous `.CURRENT` copy.
 This path bypasses `Decomposedfs` and the upload code completely, so any feature that hooks into uploads (e.g. revision cleanup, postprocessing) needs a separate trigger in assimilation if it should also apply to changes on disk.
 
-The inotify watcher starts `inotifywait` with `KillOthers`, which runs `pkill inotifywait`.
-Only one watching posix instance per host is therefore possible, which matters for tests (see `fs/posix/tree/export_test.go`).
+The inotify watcher starts `inotifywait` with `REVA_POSIX_WATCHER_PID` set to the watcher's process id.
+`Decomposedfs.Shutdown` stops the watcher through `Tree.Shutdown`, which ends its `inotifywait`.
+When a watcher starts, it ends the `inotifywait` processes of the same user and PID namespace that carry the variable but whose parent is no longer the process it names: they are left over from a watcher that died without ending them.
+It also ends the `inotifywait` of an earlier watcher of the same directory in its own process that was not shut down (e.g. after a service restart without closing the storage).
+It leaves the `inotifywait` processes of other running watchers, also in containers, and the ones without the variable alone, so several watching posix instances, and test environments, can run on the same host.
 
 ## Where to start reading
 
