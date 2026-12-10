@@ -31,8 +31,6 @@ type mockAuthManager struct {
 	err   error
 }
 
-func (m *mockAuthManager) Configure(map[string]interface{}) error { return nil }
-
 func (m *mockAuthManager) Authenticate(ctx context.Context, clientID, clientSecret string) (*user.User, map[string]*authpb.Scope, error) {
 	return m.user, m.scope, m.err
 }
