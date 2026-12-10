@@ -686,7 +686,15 @@ func (c *coordinator) finished(ctx context.Context, session Session) *provider.R
 
 	if h, ok := c.fs.(storage.UploadFinishedHandler); ok {
 		ref := session.Reference()
-		h.HandleUploadFinished(ctx, &ref, session.ID(), session.VersionCreated())
+		hctx := ctx
+		if _, ok := audit.ContextGetRequest(ctx); !ok {
+			// e.g. after an asynchronous postprocessing: the request that created the upload,
+			// for the audit records of what the handler does, e.g. the revision cleanup
+			if rc, _ := session.AuditOrigin(); !rc.IsZero() {
+				hctx = audit.ContextSetRequest(ctx, rc)
+			}
+		}
+		h.HandleUploadFinished(hctx, &ref, session.ID(), session.VersionCreated())
 	}
 
 	ri := c.uploadedResourceInfo(ctx, session)

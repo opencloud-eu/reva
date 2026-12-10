@@ -6,7 +6,10 @@ package revisioncleanup
 import (
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"sync"
+
+	"github.com/opencloud-eu/reva/v3/pkg/audit"
 )
 
 // A process may set up the same storage more than once: e.g. the storage provider and the data
@@ -31,13 +34,15 @@ type share struct {
 	refs   int    // the instances that haven't shut the Service down yet
 	policy string // the settings of the Policy, see Policy.String
 	async  AsyncOptions
+	audit  audit.EmitterConfig
 }
 
 // sharedService returns the Service shared by the instances of the storage at root, creating it
 // with create for the first one. The instances must agree on the strategies (policy, see
-// Policy.String) and the AsyncOptions: a storage set up twice with different settings would
-// otherwise be cleaned up with the settings of whichever instance happened to come first.
-func sharedService(root, policy string, async AsyncOptions, create func() (*Service, error)) (*Service, error) {
+// Policy.String), the AsyncOptions and the audit settings (auditCfg): a storage set up twice
+// with different settings would otherwise be cleaned up with the settings of whichever instance
+// happened to come first, e.g. with or without audit records.
+func sharedService(root, policy string, async AsyncOptions, auditCfg audit.EmitterConfig, create func() (*Service, error)) (*Service, error) {
 	root = filepath.Clean(root)
 	shared.Lock()
 	defer shared.Unlock()
@@ -46,6 +51,10 @@ func sharedService(root, policy string, async AsyncOptions, create func() (*Serv
 			return nil, fmt.Errorf("the storage at %q is set up more than once in this process with different revision cleanup settings: strategies %q and %+v, then strategies %q and %+v",
 				root, s.share.policy, s.share.async, policy, async)
 		}
+		if !reflect.DeepEqual(s.share.audit, auditCfg) {
+			// not the settings themselves: they may hold credentials
+			return nil, fmt.Errorf("the storage at %q is set up more than once in this process with different audit settings for the revision cleanup", root)
+		}
 		s.share.refs++
 		return s, nil
 	}
@@ -53,7 +62,7 @@ func sharedService(root, policy string, async AsyncOptions, create func() (*Serv
 	if err != nil {
 		return nil, err
 	}
-	s.share = &share{root: root, refs: 1, policy: policy, async: async}
+	s.share = &share{root: root, refs: 1, policy: policy, async: async, audit: auditCfg}
 	shared.byRoot[root] = s
 	return s, nil
 }

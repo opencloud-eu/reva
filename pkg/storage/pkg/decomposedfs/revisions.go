@@ -34,6 +34,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/storage"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/revisioncleanup"
 	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
 )
 
@@ -257,7 +258,7 @@ func (fs *Decomposedfs) RestoreRevision(ctx context.Context, ref *provider.Refer
 	// background, waiting for room in its queue while holding the lock could deadlock with
 	// a worker waiting for the lock.
 	_ = unlockNode()
-	fs.revisionsCleanup.HandleRevisionCreated(ctx, n)
+	fs.revisionsCleanup.HandleRevisionCreated(ctx, n, revisioncleanup.TriggerRestore)
 	return &storage.RestoreRevisionResult{SpaceOwner: spaceOwner, SpaceID: n.SpaceID}, nil
 }
 

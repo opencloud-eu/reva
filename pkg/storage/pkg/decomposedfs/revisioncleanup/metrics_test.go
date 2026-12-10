@@ -76,15 +76,15 @@ func TestMetricsQueueAndWorkers(t *testing.T) {
 	requireDelta(t, mCapacity, capacity, 5)
 
 	ctx := context.Background()
-	ts.HandleRevisionCreated(ctx, testNode("a"))
-	ts.HandleRevisionCreated(ctx, testNode("b"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload)
 	ts.waitStartedAll("a", "b")
 	requireDelta(t, mRunning, running, 2)
 	requireDelta(t, mLength, length, 0)
 
-	ts.HandleRevisionCreated(ctx, testNode("c"))
-	ts.HandleRevisionCreated(ctx, testNode("d"))
-	ts.HandleRevisionCreated(ctx, testNode("d")) // merged, still one waiting node
+	ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("d"), TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("d"), TriggerUpload) // merged, still one waiting node
 	requireDelta(t, mLength, length, 2)
 
 	ts.releaseOne()
@@ -106,10 +106,10 @@ func TestMetricsQueueFull(t *testing.T) {
 	ctx := context.Background()
 
 	drop := newTestService(t, 1, 1, QueueFullDrop)
-	drop.HandleRevisionCreated(ctx, testNode("a"))
+	drop.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	drop.waitStarted("a")
-	drop.HandleRevisionCreated(ctx, testNode("b")) // fills the queue
-	drop.HandleRevisionCreated(ctx, testNode("c")) // dropped
+	drop.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // fills the queue
+	drop.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload) // dropped
 	requireDelta(t, mDropped, dropped, 1)
 	requireDelta(t, mLength, length, 1) // only b is waiting, c was dropped
 	drop.releaseOne()
@@ -118,10 +118,10 @@ func TestMetricsQueueFull(t *testing.T) {
 	requireDelta(t, mLength, length, 0)
 
 	block := newTestService(t, 1, 1, QueueFullBlock)
-	block.HandleRevisionCreated(ctx, testNode("a"))
+	block.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	block.waitStarted("a")
-	block.HandleRevisionCreated(ctx, testNode("b")) // fills the queue
-	go block.HandleRevisionCreated(ctx, testNode("c"))
+	block.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // fills the queue
+	go block.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload)
 	requireDelta(t, mBlocked, blocked, 1)
 	requireDelta(t, mLength, length, 2) // b is queued, c's caller is waiting for room
 	block.releaseOne()
@@ -134,10 +134,10 @@ func TestMetricsQueueFull(t *testing.T) {
 	// a caller that waits in vain until the timeout counts as blocked, then as dropped
 	timeout := newTestService(t, 1, 1, QueueFullBlock)
 	timeout.queueFullTimeout = 50 * time.Millisecond
-	timeout.HandleRevisionCreated(ctx, testNode("a"))
+	timeout.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	timeout.waitStarted("a")
-	timeout.HandleRevisionCreated(ctx, testNode("b")) // fills the queue
-	timeout.HandleRevisionCreated(ctx, testNode("c")) // gives up after the timeout
+	timeout.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // fills the queue
+	timeout.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload) // gives up after the timeout
 	requireDelta(t, mBlocked, blocked, 2)
 	requireDelta(t, mDropped, dropped, 2)
 	requireDelta(t, mLength, length, 1) // only b is waiting, c was dropped
@@ -152,10 +152,10 @@ func TestMetricsShutdownAbandons(t *testing.T) {
 	ctx := context.Background()
 
 	ts := newTestService(t, 1, 3, QueueFullBlock)
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("b"))
-	ts.HandleRevisionCreated(ctx, testNode("c"))
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload)
 	requireDelta(t, mLength, length, 2)
 
 	stopped := make(chan error)
@@ -175,17 +175,17 @@ func TestMetricsNodesToCleanUpOnceMore(t *testing.T) {
 	ctx := context.Background()
 
 	ts := newTestService(t, 1, 3, QueueFullBlock)
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("a"))
-	ts.HandleRevisionCreated(ctx, testNode("a")) // merged
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload) // merged
 	requireDelta(t, mLength, length, 1)
 	ts.releaseOne()
 	ts.waitStarted("a") // queued once more and taken by the worker
 	requireDelta(t, mLength, length, 0)
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
-	ts.HandleRevisionCreated(ctx, testNode("b"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload)
 	requireDelta(t, mLength, length, 2)
 	stopped := make(chan error)
 	go func() { stopped <- ts.Shutdown(ctx) }()
@@ -198,7 +198,7 @@ func TestMetricsNodesToCleanUpOnceMore(t *testing.T) {
 func TestMetricsEnabled(t *testing.T) {
 	strategies, err := NewPolicy(PolicyConfig{Default: "auto"})
 	require.NoError(t, err)
-	s, err := NewService(strategies, nil, nil, AsyncOptions{Enabled: false}, nil)
+	s, err := NewService(strategies, nil, nil, AsyncOptions{Enabled: false}, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, s)
 	require.Equal(t, float64(1), metricValue(t, mEnabled))
@@ -214,7 +214,7 @@ func TestMetricsOfADisabledService(t *testing.T) {
 
 	strategies, err := NewPolicy(PolicyConfig{Default: "disabled"})
 	require.NoError(t, err)
-	s, err := NewService(strategies, nil, nil, AsyncOptions{Enabled: true, Workers: 2, QueueSize: 3}, nil)
+	s, err := NewService(strategies, nil, nil, AsyncOptions{Enabled: true, Workers: 2, QueueSize: 3}, nil, nil)
 	require.NoError(t, err)
 	defer func() { _ = s.Shutdown(context.Background()) }()
 
@@ -232,7 +232,7 @@ func TestMetricsOnDemandRun(t *testing.T) {
 
 	strategies, err := NewPolicy(PolicyConfig{Default: "auto"})
 	require.NoError(t, err)
-	s, err := newService(strategies, nil, nil, AsyncOptions{Enabled: true, Workers: 2, QueueSize: 3}, nil, true, false, nil)
+	s, err := newService(strategies, nil, nil, AsyncOptions{Enabled: true, Workers: 2, QueueSize: 3}, nil, nil, nil, true, false, nil)
 	require.NoError(t, err)
 
 	require.Equal(t, float64(0), metricValue(t, mEnabled))

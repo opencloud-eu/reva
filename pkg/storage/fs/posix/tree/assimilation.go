@@ -48,6 +48,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/revisioncleanup"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
 )
 
@@ -877,7 +878,7 @@ assimilate:
 				// at all if the cleanup is disabled, and in the background only in the worker.
 				defer func() {
 					ctx := appctx.WithLogger(context.Background(), t.log)
-					t.revisionsCleanup.HandleRevisionCreatedByID(ctx, n.SpaceID, n.ID)
+					t.revisionsCleanup.HandleRevisionCreatedByID(ctx, n.SpaceID, n.ID, revisioncleanup.TriggerChangeOnDisk)
 				}()
 			}
 

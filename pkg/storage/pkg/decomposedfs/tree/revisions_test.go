@@ -554,7 +554,7 @@ var _ = Describe("Revisions", func() {
 		})
 
 		newService := func(opts revisioncleanup.AsyncOptions) *revisioncleanup.Service {
-			s, err := revisioncleanup.NewService(strategies, env.Lookup, env.Tree, opts, nil)
+			s, err := revisioncleanup.NewService(strategies, env.Lookup, env.Tree, opts, nil, nil)
 			Expect(err).ToNot(HaveOccurred())
 			DeferCleanup(func() {
 				Expect(s.Shutdown(context.Background())).To(Succeed())
@@ -566,7 +566,7 @@ var _ = Describe("Revisions", func() {
 			expectBlobDeletion(blobOfRevision(2))
 			s := newService(revisioncleanup.AsyncOptions{Enabled: false})
 
-			s.HandleRevisionCreated(env.Ctx, n)
+			s.HandleRevisionCreated(env.Ctx, n, revisioncleanup.TriggerUpload)
 
 			Expect(listKeys()).To(ConsistOf(keys[0], keys[1]))
 			env.Blobstore.AssertExpectations(GinkgoT())
@@ -576,7 +576,7 @@ var _ = Describe("Revisions", func() {
 			expectBlobDeletion(blobOfRevision(2))
 			s := newService(revisioncleanup.AsyncOptions{Enabled: true, Workers: 1})
 
-			s.HandleRevisionCreated(env.Ctx, n)
+			s.HandleRevisionCreated(env.Ctx, n, revisioncleanup.TriggerUpload)
 
 			Eventually(listKeys).Should(ConsistOf(keys[0], keys[1]))
 			Eventually(func() bool { return env.Blobstore.AssertExpectations(&noopT{}) }).Should(BeTrue())
@@ -584,14 +584,14 @@ var _ = Describe("Revisions", func() {
 
 		It("reads the node switched to the group of its space with a SpaceScoper", func() {
 			st := &scopingTree{Tree: env.Tree}
-			s, err := revisioncleanup.NewService(strategies, env.Lookup, st, revisioncleanup.AsyncOptions{Enabled: true, Workers: 1}, nil)
+			s, err := revisioncleanup.NewService(strategies, env.Lookup, st, revisioncleanup.AsyncOptions{Enabled: true, Workers: 1}, nil, nil)
 			Expect(err).ToNot(HaveOccurred())
 			DeferCleanup(func() {
 				Expect(s.Shutdown(context.Background())).To(Succeed())
 			})
 
 			// a node that doesn't exist is never cleaned up, but it is read
-			s.HandleRevisionCreatedByID(env.Ctx, n.SpaceID, "does-not-exist")
+			s.HandleRevisionCreatedByID(env.Ctx, n.SpaceID, "does-not-exist", revisioncleanup.TriggerUpload)
 
 			Eventually(func() []any {
 				scoped, unscoped := st.calls()
@@ -604,8 +604,8 @@ var _ = Describe("Revisions", func() {
 			s := newService(revisioncleanup.AsyncOptions{Enabled: true, Workers: 1})
 			gone := &node.Node{BaseNode: node.BaseNode{SpaceID: n.SpaceID, ID: "does-not-exist"}}
 
-			s.HandleRevisionCreated(env.Ctx, gone)
-			s.HandleRevisionCreated(env.Ctx, n) // processed after gone, by the only worker
+			s.HandleRevisionCreated(env.Ctx, gone, revisioncleanup.TriggerUpload)
+			s.HandleRevisionCreated(env.Ctx, n, revisioncleanup.TriggerUpload) // processed after gone, by the only worker
 
 			Eventually(listKeys).Should(ConsistOf(keys[0], keys[1]))
 			Eventually(func() bool { return env.Blobstore.AssertExpectations(&noopT{}) }).Should(BeTrue())

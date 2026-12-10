@@ -16,6 +16,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/audit"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
@@ -51,7 +52,7 @@ func (fs *Decomposedfs) HandleUploadFinished(ctx context.Context, ref *provider.
 		appctx.GetLogger(ctx).Error().Interface("ref", ref).Msg("revision cleanup: a finished upload without the ids of its file, not cleaning up")
 		return
 	}
-	fs.revisionsCleanup.HandleRevisionCreatedByID(ctx, id.GetSpaceId(), id.GetOpaqueId())
+	fs.revisionsCleanup.HandleRevisionCreatedByID(ctx, id.GetSpaceId(), id.GetOpaqueId(), revisioncleanup.TriggerUpload)
 }
 
 // CleanupRevisionsUnchecked cleans up the revisions of the files of whole spaces, or of a file or
@@ -102,7 +103,20 @@ func (fs *Decomposedfs) CleanupRevisionsUnchecked(ctx context.Context, req revis
 	if !policy.Enabled() {
 		return errors.New("no revisions cleanup strategy configured or given")
 	}
-	o := revisioncleanup.RunOptions{Async: revisioncleanup.AsyncOptionsFromOptions(fs.o), DryRun: req.DryRun, Shuffle: req.Shuffle}
+	o := revisioncleanup.RunOptions{Async: revisioncleanup.AsyncOptionsFromOptions(fs.o), DryRun: req.DryRun, Shuffle: req.Shuffle,
+		AuditActor: req.AuditActor, AuditStorageID: fs.o.MountID}
+	if !req.DryRun {
+		// The run records the versions it deletes with an emitter of its own, which it flushes
+		// when it is done: a command line tool exits right after. The host name in its records
+		// names the machine or container the tool ran on, as the actor (see
+		// Request.AuditActor) may say little in a container.
+		emitter, err := revisioncleanup.NewAuditEmitter(context.WithoutCancel(ctx), fs.o.Audit, fs.log)
+		if err != nil {
+			return err
+		}
+		defer audit.CloseEmitter(emitter)
+		o.Audit = emitter
+	}
 	// a run queues the files as fast as it finds them: dropping them, or giving up after
 	// the timeout meant for uploads, would skip most of them
 	o.Async.QueueFull, o.Async.QueueFullTimeout = revisioncleanup.QueueFullBlock, 0
