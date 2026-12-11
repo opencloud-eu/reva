@@ -182,7 +182,7 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 	// startup rather than silently keeping or deleting revisions the admin did not expect.
 	revisionsCleanup, err := revisioncleanup.NewServiceFromOptions(&o.Options, t.lookup, t, log)
 	if err != nil {
-		return nil, errors.Wrap(err, "tree: invalid revisions cleanup configuration")
+		return nil, errors.Wrap(err, "tree: could not set up the revision cleanup")
 	}
 	t.revisionsCleanup = revisionsCleanup
 	// stop its workers again if the tree can't be set up after all

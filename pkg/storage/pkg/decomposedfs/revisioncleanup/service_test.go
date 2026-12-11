@@ -65,26 +65,26 @@ func TestNewServiceWithoutStrategy(t *testing.T) {
 	disabled, err := NewPolicy(PolicyConfig{Default: "disabled"})
 	require.NoError(t, err)
 	for _, strategies := range []*Policy{disabled, nil} {
-		s, err := NewService(strategies, nil, nil, AsyncOptions{Enabled: true}, nil)
+		s, err := NewService(strategies, nil, nil, AsyncOptions{Enabled: true}, nil, nil)
 		require.NoError(t, err)
 		require.NotNil(t, s)
 		require.False(t, s.Enabled())
 		require.False(t, s.async, "a disabled Service starts no workers")
 		// a disabled Service does nothing: it has no lookup it could read a node with
-		s.HandleRevisionCreated(ctx, testNode("a"))
-		s.HandleRevisionCreatedByID(ctx, "space", "a")
+		s.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
+		s.HandleRevisionCreatedByID(ctx, "space", "a", TriggerUpload)
 		require.NoError(t, s.Shutdown(ctx))
 	}
 
 	// a nil Service does nothing either
 	var none *Service
 	require.False(t, none.Enabled())
-	none.HandleRevisionCreated(ctx, testNode("a"))
-	none.HandleRevisionCreatedByID(ctx, "space", "a")
+	none.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
+	none.HandleRevisionCreatedByID(ctx, "space", "a", TriggerUpload)
 	require.NoError(t, none.Shutdown(ctx))
 
 	// invalid settings are reported even though the cleanup is disabled
-	_, err = NewService(nil, nil, nil, AsyncOptions{Enabled: true, QueueFull: "wait"}, nil)
+	_, err = NewService(nil, nil, nil, AsyncOptions{Enabled: true, QueueFull: "wait"}, nil, nil)
 	require.Error(t, err)
 }
 
@@ -102,6 +102,9 @@ type testService struct {
 	release   chan struct{}
 	mu        sync.Mutex
 	processed []string
+	// afterRelease, if set, is called by the worker of a node once it is released, with the
+	// context of its cleanup
+	afterRelease func(ctx context.Context, nodeID string)
 }
 
 func newTestService(t *testing.T, workers, queueSize int, policy QueueFullPolicy) *testService {
@@ -117,6 +120,9 @@ func newTestService(t *testing.T, workers, queueSize int, policy QueueFullPolicy
 	ts.startWorkers(workers, queueSize, policy, func(ctx context.Context, spaceID, nodeID string) {
 		ts.started <- nodeID
 		<-ts.release
+		if ts.afterRelease != nil {
+			ts.afterRelease(ctx, nodeID)
+		}
 		ts.mu.Lock()
 		ts.processed = append(ts.processed, nodeID)
 		ts.mu.Unlock()
@@ -183,12 +189,12 @@ func TestServiceDeduplicatesWaitingNodes(t *testing.T) {
 	ts := newTestService(t, 1, 10, QueueFullBlock)
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a") // a is running, the worker is busy
 
-	ts.HandleRevisionCreated(ctx, testNode("b"))
-	ts.HandleRevisionCreated(ctx, testNode("b")) // already waiting: not queued again
-	ts.HandleRevisionCreated(ctx, testNode("a")) // a is running, not waiting: queued again
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // already waiting: not queued again
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload) // a is running, not waiting: queued again
 
 	ts.releaseOne()
 	ts.waitStarted("b")
@@ -207,12 +213,12 @@ func TestServiceRunsANodeOnOneWorkerAtATime(t *testing.T) {
 	ts := newTestService(t, 3, 10, QueueFullBlock)
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("busy"))
+	ts.HandleRevisionCreated(ctx, testNode("busy"), TriggerUpload)
 	ts.waitStarted("busy")
 	for range 3 {
-		ts.HandleRevisionCreated(ctx, testNode("busy"))
+		ts.HandleRevisionCreated(ctx, testNode("busy"), TriggerUpload)
 	}
-	ts.HandleRevisionCreated(ctx, testNode("other"))
+	ts.HandleRevisionCreated(ctx, testNode("other"), TriggerUpload)
 	ts.waitStarted("other") // a free worker takes the other node
 	select {
 	case id := <-ts.started:
@@ -235,10 +241,10 @@ func TestServiceQueuesANodeGivenByItsIDs(t *testing.T) {
 	ts := newTestService(t, 1, 10, QueueFullBlock)
 	ctx := context.Background()
 
-	ts.HandleRevisionCreatedByID(ctx, "space", "a")
+	ts.HandleRevisionCreatedByID(ctx, "space", "a", TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreatedByID(ctx, "space", "b")
-	ts.HandleRevisionCreated(ctx, testNode("b")) // the same node: not queued again
+	ts.HandleRevisionCreatedByID(ctx, "space", "b", TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // the same node: not queued again
 
 	ts.releaseOne()
 	ts.waitStarted("b")
@@ -272,7 +278,7 @@ func TestServiceDetachesTheCleanupFromTheRequest(t *testing.T) {
 	ctx := context.WithValue(appctx.WithLogger(context.Background(), &logger), requestValue{}, "only valid during the request")
 	ctx = context.WithValue(ctx, middleware.RequestIDKey, "request-1")
 	ctx, requestSpan := provider.Tracer("test").Start(ctx, "upload")
-	s.HandleRevisionCreatedByID(ctx, "space", "node")
+	s.HandleRevisionCreatedByID(ctx, "space", "node", TriggerUpload)
 	requestSpan.End()
 	got := <-workerCtx
 
@@ -300,10 +306,10 @@ func TestServiceQueuesANodeOnceMoreAtTheEnd(t *testing.T) {
 	ts := newTestService(t, 1, 10, QueueFullBlock)
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("busy"))
+	ts.HandleRevisionCreated(ctx, testNode("busy"), TriggerUpload)
 	ts.waitStarted("busy")
-	ts.HandleRevisionCreated(ctx, testNode("other"))
-	ts.HandleRevisionCreated(ctx, testNode("busy"))
+	ts.HandleRevisionCreated(ctx, testNode("other"), TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("busy"), TriggerUpload)
 
 	ts.releaseOne()
 	ts.waitStarted("other")
@@ -316,10 +322,10 @@ func TestServiceDropsWhenQueueIsFull(t *testing.T) {
 	ts := newTestService(t, 1, 1, QueueFullDrop)
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("b")) // fills the queue
-	ts.HandleRevisionCreated(ctx, testNode("c")) // dropped, returns right away
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // fills the queue
+	ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload) // dropped, returns right away
 
 	ts.releaseOne()
 	ts.waitStarted("b")
@@ -331,7 +337,7 @@ func TestServiceDropsWhenQueueIsFull(t *testing.T) {
 	require.Equal(t, "b", ts.processedNodes()[1])
 
 	// c was forgotten, so it can be scheduled again
-	ts.HandleRevisionCreated(ctx, testNode("c"))
+	ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload)
 	ts.waitStarted("c")
 	ts.releaseOne()
 }
@@ -341,12 +347,12 @@ func TestServiceBlocksUpToTheTimeoutWhenQueueIsFull(t *testing.T) {
 	ts.queueFullTimeout = 200 * time.Millisecond
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("b")) // fills the queue
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // fills the queue
 
 	start := time.Now()
-	ts.HandleRevisionCreated(ctx, testNode("c")) // waits for the timeout, then drops c
+	ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload) // waits for the timeout, then drops c
 	require.GreaterOrEqual(t, time.Since(start), ts.queueFullTimeout, "waited for room")
 
 	ts.releaseOne()
@@ -364,13 +370,13 @@ func TestServiceBlocksWhenQueueIsFull(t *testing.T) {
 	ts := newTestService(t, 1, 1, QueueFullBlock)
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("b")) // fills the queue
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // fills the queue
 
 	returned := make(chan struct{})
 	go func() {
-		ts.HandleRevisionCreated(ctx, testNode("c")) // blocks until there is room
+		ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload) // blocks until there is room
 		close(returned)
 	}()
 	select {
@@ -395,13 +401,13 @@ func TestServiceShutdown(t *testing.T) {
 	ts := newTestService(t, 1, 1, QueueFullBlock)
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("b")) // fills the queue
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // fills the queue
 
 	blocked := make(chan struct{})
 	go func() {
-		ts.HandleRevisionCreated(ctx, testNode("c")) // blocks, released by Shutdown
+		ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload) // blocks, released by Shutdown
 		close(blocked)
 	}()
 	// only shut down once c's caller is about to block on the full queue, otherwise it
@@ -432,14 +438,14 @@ func TestServiceShutdown(t *testing.T) {
 	}
 
 	// b was abandoned, and nothing is scheduled anymore after the shutdown
-	ts.HandleRevisionCreated(ctx, testNode("d"))
+	ts.HandleRevisionCreated(ctx, testNode("d"), TriggerUpload)
 	require.Equal(t, []string{"a"}, ts.processedNodes())
 	require.NoError(t, ts.Shutdown(ctx), "a second Shutdown is a no-op")
 }
 
 func TestServiceShutdownTimeout(t *testing.T) {
 	ts := newTestService(t, 1, 1, QueueFullBlock)
-	ts.HandleRevisionCreated(context.Background(), testNode("a"))
+	ts.HandleRevisionCreated(context.Background(), testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -502,11 +508,11 @@ func TestServiceWaitsForQueuedAndRunningCleanups(t *testing.T) {
 	ts := newTestService(t, 1, 5, QueueFullBlock)
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a") // running
-	ts.HandleRevisionCreated(ctx, testNode("b"))
-	ts.HandleRevisionCreated(ctx, testNode("b")) // merged, still one cleanup to wait for
-	ts.HandleRevisionCreated(ctx, testNode("a")) // queued again while running, a second cleanup
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload)
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // merged, still one cleanup to wait for
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload) // queued again while running, a second cleanup
 
 	returned := waitReturns(ts, ctx)
 	requireStillWaiting(t, returned)
@@ -521,7 +527,7 @@ func TestServiceWaitsForQueuedAndRunningCleanups(t *testing.T) {
 	requireWaitReturned(t, returned)
 
 	// the Service can be waited for again after new work
-	ts.HandleRevisionCreated(ctx, testNode("c"))
+	ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload)
 	ts.waitStarted("c")
 	returned = waitReturns(ts, ctx)
 	requireStillWaiting(t, returned)
@@ -531,7 +537,7 @@ func TestServiceWaitsForQueuedAndRunningCleanups(t *testing.T) {
 
 func TestServiceWaitHonorsTheContext(t *testing.T) {
 	ts := newTestService(t, 1, 1, QueueFullBlock)
-	ts.HandleRevisionCreated(context.Background(), testNode("a"))
+	ts.HandleRevisionCreated(context.Background(), testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -546,9 +552,9 @@ func TestServiceWaitsForNodesToCleanUpOnceMore(t *testing.T) {
 	ts := newTestService(t, 1, 10, QueueFullBlock)
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	returned := waitReturns(ts, ctx)
 
 	ts.releaseOne()
@@ -563,10 +569,10 @@ func TestServiceWaitIgnoresDroppedAndAbandonedCleanups(t *testing.T) {
 
 	// dropped: c does not fit into the full queue
 	drop := newTestService(t, 1, 1, QueueFullDrop)
-	drop.HandleRevisionCreated(ctx, testNode("a"))
+	drop.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	drop.waitStarted("a")
-	drop.HandleRevisionCreated(ctx, testNode("b"))
-	drop.HandleRevisionCreated(ctx, testNode("c")) // dropped
+	drop.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload)
+	drop.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload) // dropped
 	returned := waitReturns(drop, ctx)
 	drop.releaseOne()
 	drop.waitStarted("b")
@@ -575,9 +581,9 @@ func TestServiceWaitIgnoresDroppedAndAbandonedCleanups(t *testing.T) {
 
 	// abandoned: b is still queued when the Service shuts down
 	stop := newTestService(t, 1, 1, QueueFullBlock)
-	stop.HandleRevisionCreated(ctx, testNode("a"))
+	stop.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	stop.waitStarted("a")
-	stop.HandleRevisionCreated(ctx, testNode("b"))
+	stop.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload)
 	returned = waitReturns(stop, ctx)
 	stopped := make(chan error, 1)
 	go func() { stopped <- stop.Shutdown(ctx) }()
@@ -614,12 +620,12 @@ func TestServiceOnDemandStopsWithTheContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("b")) // fills the queue
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload) // fills the queue
 	returned := make(chan struct{})
 	go func() {
-		ts.HandleRevisionCreated(ctx, testNode("c")) // blocks until the run is stopped
+		ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload) // blocks until the run is stopped
 		close(returned)
 	}()
 	ts.waitWaiting("c")
@@ -652,12 +658,12 @@ func TestServiceBlocksDespiteTheContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("b"))
+	ts.HandleRevisionCreated(ctx, testNode("b"), TriggerUpload)
 	returned := make(chan struct{})
 	go func() {
-		ts.HandleRevisionCreated(ctx, testNode("c"))
+		ts.HandleRevisionCreated(ctx, testNode("c"), TriggerUpload)
 		close(returned)
 	}()
 	ts.waitWaiting("c")
@@ -683,9 +689,9 @@ func TestServiceOnDemandReportsAbandonedNodesToCleanUpOnceMore(t *testing.T) {
 	results := ts.onDemand()
 	ctx := context.Background()
 
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 	ts.waitStarted("a")
-	ts.HandleRevisionCreated(ctx, testNode("a"))
+	ts.HandleRevisionCreated(ctx, testNode("a"), TriggerUpload)
 
 	stopped := make(chan error, 1)
 	go func() { stopped <- ts.Shutdown(ctx) }()

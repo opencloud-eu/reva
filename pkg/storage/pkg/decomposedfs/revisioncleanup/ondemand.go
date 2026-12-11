@@ -15,6 +15,7 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/rs/zerolog"
 
+	"github.com/opencloud-eu/reva/v3/pkg/audit"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
 )
 
@@ -58,6 +59,10 @@ type Request struct {
 	// repeated runs start in different places, and eventually reach all files, also within a
 	// space that is too large for a single run.
 	Shuffle bool
+	// AuditActor is who runs the cleanup, the actor of the audit records of the deleted
+	// versions, e.g. the user of the operating system who started a command line tool. Without
+	// it, the actor is the CLI, without a name.
+	AuditActor *audit.Actor
 }
 
 // Validate checks the scope of the request, and that it doesn't combine a forced strategy with
@@ -120,6 +125,12 @@ type RunOptions struct {
 	// Shuffle walks the files and folders within each folder in a random order, see
 	// Request.Shuffle. The order of the roots is the caller's.
 	Shuffle bool
+	// Audit records the deleted versions, as AuditActor (the CLI without one), with the ids
+	// of AuditStorageID, the storage provider, see Service.recordCleanup. Nil records
+	// nothing. Run doesn't close it.
+	Audit          audit.Emitter
+	AuditActor     *audit.Actor
+	AuditStorageID string
 }
 
 // Run cleans up the revisions of the given roots, files or folders (recursively, e.g. space roots),
@@ -177,10 +188,15 @@ func Run(ctx context.Context, lu node.PathLookup, w Walker, roots []*node.Node, 
 		paths[key] = &queuedPath{path: path, count: 1}
 	}
 
-	s, err := newService(strategies, lu, w, o.Async, log, true, o.DryRun, serialized)
+	actor := o.AuditActor
+	if actor == nil {
+		actor = &audit.Actor{Type: audit.ActorCLI}
+	}
+	s, err := newService(strategies, lu, w, o.Async, log, o.Audit, actor, true, o.DryRun, serialized)
 	if err != nil {
 		return err
 	}
+	s.storageID = o.AuditStorageID
 	// stop the workers also when ctx ended; they are idle by then unless ctx ended
 	defer func() { _ = s.Shutdown(context.WithoutCancel(ctx)) }()
 
@@ -243,7 +259,7 @@ func walk(ctx context.Context, w Walker, n *node.Node, rootPath string, s *Servi
 		switch current.n.Type(ctx) {
 		case provider.ResourceType_RESOURCE_TYPE_FILE:
 			remember(current.n, current.path)
-			s.HandleRevisionCreated(ctx, current.n)
+			s.HandleRevisionCreated(ctx, current.n, TriggerOnDemand)
 		case provider.ResourceType_RESOURCE_TYPE_CONTAINER:
 			children, err := w.ListFolderKnownUnchecked(ctx, current.n)
 			if err != nil && ctx.Err() != nil {

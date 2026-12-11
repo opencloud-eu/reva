@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-viper/mapstructure/v2"
+	"github.com/opencloud-eu/reva/v3/pkg/audit"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
 	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/cache"
@@ -165,6 +166,12 @@ type Options struct {
 	RevisionsCleanupAsyncQueueFullTimeout time.Duration `mapstructure:"revisions_cleanup_async_queue_full_timeout"`
 
 	MountID string `mapstructure:"mount_id"`
+
+	// Audit configures the audit records of what the driver does on its own, without a CS3
+	// call that the events middleware would record: the versions the revision cleanup
+	// deletes. It has the keys of the audit config of the archiver, enabled, mode, service
+	// and service_version, and those of the NATS connection, like the events config.
+	Audit audit.EmitterConfig `mapstructure:"audit"`
 
 	MultiTenantEnabled bool `mapstructure:"multi_tenant_enabled"`
 }

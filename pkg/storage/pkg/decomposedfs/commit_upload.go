@@ -32,6 +32,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/revisioncleanup"
 )
 
 // MarkProcessing toggles the processing marker on a resource for a single upload session.
@@ -112,7 +113,7 @@ func (fs *Decomposedfs) CommitUpload(ctx context.Context, ref *provider.Referenc
 	// RestoreRevision.
 	defer func() {
 		if cleanupRevisions {
-			fs.revisionsCleanup.HandleRevisionCreated(ctx, n)
+			fs.revisionsCleanup.HandleRevisionCreated(ctx, n, revisioncleanup.TriggerUpload)
 		}
 	}()
 
