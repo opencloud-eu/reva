@@ -9,11 +9,13 @@ import (
 	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
+	"github.com/google/uuid"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/lookup"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/timemanager"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/tree"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
 	"github.com/pkg/xattr"
@@ -306,6 +308,228 @@ var _ = Describe("Non-watching tree", func() {
 		Expect(err).To(HaveOccurred())
 		_, ok = err.(errtypes.IsPermissionDenied)
 		Expect(ok).To(BeTrue())
+	})
+
+	// https://github.com/opencloud-eu/reva/issues/1078: a folder cannot be created with its id, the watcher
+	// can find it before createDirNode has set it.
+	Describe("CreateDir", func() {
+		var (
+			n    *node.Node
+			path string
+		)
+
+		BeforeEach(func() {
+			var err error
+			n, err = non_watching_env.Lookup.NodeFromResource(non_watching_env.Ctx, &provider.Reference{
+				ResourceId: non_watching_env.SpaceRootRes,
+				Path:       subtree + "/folder",
+			})
+			Expect(err).ToNot(HaveOccurred())
+			n.ID = uuid.NewString()
+			path = filepath.Join(n.ParentPath(), n.Name)
+			DeferCleanup(func() { non_watching_env.Tree.OnDirCreatedForTest(nil) })
+		})
+
+		// onDirCreated runs f when createDirNode has created the folder, before it sets its id
+		onDirCreated := func(f func()) {
+			non_watching_env.Tree.OnDirCreatedForTest(func(p string) {
+				if p == path {
+					f()
+				}
+			})
+		}
+
+		It("makes the assimilation of the new folder wait until it has its id", func() {
+			assimilated := make(chan error, 1)
+			finishedEarly := false
+			onDirCreated(func() {
+				go func() { assimilated <- non_watching_env.Tree.AssimilateForTest(path) }()
+				select {
+				case <-assimilated:
+					finishedEarly = true
+				case <-time.After(200 * time.Millisecond):
+				}
+			})
+
+			Expect(non_watching_env.Tree.CreateDir(non_watching_env.Ctx, n)).To(Succeed())
+			Expect(finishedEarly).To(BeFalse(), "the assimilation didn't wait for the names lock")
+			Eventually(assimilated).Should(Receive(Not(HaveOccurred())))
+
+			idOnDisk, err := xattr.Get(path, prefixes.IDAttr)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(idOnDisk)).To(Equal(n.ID))
+			_, cachedID, err := non_watching_env.Lookup.IDsForPath(non_watching_env.Ctx, path)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(cachedID).To(Equal(n.ID))
+		})
+
+		It("lists the new folder when the listing finds it before its id is cached", func() {
+			parent, err := non_watching_env.Lookup.NodeFromResource(non_watching_env.Ctx, &provider.Reference{
+				ResourceId: non_watching_env.SpaceRootRes,
+				Path:       subtree,
+			})
+			Expect(err).ToNot(HaveOccurred())
+
+			// the id is on disk but not in the id cache yet, the listing assimilates the folder and waits for
+			// the node lock of the request
+			listed := make(chan []*node.Node, 1)
+			non_watching_env.Tree.OnNamesReleasedForTest(func(p string) {
+				if p != path {
+					return
+				}
+				go func() {
+					defer GinkgoRecover()
+					children, err := non_watching_env.Tree.ListFolder(non_watching_env.Ctx, parent)
+					Expect(err).ToNot(HaveOccurred())
+					listed <- children
+				}()
+				time.Sleep(200 * time.Millisecond)
+			})
+			DeferCleanup(func() { non_watching_env.Tree.OnNamesReleasedForTest(nil) })
+
+			Expect(non_watching_env.Tree.CreateDir(non_watching_env.Ctx, n)).To(Succeed())
+			var children []*node.Node
+			Eventually(listed).Should(Receive(&children))
+			ids := []string{}
+			for _, c := range children {
+				ids = append(ids, c.ID)
+			}
+			Expect(ids).To(ContainElement(n.ID))
+		})
+
+		It("doesn't block other folders on the names lock once the folder has its id", func() {
+			other, err := non_watching_env.Lookup.NodeFromResource(non_watching_env.Ctx, &provider.Reference{
+				ResourceId: non_watching_env.SpaceRootRes,
+				Path:       subtree + "/other",
+			})
+			Expect(err).ToNot(HaveOccurred())
+			other.ID = uuid.NewString()
+
+			// create the other folder while the first one still holds its node lock and has yet to cache
+			// its id and write the rest of its metadata
+			var otherErr error
+			createdMeanwhile := false
+			non_watching_env.Tree.OnNamesReleasedForTest(func(p string) {
+				if p != path {
+					return
+				}
+				created := make(chan error, 1)
+				go func() { created <- non_watching_env.Tree.CreateDir(non_watching_env.Ctx, other) }()
+				select {
+				case otherErr = <-created:
+					createdMeanwhile = true
+				case <-time.After(2 * time.Second):
+				}
+			})
+			DeferCleanup(func() { non_watching_env.Tree.OnNamesReleasedForTest(nil) })
+
+			Expect(non_watching_env.Tree.CreateDir(non_watching_env.Ctx, n)).To(Succeed())
+			Expect(createdMeanwhile).To(BeTrue(), "the other folder waited for the names lock of the first")
+			Expect(otherErr).ToNot(HaveOccurred())
+		})
+
+		// e.g. anything that does not take the names lock
+		It("returns AlreadyExists and leaves the folder alone when it got another id first", func() {
+			otherID := uuid.NewString()
+			onDirCreated(func() {
+				Expect(xattr.Set(path, prefixes.IDAttr, []byte(otherID))).To(Succeed())
+			})
+
+			err := non_watching_env.Tree.CreateDir(non_watching_env.Ctx, n)
+			Expect(err).To(BeAssignableToTypeOf(errtypes.AlreadyExists("")))
+
+			idOnDisk, err := xattr.Get(path, prefixes.IDAttr)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(idOnDisk)).To(Equal(otherID))
+			_, err = non_watching_env.Lookup.GetCachedID(non_watching_env.Ctx, n.SpaceID, n.ID)
+			Expect(err).To(HaveOccurred(), "our id must not be cached")
+		})
+
+		Context("when it cannot set the id", func() {
+			BeforeEach(func() {
+				if os.Geteuid() == 0 {
+					Skip("root can set extended attributes on read-only folders")
+				}
+				DeferCleanup(func() { _ = os.Chmod(path, 0700) })
+			})
+
+			It("removes the empty folder", func() {
+				onDirCreated(func() {
+					Expect(os.Chmod(path, 0500)).To(Succeed())
+				})
+
+				Expect(non_watching_env.Tree.CreateDir(non_watching_env.Ctx, n)).ToNot(Succeed())
+
+				_, err := os.Lstat(path)
+				Expect(os.IsNotExist(err)).To(BeTrue(), "the folder is still there: %v", err)
+				_, err = non_watching_env.Lookup.GetCachedID(non_watching_env.Ctx, n.SpaceID, n.ID)
+				Expect(err).To(HaveOccurred(), "our id must not be cached")
+			})
+
+			It("leaves a folder that a client put something into to the watcher", func() {
+				onDirCreated(func() {
+					Expect(os.WriteFile(filepath.Join(path, "theirs"), []byte("not ours"), 0600)).To(Succeed())
+					Expect(os.Chmod(path, 0500)).To(Succeed())
+				})
+
+				Expect(non_watching_env.Tree.CreateDir(non_watching_env.Ctx, n)).ToNot(Succeed())
+
+				Expect(filepath.Join(path, "theirs")).To(BeAnExistingFile())
+				_, err := xattr.Get(path, prefixes.IDAttr)
+				Expect(err).To(HaveOccurred(), "the folder must not have an id")
+				_, err = non_watching_env.Lookup.GetCachedID(non_watching_env.Ctx, n.SpaceID, n.ID)
+				Expect(err).To(HaveOccurred(), "our id must not be cached")
+
+				// the watcher gives it an id of its own
+				Expect(os.Chmod(path, 0700)).To(Succeed())
+				Expect(non_watching_env.Tree.AssimilateForTest(path)).To(Succeed())
+				idOnDisk, err := xattr.Get(path, prefixes.IDAttr)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(string(idOnDisk)).ToNot(BeEmpty())
+				Expect(string(idOnDisk)).ToNot(Equal(n.ID))
+			})
+		})
+	})
+
+	It("makes a second assimilation of a new file wait until the first has cached it", func() {
+		parentSize := func() uint64 {
+			parent, err := non_watching_env.Lookup.NodeFromResource(non_watching_env.Ctx, &provider.Reference{
+				ResourceId: non_watching_env.SpaceRootRes,
+				Path:       subtree,
+			})
+			Expect(err).ToNot(HaveOccurred())
+			size, err := parent.GetTreeSize(non_watching_env.Ctx)
+			Expect(err).ToNot(HaveOccurred())
+			return size
+		}
+		initialSize := parentSize()
+
+		path := filepath.Join(root, "file")
+		content := make([]byte, 4096)
+		Expect(os.WriteFile(path, content, 0600)).To(Succeed())
+
+		// a second listing finds the file once the first one has claimed an id for it
+		second := make(chan error, 1)
+		secondFinishedEarly := false
+		non_watching_env.Tree.OnIDClaimedForTest(func(p string) {
+			if p != path {
+				return
+			}
+			go func() { second <- non_watching_env.Tree.AssimilateForTest(path) }()
+			select {
+			case <-second:
+				secondFinishedEarly = true
+			case <-time.After(200 * time.Millisecond):
+			}
+		})
+		DeferCleanup(func() { non_watching_env.Tree.OnIDClaimedForTest(nil) })
+
+		Expect(non_watching_env.Tree.AssimilateForTest(path)).To(Succeed())
+		Expect(secondFinishedEarly).To(BeFalse(), "the second assimilation didn't wait for the first")
+		Eventually(second).Should(Receive(MatchError(tree.ErrSkipAlreadyKnownForTest)))
+
+		Eventually(parentSize).Should(Equal(initialSize + uint64(len(content))))
+		Consistently(parentSize, 200*time.Millisecond).Should(Equal(initialSize + uint64(len(content))))
 	})
 
 	It("does not change the tree size when a file fails to assimilate", func() {

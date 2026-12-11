@@ -89,6 +89,16 @@ type Backend interface {
 	IsMetaFile(path string) bool
 }
 
+// NamesLocker is implemented by backends that can lock the names in a folder. Whoever creates an item in a
+// folder without being able to give the item its id before its name exists, e.g. a new folder, holds the
+// lock from creating the name until the id is written. Whoever gives an item it finds without an id an id of
+// its own, e.g. the assimilation of posix, takes the lock first and looks at the item again. The lock is
+// not the metadata lock of the folder: take it before any node lock and hold it only until the id is set.
+type NamesLocker interface {
+	LockNames(folder MetadataNode) (UnlockFunc, error)
+	NamesLockfilePath(folder MetadataNode) string
+}
+
 // NullBackend is the default stub backend, used to enforce the configuration of a proper backend
 type NullBackend struct{}
 
