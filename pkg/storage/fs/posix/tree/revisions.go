@@ -26,13 +26,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/pkg/errors"
+	"github.com/pkg/xattr"
 
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
@@ -236,53 +239,178 @@ func (tp *Tree) DownloadRevision(ctx context.Context, n *node.Node, revisionKey 
 	return ri, reader, nil
 }
 
+const (
+	// posixACLAccessAttr is the xattr that holds the POSIX ACL of a file, as set by setfacl
+	posixACLAccessAttr = "system.posix_acl_access"
+	// nfs4ACLAttr is the xattr in which the Linux NFS client shows the NFSv4 ACL of a file on an
+	// NFSv4 mount (the acl attribute of NFSv4.0), as read and set by nfs4_getfacl and
+	// nfs4_setfacl. It is only listed when the server supports ACLs.
+	nfs4ACLAttr = "system.nfs4_acl"
+	// nfs4DACLAttr is the xattr in which the Linux NFS client shows the discretionary ACL of a
+	// file, the dacl attribute of NFSv4.1: the same access rules as in nfs4ACLAttr, plus the
+	// flags of automatic inheritance. It is only listed when the server supports that attribute.
+	nfs4DACLAttr = "system.nfs4_dacl"
+)
+
+// isACLAttr tells whether the xattr holds the ACL of a file, i.e. who may access it. The SACL of
+// NFSv4.1 (system.nfs4_sacl) only controls auditing, so it isn't one of them.
+func isACLAttr(name string) bool {
+	switch name {
+	case posixACLAccessAttr, nfs4ACLAttr, nfs4DACLAttr:
+		return true
+	}
+	return false
+}
+
 func (tp *Tree) RestoreRevision(ctx context.Context, srcNode, targetNode metadata.MetadataNode, mtime time.Time) error {
 	source := srcNode.InternalPath()
 	target := targetNode.InternalPath()
+
+	// Run with the group of the space from here on: the restored file is created with it, as
+	// uploads create theirs. A restore by a user runs with it already, but the rollback of an
+	// upload doesn't, and the chown below can only keep the target's group where the service may
+	// set it. The revision is read in the scope as well, so that every file access of the restore
+	// runs with the same group.
+	_, unscope, err := tp.ScopeToSpace(ctx, targetNode.GetSpaceID())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unscope() }()
+
 	rf, err := os.Open(source)
 	if err != nil {
 		return err
 	}
 	defer rf.Close()
 
-	wf, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0600)
+	// Write the revision to a temp file and rename it over the target, like the blobstore does for
+	// uploads. Readers then see either the old or the restored content, never a mix, and a failed
+	// copy leaves the target untouched. The restored file is a new inode: hard links to the target
+	// keep the replaced content.
+	tmpDir := filepath.Join(tp.lookup.InternalSpaceRoot(targetNode.GetSpaceID()), blobstore.TMPDir)
+	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+		return err
+	}
+	// named after the node id, not the file name: a name close to the limit of the file system
+	// would get too long with a suffix
+	wf, err := os.CreateTemp(tmpDir, ".restore-"+targetNode.GetID()+"-*")
 	if err != nil {
 		return err
 	}
-	defer wf.Close()
-	err = wf.Truncate(0)
-	if err != nil {
+	tempName := wf.Name()
+	renamed := false
+	defer func() {
+		_ = wf.Close()
+		if !renamed {
+			_ = os.Remove(tempName)
+		}
+	}()
+	// The temp file got the default ACL of the tmp dir, if it has one. Drop it: a target without
+	// an ACL must not get one by the restore, and the ACL of a target that has one is copied below.
+	if err := xattr.Remove(tempName, posixACLAccessAttr); err != nil &&
+		!metadata.IsAttrUnset(err) && !errors.Is(err, syscall.ENOTSUP) {
 		return err
 	}
 
 	if _, err := io.Copy(wf, rf); err != nil {
 		return err
 	}
+	if err := wf.Sync(); err != nil {
+		return err
+	}
 
-	err = tp.lookup.CopyMetadata(ctx, srcNode, targetNode, func(attributeName string, value []byte) (newValue []byte, copy bool) {
-		return value, strings.HasPrefix(attributeName, prefixes.ChecksumPrefix) ||
-			attributeName == prefixes.TypeAttr ||
-			attributeName == prefixes.BlobIDAttr ||
-			attributeName == prefixes.BlobsizeAttr
-	})
+	// keep the owner and mode of the target, the in-place write did not change them. Chown first,
+	// it clears the setuid and setgid bits.
+	fi, err := os.Stat(target)
 	if err != nil {
-		return errtypes.InternalError("failed to copy blob xattrs to old revision to node: " + err.Error())
+		return err
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		if err := wf.Chown(int(st.Uid), int(st.Gid)); err != nil {
+			tp.log.Warn().Err(err).Str("target", target).Msg("could not keep the owner of the restored file")
+		}
+	}
+	if err := wf.Chmod(fi.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)); err != nil {
+		return err
+	}
+	if err := wf.Close(); err != nil {
+		return err
+	}
+
+	// Copy all xattrs of the target to the temp file before the rename replaces it: the node
+	// metadata lives in xattrs on the file itself, and other tools sharing the file keep theirs
+	// there too (e.g. Samba's user.DOSATTRIB, ACLs in system.posix_acl_access or system.nfs4_acl). Set after the
+	// chmod, an ACL updates the group bits of the mode the same way it did on the target.
+	names, err := xattr.List(target)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		value, err := xattr.Get(target, name)
+		if metadata.IsAttrUnset(err) {
+			// removed since the list was read, e.g. by a concurrent setfacl -b: nothing to keep
+			continue
+		}
+		if err == nil {
+			err = xattr.Set(tempName, name, value)
+		}
+		if err == nil {
+			continue
+		}
+		if strings.HasPrefix(name, prefixes.OcPrefix) {
+			return err
+		}
+		// Without its ACL, the restored file would have the mode of the target, and on NFS the
+		// ACL it inherited from the tmp dir, which can grant more than the ACL of the target did
+		// (for a POSIX ACL, the group bits of the mode hold its mask): rather leave the target
+		// as it is. The in-place restore this replaces always kept the ACL.
+		if isACLAttr(name) {
+			return errors.Wrapf(err, "could not keep the ACL %s of %s, the restore was aborted so that it doesn't change who may access the file", name, target)
+		}
+		// e.g. security.*, trusted.* or system.nfs4_sacl can need privileges we don't have
+		tp.log.Warn().Err(err).Str("target", target).Str("xattr", name).Msg("could not keep an xattr of the restored file")
+	}
+
+	revisionAttrs, err := tp.lookup.MetadataBackend().All(ctx, srcNode)
+	if err != nil {
+		return errtypes.InternalError("failed to read blob xattrs of old revision: " + err.Error())
+	}
+	for name, value := range revisionAttrs {
+		if strings.HasPrefix(name, prefixes.ChecksumPrefix) ||
+			name == prefixes.TypeAttr ||
+			name == prefixes.BlobIDAttr ||
+			name == prefixes.BlobsizeAttr {
+			if err := xattr.Set(tempName, name, value); err != nil {
+				return errtypes.InternalError("failed to copy blob xattrs to old revision to node: " + err.Error())
+			}
+		}
 	}
 
 	// set the node mtime to the current time if no mtime was provided
 	if mtime.IsZero() {
 		mtime = time.Now()
 	}
-	err = os.Chtimes(target, mtime, mtime)
+	if err := xattr.Set(tempName, prefixes.MTimeAttr, []byte(mtime.UTC().Format(time.RFC3339Nano))); err != nil {
+		return errtypes.InternalError("failed to set mtime attribute on node: " + err.Error())
+	}
+	err = os.Chtimes(tempName, mtime, mtime)
 	if err != nil {
 		return errtypes.InternalError("failed to update times:" + err.Error())
 	}
 
+	if err := os.Rename(tempName, target); err != nil {
+		return err
+	}
+	renamed = true
+
+	// set the mtime again through the metadata backend so that it updates its cache
 	err = tp.lookup.MetadataBackend().SetMultiple(ctx, targetNode,
 		map[string][]byte{
 			prefixes.MTimeAttr: []byte(mtime.UTC().Format(time.RFC3339Nano)),
 		})
 	if err != nil {
+		// the cache may still have the blob metadata of the replaced content
+		_ = tp.lookup.MetadataBackend().InvalidateCache(ctx, targetNode)
 		return errtypes.InternalError("failed to set mtime attribute on node: " + err.Error())
 	}
 
