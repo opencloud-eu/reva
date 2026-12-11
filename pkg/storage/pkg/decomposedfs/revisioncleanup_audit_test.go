@@ -215,9 +215,7 @@ var _ = Describe("Revision cleanup audit records", func() {
 		Expect(rec.Outcome).To(Equal(audit.OutcomeSuccess))
 		Expect(rec.ActorType).To(Equal(audit.ActorSystem))
 		Expect(rec.ActorID).To(BeEmpty())
-		// the upload session doesn't keep the tenant of the user who uploaded: the record has the
-		// one of the space, see the restore below for the tenant of the user
-		Expect(rec.TenantID).To(Equal(spaceTenant))
+		Expect(rec.TenantID).To(Equal(userTenant), "the tenant of the user who uploaded")
 		Expect(rec.TargetID).To(Equal(fileID()))
 		Expect(rec.TargetSpaceID).To(Equal(storagespace.FormatStorageID(mountID, file.SpaceID)))
 		Expect(rec.TargetName).To(Equal("file1"))
