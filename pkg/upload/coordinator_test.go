@@ -36,13 +36,13 @@ func stagedSession(ctx context.Context, store *FileStore, nodeExists bool) Sessi
 	session.SetMetadata("providerID", mountID)
 	session.SetMetadata("filename", "report.docx")
 	session.SetMetadata("mtime", utils.TimeToOCMtime(utils.TSToTime(utils.TSNow())))
-	session.SetStorageValue("NodeName", "report.docx")
-	session.SetStorageValue("Dir", "/Shares/project")
-	session.SetStorageValue("SpaceRoot", spaceRoot)
-	session.SetStorageValue("NodeParentId", parentID)
-	session.SetStorageValue("NodeId", nodeID)
+	session.SetStorageValue(StorageKeyNodeName, "report.docx")
+	session.SetStorageValue(StorageKeyDir, "/Shares/project")
+	session.SetStorageValue(StorageKeySpaceRoot, spaceRoot)
+	session.SetStorageValue(StorageKeyNodeParentID, parentID)
+	session.SetStorageValue(StorageKeyNodeID, nodeID)
 	if nodeExists {
-		session.SetStorageValue("NodeExists", "true")
+		session.SetStorageValue(StorageKeyNodeExists, "true")
 	}
 	session.SetExecutant(&userpb.User{
 		Id:       &userpb.UserId{OpaqueId: "alice", Idp: "idp.example.com"},
@@ -141,7 +141,7 @@ var _ = Describe("coordinator", func() {
 			It("takes the node and space owner TouchFile reported without reading them back", func() {
 				session := newSession(false)
 				fs.touchResult = &storage.TouchFileResult{
-					SpaceOwner: &userpb.UserId{OpaqueId: "manager", Idp: "https://idp.example.org", Type: userpb.UserType_USER_TYPE_PRIMARY},
+					SpaceOwner: &userpb.UserId{OpaqueId: "manager", Idp: "https://idp.example.org", Type: userpb.UserType_USER_TYPE_PRIMARY, TenantId: "tenant-1"},
 					SpaceID:    spaceID,
 					ResourceID: &provider.ResourceId{StorageId: mountID, SpaceId: spaceID, OpaqueId: "reported-node-id"},
 				}
@@ -155,6 +155,7 @@ var _ = Describe("coordinator", func() {
 				Expect(session.SpaceOwner().GetOpaqueId()).To(Equal("manager"))
 				Expect(session.SpaceOwner().GetIdp()).To(Equal("https://idp.example.org"))
 				Expect(session.SpaceOwner().GetType()).To(Equal(userpb.UserType_USER_TYPE_PRIMARY))
+				Expect(session.SpaceOwner().GetTenantId()).To(Equal("tenant-1"))
 			})
 
 			It("reads the node back when TouchFile reports no space owner", func() {
@@ -231,7 +232,7 @@ var _ = Describe("coordinator", func() {
 				c.pub = &fakePublisher{}
 				fs.prepared = &storage.PrepareUploadResult{
 					SizeDiff:   bodyLen,
-					SpaceOwner: &userpb.UserId{OpaqueId: "manager-1", Idp: "idp.example.com", Type: userpb.UserType_USER_TYPE_PRIMARY},
+					SpaceOwner: &userpb.UserId{OpaqueId: "manager-1", Idp: "idp.example.com", Type: userpb.UserType_USER_TYPE_PRIMARY, TenantId: "tenant-1"},
 				}
 
 				_, err := c.finishUpload(ctx, session)
@@ -241,6 +242,7 @@ var _ = Describe("coordinator", func() {
 				Expect(err).ToNot(HaveOccurred())
 				Expect(saved.NodeID()).To(Equal(nodeID))
 				Expect(saved.SpaceOwner().GetOpaqueId()).To(Equal("manager-1"))
+				Expect(saved.SpaceOwner().GetTenantId()).To(Equal("tenant-1"))
 			})
 
 			// The parent went away, or the share was revoked, while bytes were in flight.
@@ -525,9 +527,9 @@ var _ = Describe("coordinator", func() {
 			session := store.New(ctx)
 			session.SetMetadata("providerID", mountID)
 			session.SetMetadata("filename", "report.docx")
-			session.SetStorageValue("SpaceRoot", spaceRoot)
-			session.SetStorageValue("NodeId", nodeID)
-			session.SetStorageValue("NodeParentId", parentID)
+			session.SetStorageValue(StorageKeySpaceRoot, spaceRoot)
+			session.SetStorageValue(StorageKeyNodeID, nodeID)
+			session.SetStorageValue(StorageKeyNodeParentID, parentID)
 			session.SetExecutant(&userpb.User{Id: &userpb.UserId{OpaqueId: "alice"}})
 			session.SetSize(bodyLen)
 			Expect(session.TouchBin()).To(Succeed())
@@ -551,9 +553,9 @@ var _ = Describe("coordinator", func() {
 			session := store.New(ctx)
 			session.SetMetadata("providerID", mountID)
 			session.SetMetadata("filename", "report.docx")
-			session.SetStorageValue("SpaceRoot", spaceRoot)
-			session.SetStorageValue("NodeId", nodeID)
-			session.SetStorageValue("NodeParentId", parentID)
+			session.SetStorageValue(StorageKeySpaceRoot, spaceRoot)
+			session.SetStorageValue(StorageKeyNodeID, nodeID)
+			session.SetStorageValue(StorageKeyNodeParentID, parentID)
 			session.SetExecutant(&userpb.User{Id: &userpb.UserId{OpaqueId: "alice"}})
 			session.SetSize(bodyLen)
 			Expect(session.TouchBin()).To(Succeed())
@@ -583,8 +585,8 @@ var _ = Describe("coordinator", func() {
 		It("rejects a body shorter than the declared length", func() {
 			session := store.New(ctx)
 			session.SetMetadata("providerID", mountID)
-			session.SetStorageValue("SpaceRoot", spaceRoot)
-			session.SetStorageValue("NodeId", nodeID)
+			session.SetStorageValue(StorageKeySpaceRoot, spaceRoot)
+			session.SetStorageValue(StorageKeyNodeID, nodeID)
 			session.SetExecutant(&userpb.User{Id: &userpb.UserId{OpaqueId: "alice"}})
 			Expect(session.TouchBin()).To(Succeed())
 			Expect(session.Persist(ctx)).To(Succeed())
@@ -603,9 +605,9 @@ var _ = Describe("coordinator", func() {
 		It("refuses a chunked upload when no chunk folder is configured", func() {
 			session := store.New(ctx)
 			session.SetMetadata("providerID", mountID)
-			session.SetStorageValue("SpaceRoot", spaceRoot)
-			session.SetStorageValue("NodeId", nodeID)
-			session.SetStorageValue("Chunk", "report.docx-chunking-abc-3-0")
+			session.SetStorageValue(StorageKeySpaceRoot, spaceRoot)
+			session.SetStorageValue(StorageKeyNodeID, nodeID)
+			session.SetStorageValue(StorageKeyChunk, "report.docx-chunking-abc-3-0")
 			session.SetExecutant(&userpb.User{Id: &userpb.UserId{OpaqueId: "alice"}})
 			Expect(session.TouchBin()).To(Succeed())
 			Expect(session.Persist(ctx)).To(Succeed())

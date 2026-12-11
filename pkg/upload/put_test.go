@@ -39,18 +39,18 @@ var _ = Describe("Upload", func() {
 		session.SetMetadata("providerID", mountID)
 		session.SetMetadata("filename", "report.docx")
 		session.SetMetadata("mtime", utils.TimeToOCMtime(utils.TSToTime(utils.TSNow())))
-		session.SetStorageValue("NodeName", "report.docx")
-		session.SetStorageValue("Dir", "/Shares/project")
-		session.SetStorageValue("SpaceRoot", spaceRoot)
-		session.SetStorageValue("NodeParentId", parentID)
-		session.SetStorageValue("NodeId", nodeID)
+		session.SetStorageValue(StorageKeyNodeName, "report.docx")
+		session.SetStorageValue(StorageKeyDir, "/Shares/project")
+		session.SetStorageValue(StorageKeySpaceRoot, spaceRoot)
+		session.SetStorageValue(StorageKeyNodeParentID, parentID)
+		session.SetStorageValue(StorageKeyNodeID, nodeID)
 		session.SetExecutant(&userpb.User{
 			Id:       &userpb.UserId{OpaqueId: "alice", Idp: "idp.example.com"},
 			Username: "alice",
 		})
 		session.SetSize(bodyLen)
 		if chunk != "" {
-			session.SetStorageValue("Chunk", chunk)
+			session.SetStorageValue(StorageKeyChunk, chunk)
 		}
 		Expect(session.TouchBin()).To(Succeed())
 		Expect(session.Persist(ctx)).To(Succeed())
@@ -393,6 +393,7 @@ var _ = Describe("the finish path", func() {
 				OpaqueId: "owner-1",
 				Idp:      "idp.example.com",
 				Type:     userpb.UserType_USER_TYPE_PRIMARY,
+				TenantId: "tenant-1",
 			}
 
 			_, err := c.finishUpload(ctx, session)
@@ -400,6 +401,7 @@ var _ = Describe("the finish path", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(session.SpaceOwner().GetOpaqueId()).To(Equal("owner-1"))
 			Expect(session.SpaceOwner().GetIdp()).To(Equal("idp.example.com"))
+			Expect(session.SpaceOwner().GetTenantId()).To(Equal("tenant-1"))
 		})
 	})
 
