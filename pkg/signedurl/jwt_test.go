@@ -1,9 +1,13 @@
 package signedurl_test
 
 import (
+	"crypto/hkdf"
+	"crypto/sha256"
 	"net/url"
+	"strconv"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -107,5 +111,227 @@ var _ = Describe("JWTSignedURL", func() {
 			Expect(s).To(Equal(subject))
 		})
 
+	})
+
+	Context("with derived keys", func() {
+		const (
+			master  = "master-secret"
+			subject = "user-id"
+			period  = time.Hour
+		)
+		var (
+			now         time.Time
+			clock       = func() time.Time { return now }
+			unsignedURL = "https://example.com/resource?b=2&a=1"
+			newSigner   = func(opts ...signedurl.JWTOption) *signedurl.JWTSignedURL {
+				s, err := signedurl.NewJWTSignedURL(append([]signedurl.JWTOption{
+					signedurl.WithDerivedKeys(master, period),
+					signedurl.WithClock(clock),
+				}, opts...)...)
+				Expect(err).ToNot(HaveOccurred())
+				return s
+			}
+			// forge signs arbitrary claims with the derived key of the given period,
+			// as only a holder of the master secret could.
+			forge = func(claims jwt.MapClaims, kid string, kidPeriod int64) string {
+				key, err := hkdf.Key(sha256.New, []byte(master), nil, "reva signed url key v1|"+strconv.FormatInt(kidPeriod, 10), 32)
+				Expect(err).ToNot(HaveOccurred())
+				t := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+				t.Header["kid"] = kid
+				s, err := t.SignedString(key)
+				Expect(err).ToNot(HaveOccurred())
+				return "https://example.com/resource?a=1&b=2&oc-jwt-sig=" + s
+			}
+			periodOf = func(t time.Time) int64 { return t.UnixNano() / int64(period) }
+		)
+
+		BeforeEach(func() {
+			// 10 minutes into a period
+			now = time.Unix(0, 0).Add(1000*period + 10*time.Minute)
+		})
+
+		It("can be created without a static secret", func() {
+			s, err := signedurl.NewJWTSignedURL(signedurl.WithDerivedKeys(master, 0))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(s).ToNot(BeNil())
+		})
+
+		It("signs with a key id and verifies", func() {
+			signedURL, err := newSigner().Sign(unsignedURL, subject, 30*time.Minute)
+			Expect(err).ToNot(HaveOccurred())
+
+			u, _ := url.Parse(signedURL)
+			token, _, err := jwt.NewParser().ParseUnverified(u.Query().Get("oc-jwt-sig"), jwt.MapClaims{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(token.Header["kid"]).To(Equal(strconv.FormatInt(periodOf(now), 10)))
+
+			s, err := newSigner().Verify(signedURL)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(s).To(Equal(subject))
+		})
+
+		It("rotates the key every period", func() {
+			a, err := newSigner().Sign(unsignedURL, subject, 30*time.Minute)
+			Expect(err).ToNot(HaveOccurred())
+			now = now.Add(period)
+			b, err := newSigner().Sign(unsignedURL, subject, 30*time.Minute)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(a).ToNot(Equal(b))
+		})
+
+		It("accepts the key of the previous period", func() {
+			now = now.Add(period - 11*time.Minute) // last minute of the period
+			signedURL, err := newSigner().Sign(unsignedURL, subject, 30*time.Minute)
+			Expect(err).ToNot(HaveOccurred())
+			now = now.Add(29 * time.Minute) // next period, url not yet expired
+			_, err = newSigner().Verify(signedURL)
+			Expect(err).ToNot(HaveOccurred())
+		})
+
+		It("rejects keys older than the previous period", func() {
+			iat := now.Add(2 * period)
+			now = iat.Add(5 * time.Minute)
+			signedURL := forge(jwt.MapClaims{
+				"sub": subject, "iat": iat.Unix(), "exp": iat.Add(30 * time.Minute).Unix(),
+				"target_url": "https://example.com/resource?a=1&b=2",
+			}, strconv.FormatInt(periodOf(iat)-2, 10), periodOf(iat)-2)
+			_, err := newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(ContainSubstring("key id out of range")))
+		})
+
+		It("rejects keys of future periods", func() {
+			signedURL := forge(jwt.MapClaims{
+				"sub": subject, "iat": now.Unix(), "exp": now.Add(30 * time.Minute).Unix(),
+				"target_url": "https://example.com/resource?a=1&b=2",
+			}, strconv.FormatInt(periodOf(now)+1, 10), periodOf(now)+1)
+			_, err := newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(ContainSubstring("key id out of range")))
+		})
+
+		It("tolerates a signer clock that is slightly ahead at a period boundary", func() {
+			now = now.Add(period - 10*time.Minute - 30*time.Second) // 30s before the next period
+			signer := newSigner(signedurl.WithClock(func() time.Time { return now.Add(45 * time.Second) }))
+			signedURL, err := signer.Sign(unsignedURL, subject, 30*time.Minute)
+			Expect(err).ToNot(HaveOccurred())
+			_, err = newSigner().Verify(signedURL)
+			Expect(err).ToNot(HaveOccurred())
+		})
+
+		It("rejects urls signed with a different master secret", func() {
+			other, err := signedurl.NewJWTSignedURL(signedurl.WithDerivedKeys("other-master", period), signedurl.WithClock(clock))
+			Expect(err).ToNot(HaveOccurred())
+			signedURL, err := other.Sign(unsignedURL, subject, 30*time.Minute)
+			Expect(err).ToNot(HaveOccurred())
+			_, err = newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(signedurl.SignatureVerificationError{}))
+		})
+
+		It("rejects urls signed with the master secret itself", func() {
+			static, err := signedurl.NewJWTSignedURL(signedurl.WithSecret(master), signedurl.WithClock(clock))
+			Expect(err).ToNot(HaveOccurred())
+			signedURL, err := static.Sign(unsignedURL, subject, 30*time.Minute)
+			Expect(err).ToNot(HaveOccurred())
+			_, err = newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(ContainSubstring("missing key id")))
+		})
+
+		It("rejects a non numeric key id", func() {
+			signedURL := forge(jwt.MapClaims{
+				"sub": subject, "iat": now.Unix(), "exp": now.Add(30 * time.Minute).Unix(),
+				"target_url": "https://example.com/resource?a=1&b=2",
+			}, "current", periodOf(now))
+			_, err := newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(ContainSubstring("invalid key id")))
+		})
+
+		It("refuses to sign without a subject", func() {
+			_, err := newSigner().Sign(unsignedURL, "", 30*time.Minute)
+			Expect(err).To(MatchError(ContainSubstring("subject must not be empty")))
+		})
+
+		It("refuses to sign a ttl longer than the rotation period", func() {
+			_, err := newSigner().Sign(unsignedURL, subject, period+time.Second)
+			Expect(err).To(MatchError(ContainSubstring("ttl must not exceed")))
+		})
+
+		It("rejects a token without a subject", func() {
+			signedURL := forge(jwt.MapClaims{
+				"iat": now.Unix(), "exp": now.Add(30 * time.Minute).Unix(),
+				"target_url": "https://example.com/resource?a=1&b=2",
+			}, strconv.FormatInt(periodOf(now), 10), periodOf(now))
+			_, err := newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(ContainSubstring("missing subject")))
+		})
+
+		It("rejects a token without iat", func() {
+			signedURL := forge(jwt.MapClaims{
+				"sub": subject, "exp": now.Add(30 * time.Minute).Unix(),
+				"target_url": "https://example.com/resource?a=1&b=2",
+			}, strconv.FormatInt(periodOf(now), 10), periodOf(now))
+			_, err := newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(ContainSubstring("missing iat or exp")))
+		})
+
+		It("rejects a token issued in the future", func() {
+			iat := now.Add(10 * time.Minute)
+			signedURL := forge(jwt.MapClaims{
+				"sub": subject, "iat": iat.Unix(), "exp": iat.Add(30 * time.Minute).Unix(),
+				"target_url": "https://example.com/resource?a=1&b=2",
+			}, strconv.FormatInt(periodOf(now), 10), periodOf(now))
+			_, err := newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(ContainSubstring("token used before issued")))
+		})
+
+		It("rejects a token whose lifetime exceeds the rotation period", func() {
+			signedURL := forge(jwt.MapClaims{
+				"sub": subject, "iat": now.Unix(), "exp": now.Add(period + time.Minute).Unix(),
+				"target_url": "https://example.com/resource?a=1&b=2",
+			}, strconv.FormatInt(periodOf(now), 10), periodOf(now))
+			_, err := newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(ContainSubstring("lifetime exceeds")))
+		})
+
+		It("rejects an expired url", func() {
+			signedURL, err := newSigner().Sign(unsignedURL, subject, 5*time.Minute)
+			Expect(err).ToNot(HaveOccurred())
+			now = now.Add(6 * time.Minute)
+			_, err = newSigner().Verify(signedURL)
+			Expect(err).To(MatchError(ContainSubstring("token is expired")))
+		})
+
+		It("rejects other signing algorithms", func() {
+			t := jwt.NewWithClaims(jwt.SigningMethodHS512, jwt.MapClaims{
+				"sub": subject, "iat": now.Unix(), "exp": now.Add(30 * time.Minute).Unix(),
+				"target_url": "https://example.com/resource?a=1&b=2",
+			})
+			t.Header["kid"] = strconv.FormatInt(periodOf(now), 10)
+			key, err := hkdf.Key(sha256.New, []byte(master), nil, "reva signed url key v1|"+strconv.FormatInt(periodOf(now), 10), 32)
+			Expect(err).ToNot(HaveOccurred())
+			s, err := t.SignedString(key)
+			Expect(err).ToNot(HaveOccurred())
+			_, err = newSigner().Verify("https://example.com/resource?a=1&b=2&oc-jwt-sig=" + s)
+			Expect(err).To(MatchError(ContainSubstring("signing method HS512 is invalid")))
+		})
+
+		Context("during the migration from a static secret", func() {
+			It("still verifies urls signed with the static secret", func() {
+				static, err := signedurl.NewJWTSignedURL(signedurl.WithSecret("legacy"), signedurl.WithClock(clock))
+				Expect(err).ToNot(HaveOccurred())
+				signedURL, err := static.Sign(unsignedURL, subject, 30*time.Minute)
+				Expect(err).ToNot(HaveOccurred())
+				s, err := newSigner(signedurl.WithSecret("legacy")).Verify(signedURL)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(s).To(Equal(subject))
+			})
+
+			It("signs with the derived key, not the static secret", func() {
+				signedURL, err := newSigner(signedurl.WithSecret("legacy")).Sign(unsignedURL, subject, 30*time.Minute)
+				Expect(err).ToNot(HaveOccurred())
+				static, err := signedurl.NewJWTSignedURL(signedurl.WithSecret("legacy"), signedurl.WithClock(clock))
+				Expect(err).ToNot(HaveOccurred())
+				_, err = static.Verify(signedURL)
+				Expect(err).To(MatchError(ContainSubstring("unexpected key id")))
+			})
+		})
 	})
 })

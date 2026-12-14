@@ -109,9 +109,16 @@ func NewWith(conf *config.Config, ls LockSystem, _ *zerolog.Logger, selector poo
 	conf.Init()
 
 	var signer signedurl.Signer
-	if conf.URLSigningSharedSecret != "" {
+	var signerOpts []signedurl.JWTOption
+	switch {
+	case conf.JWTSecret != "":
+		signerOpts = append(signerOpts, signedurl.WithDerivedKeys(conf.JWTSecret, signedurl.DefaultKeyRotationPeriod))
+	case conf.URLSigningSharedSecret != "":
+		signerOpts = append(signerOpts, signedurl.WithSecret(conf.URLSigningSharedSecret))
+	}
+	if len(signerOpts) > 0 {
 		var err error
-		signer, err = signedurl.NewJWTSignedURL(signedurl.WithSecret(conf.URLSigningSharedSecret))
+		signer, err = signedurl.NewJWTSignedURL(signerOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize URL signer: %w", err)
 		}
