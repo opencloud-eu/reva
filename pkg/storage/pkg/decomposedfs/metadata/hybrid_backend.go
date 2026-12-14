@@ -191,6 +191,7 @@ func (b HybridBackend) getAll(ctx context.Context, n MetadataNode, skipOffloaded
 		_ = b.metaCache.RemoveMetadata(b.cacheKey(n))
 		return nil, err
 	}
+	XTrace("PUSH", n.InternalPath(), attribs)
 	if err := b.metaCache.PushToCache(b.cacheKey(n), attribs); err != nil {
 		return nil, err
 	}
@@ -358,6 +359,7 @@ func (b HybridBackend) SetMultiple(ctx context.Context, n MetadataNode, attribs 
 			return err
 		}
 	}
+	XTrace("SET", path, attribs)
 	xerrs := 0
 	total := 0
 	var xerr error

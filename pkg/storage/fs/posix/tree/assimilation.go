@@ -1226,7 +1226,8 @@ func (t *Tree) reloadCache(n *assimilationNode) error {
 	if err := backend.InvalidateCache(context.Background(), n); err != nil {
 		return err
 	}
-	_, err = backend.All(context.Background(), n)
+	all, err := backend.All(context.Background(), n)
+	metadata.XTrace("RELOADED", n.path, all)
 	return err
 }
 
