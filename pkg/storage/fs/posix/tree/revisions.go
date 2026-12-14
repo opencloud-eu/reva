@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
@@ -53,8 +54,12 @@ func (tp *Tree) CreateRevision(ctx context.Context, n *node.Node, version string
 		return "", err
 	}
 
-	// copy file content to version node
-	sf, err := os.OpenFile(n.InternalPath(), os.O_RDONLY, 0)
+	// copy file content to version node, not through a symlink that replaced the file on
+	// disk, see Blobstore.Download
+	sf, err := os.OpenFile(n.InternalPath(), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return "", errors.Wrapf(err, "could not create a revision of '%s': symlinks are not followed", n.InternalPath())
+	}
 	if err != nil {
 		return "", err
 	}

@@ -490,3 +490,34 @@ var _ = Describe("Switching to the group of a space for the revision cleanup", f
 		Expect(ctx.Value(decomposedfs.CtxKeySpaceGID)).To(BeNil())
 	})
 })
+
+var _ = Describe("CreateRevision of a file replaced by a symlink on disk", func() {
+	It("does not copy through the symlink", func() {
+		env := non_watching_env
+		dir1, err := env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+			ResourceId: env.SpaceRootRes,
+			Path:       "dir1",
+		})
+		Expect(err).ToNot(HaveOccurred())
+		n, err := env.CreateTestFile(uuid.NewString(), "", dir1.ID, dir1.SpaceID, 0)
+		Expect(err).ToNot(HaveOccurred())
+
+		// a file outside of the storage tree that no user of the storage may reach
+		secretPath := filepath.Join(GinkgoT().TempDir(), "secret.txt")
+		Expect(os.WriteFile(secretPath, []byte("not for the users of the storage"), 0600)).To(Succeed())
+
+		// replace the file with a symlink, the way someone with write access to the tree
+		// on disk could; the rename keeps the cached id -> path mapping valid
+		staging := n.InternalPath() + ".staging"
+		Expect(os.Symlink(secretPath, staging)).To(Succeed())
+		Expect(os.Rename(staging, n.InternalPath())).To(Succeed())
+		DeferCleanup(os.Remove, n.InternalPath())
+
+		_, err = env.Tree.CreateRevision(env.Ctx, n, time.Now().UTC().Format(time.RFC3339Nano))
+		Expect(err).To(MatchError(syscall.ELOOP))
+
+		revs, err := env.Tree.ListRevisions(env.Ctx, n)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(revs).To(BeEmpty())
+	})
+})

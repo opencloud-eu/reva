@@ -230,7 +230,12 @@ func (bs *Blobstore) UploadFromReader(n *node.Node, r io.Reader, size int64) err
 
 // Download retrieves a blob from the blobstore for reading
 func (bs *Blobstore) Download(node *node.Node) (io.ReadCloser, error) {
-	file, err := os.Open(node.InternalPath())
+	// O_NOFOLLOW: a file in the tree can be replaced with a symlink on disk after it was
+	// assimilated, and reading through it would serve whatever the symlink points at
+	file, err := os.OpenFile(node.InternalPath(), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, errors.Wrapf(err, "could not read blob '%s': symlinks are not followed", node.InternalPath())
+	}
 	if err != nil {
 		return nil, errors.Wrapf(err, "could not read blob '%s'", node.InternalPath())
 	}

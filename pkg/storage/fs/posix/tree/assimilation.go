@@ -895,7 +895,12 @@ assimilate:
 			defer func() {
 				_ = w.Close()
 			}()
-			r, err := os.OpenFile(path, os.O_RDONLY, 0600)
+			// not through a symlink that replaced the file since it was checked above
+			r, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			if errors.Is(err, syscall.ELOOP) {
+				t.log.Error().Err(err).Str("path", path).Msg("could not open file for reading: symlinks are not followed")
+				return
+			}
 			if err != nil {
 				t.log.Error().Err(err).Str("path", path).Msg("could not open file for reading")
 				return
