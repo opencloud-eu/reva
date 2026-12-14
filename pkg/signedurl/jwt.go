@@ -1,19 +1,22 @@
 package signedurl
 
 import (
+	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
-	// DefaultKeyRotationPeriod is how long a derived signing key is used for signing.
+	// DefaultKeyRotationPeriod is how long a derived key pair is used for signing.
 	// Verification accepts the key of the current and of the previous period, so a
 	// derived key is accepted for at most two periods.
 	DefaultKeyRotationPeriod = time.Hour
@@ -21,14 +24,29 @@ const (
 	// clockSkew is the tolerated clock difference between the signer and the verifier.
 	clockSkew = time.Minute
 
+	// KeyIDPrefix marks the key ids of the url signing keys, so they can share a key
+	// set with keys for other purposes.
+	KeyIDPrefix = "url-"
+
+	// JWKSPath is where the service that signs URLs publishes the public keys as a
+	// JSON Web Key Set.
+	JWKSPath = "/.well-known/jwks.json"
+
 	// derivedKeyInfo separates the derived url signing keys from any other use of the
 	// master secret. Change the version suffix to invalidate all derived keys.
-	derivedKeyInfo = "reva signed url key v1|"
+	derivedKeyInfo = "reva signed url ed25519 v1|"
 )
+
+// KeyResolver returns the public key for a key id. It is used by verifiers that do
+// not know the master secret, e.g. because they only get the published public keys.
+type KeyResolver func(kid string) (ed25519.PublicKey, error)
 
 // JWTSignedURL implements the Signer and Verifier interfaces using JWT for signing URLs.
 type JWTSignedURL struct {
 	JWTOptions
+
+	mu   sync.Mutex
+	keys map[int64]ed25519.PrivateKey
 }
 
 type claims struct {
@@ -41,9 +59,10 @@ type JWTOption func(o *JWTOptions)
 
 // JWTOptions defines the available options for this package.
 type JWTOptions struct {
-	secret       string           // Static secret, used for signing when no master secret is set and for verifying JWTs without a key id
-	masterSecret string           // Secret the rotating signing keys are derived from
-	period       time.Duration    // How long a derived key is used for signing
+	secret       string           // Static HS256 secret, used for signing when no master secret is set and for verifying JWTs without a key id
+	masterSecret string           // Secret the rotating key pairs are derived from
+	resolver     KeyResolver      // Resolves public keys for verifiers without the master secret
+	period       time.Duration    // How long a derived key pair is used for signing
 	queryParam   string           // Name of the query parameter for the signature
 	now          func() time.Time // Clock, replaceable in tests
 }
@@ -54,7 +73,7 @@ func NewJWTSignedURL(opts ...JWTOption) (*JWTSignedURL, error) {
 		o(&opt)
 	}
 
-	if opt.secret == "" && opt.masterSecret == "" {
+	if opt.secret == "" && opt.masterSecret == "" && opt.resolver == nil {
 		return nil, ErrInvalidKey
 	}
 
@@ -70,23 +89,34 @@ func NewJWTSignedURL(opts ...JWTOption) (*JWTSignedURL, error) {
 		opt.now = time.Now
 	}
 
-	return &JWTSignedURL{opt}, nil
+	return &JWTSignedURL{JWTOptions: opt, keys: map[int64]ed25519.PrivateKey{}}, nil
 }
 
-// WithSecret sets a static secret. Without WithDerivedKeys it is used for signing and
-// verifying. With WithDerivedKeys it is only used to verify JWTs that carry no key id,
-// i.e. URLs that were signed before the switch to derived keys.
+// WithSecret sets a static HS256 secret. Without WithDerivedKeys it is used for
+// signing and verifying. Otherwise it only verifies JWTs that carry no key id, i.e.
+// URLs that were signed before the switch to derived keys.
 func WithSecret(secret string) JWTOption {
 	return func(o *JWTOptions) {
 		o.secret = secret
 	}
 }
 
-// WithDerivedKeys signs URLs with keys that are derived from the master secret and
-// change every rotation period. A period of zero uses DefaultKeyRotationPeriod.
+// WithDerivedKeys signs URLs with Ed25519 key pairs that are derived from the master
+// secret and change every rotation period. A period of zero uses
+// DefaultKeyRotationPeriod.
 func WithDerivedKeys(masterSecret string, period time.Duration) JWTOption {
 	return func(o *JWTOptions) {
 		o.masterSecret = masterSecret
+		o.period = period
+	}
+}
+
+// WithKeyResolver verifies URLs signed with derived keys by looking up their public
+// keys, so the verifier does not need the master secret. The period must match the
+// one of the signer, zero uses DefaultKeyRotationPeriod.
+func WithKeyResolver(resolver KeyResolver, period time.Duration) JWTOption {
+	return func(o *JWTOptions) {
+		o.resolver = resolver
 		o.period = period
 	}
 }
@@ -104,13 +134,54 @@ func WithClock(now func() time.Time) JWTOption {
 	}
 }
 
+// keyID returns the key id of the key pair of the given period.
+func keyID(period int64) string {
+	return KeyIDPrefix + strconv.FormatInt(period, 10)
+}
+
 // periodOf returns the number of the rotation period t falls in.
 func (j *JWTSignedURL) periodOf(t time.Time) int64 {
 	return t.UnixNano() / int64(j.period)
 }
 
-func (j *JWTSignedURL) derivedKey(period int64) ([]byte, error) {
-	return hkdf.Key(sha256.New, []byte(j.masterSecret), nil, derivedKeyInfo+strconv.FormatInt(period, 10), 32)
+// privateKey returns the key pair derived for the given period.
+func (j *JWTSignedURL) privateKey(period int64) (ed25519.PrivateKey, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if k, ok := j.keys[period]; ok {
+		return k, nil
+	}
+	seed, err := hkdf.Key(sha256.New, []byte(j.masterSecret), nil, derivedKeyInfo+strconv.FormatInt(period, 10), ed25519.SeedSize)
+	if err != nil {
+		return nil, err
+	}
+	k := ed25519.NewKeyFromSeed(seed)
+	// keep only the keys of the periods that can still be in use
+	for p := range j.keys {
+		if p < period-2 || p > period+2 {
+			delete(j.keys, p)
+		}
+	}
+	j.keys[period] = k
+	return k, nil
+}
+
+// PublicKeys returns the public keys of the previous, the current and the next
+// period, by key id. Only available with WithDerivedKeys.
+func (j *JWTSignedURL) PublicKeys() (map[string]ed25519.PublicKey, error) {
+	if j.masterSecret == "" {
+		return nil, errors.New("no derived keys configured")
+	}
+	cur := j.periodOf(j.now())
+	keys := make(map[string]ed25519.PublicKey, 3)
+	for p := cur - 1; p <= cur+1; p++ {
+		k, err := j.privateKey(p)
+		if err != nil {
+			return nil, err
+		}
+		keys[keyID(p)] = k.Public().(ed25519.PublicKey)
+	}
+	return keys, nil
 }
 
 // Sign signs a URL using JWT with a specified time-to-live (ttl).
@@ -132,10 +203,10 @@ func (j *JWTSignedURL) Sign(unsignedURL, subject string, ttl time.Duration) (str
 			Subject:   subject,
 		},
 	}
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, c)
 
-	key := []byte(j.secret)
-	if j.masterSecret != "" {
+	var signedToken string
+	switch {
+	case j.masterSecret != "":
 		if subject == "" {
 			return "", NewSignedURLError(nil, "subject must not be empty")
 		}
@@ -143,38 +214,58 @@ func (j *JWTSignedURL) Sign(unsignedURL, subject string, ttl time.Duration) (str
 			return "", NewSignedURLError(nil, "ttl must not exceed the key rotation period")
 		}
 		period := j.periodOf(now)
-		token.Header["kid"] = strconv.FormatInt(period, 10)
-		if key, err = j.derivedKey(period); err != nil {
+		key, err := j.privateKey(period)
+		if err != nil {
 			return "", fmt.Errorf("deriving signing key failed: %w", err)
 		}
+		token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, c)
+		token.Header["kid"] = keyID(period)
+		signedToken, err = token.SignedString(key)
+		if err != nil {
+			return "", fmt.Errorf("signing failed: %w", err)
+		}
+	case j.secret != "":
+		signedToken, err = jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString([]byte(j.secret))
+		if err != nil {
+			return "", fmt.Errorf("signing failed: %w", err)
+		}
+	default:
+		return "", NewSignedURLError(nil, "no signing key configured")
 	}
 
-	signedToken, err := token.SignedString(key)
-	if err != nil {
-		return "", fmt.Errorf("signing failed: %w", err)
-	}
 	query.Set(j.queryParam, signedToken)
 	u.RawQuery = query.Encode()
 	return u.String(), nil
 }
 
-// keyFor returns the key to verify the token with.
+// keyFor returns the key to verify the token with. Tokens with a key id must be
+// signed with a derived Ed25519 key, tokens without one with the static secret.
 func (j *JWTSignedURL) keyFor(token *jwt.Token) (any, error) {
 	kid, ok := token.Header["kid"]
 	if !ok {
 		if j.secret == "" {
 			return nil, errors.New("missing key id")
 		}
+		if token.Method != jwt.SigningMethodHS256 {
+			return nil, errors.New("unexpected signing method")
+		}
 		return []byte(j.secret), nil
 	}
-	if j.masterSecret == "" {
+	if token.Method != jwt.SigningMethodEdDSA {
+		return nil, errors.New("unexpected signing method")
+	}
+	if j.masterSecret == "" && j.resolver == nil {
 		return nil, errors.New("unexpected key id")
 	}
 	s, ok := kid.(string)
 	if !ok {
 		return nil, errors.New("invalid key id")
 	}
-	period, err := strconv.ParseInt(s, 10, 64)
+	n, ok := strings.CutPrefix(s, KeyIDPrefix)
+	if !ok {
+		return nil, errors.New("invalid key id")
+	}
+	period, err := strconv.ParseInt(n, 10, 64)
 	if err != nil {
 		return nil, errors.New("invalid key id")
 	}
@@ -184,7 +275,14 @@ func (j *JWTSignedURL) keyFor(token *jwt.Token) (any, error) {
 	if period < j.periodOf(now.Add(-j.period)) || period > j.periodOf(now.Add(clockSkew)) {
 		return nil, errors.New("key id out of range")
 	}
-	return j.derivedKey(period)
+	if j.masterSecret != "" {
+		k, err := j.privateKey(period)
+		if err != nil {
+			return nil, err
+		}
+		return k.Public(), nil
+	}
+	return j.resolver(s)
 }
 
 // Verify verifies a signed URL using a JWT. Returns the subject of the JWT if verification is successful.
@@ -199,7 +297,7 @@ func (j *JWTSignedURL) Verify(signedURL string) (string, error) {
 		return "", NewSignatureVerificationError(errors.New("no signature in url"))
 	}
 	token, err := jwt.ParseWithClaims(tokenString, &claims{}, j.keyFor,
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg(), jwt.SigningMethodEdDSA.Alg()}),
 		jwt.WithTimeFunc(j.now),
 	)
 	if err != nil {
