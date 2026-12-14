@@ -104,6 +104,9 @@ type scanItem struct {
 	Path          string
 	Recurse       bool
 	RefreshParent bool
+	// Recount walks Path to count its tree size again, also when Path is a known directory that didn't change
+	// (assimilating it skips such directories). See recountLater.
+	Recount bool
 	// reloaded remembers the nodes whose metadata cache a walk reloaded already. Nil outside of a walk.
 	reloaded *reloadedNodes
 }
@@ -118,6 +121,10 @@ type Tree struct {
 	lookup         *lookup.Lookup
 	idResolver     IDResolver                // points at the lookup but can be overridden for testing
 	assimilateFunc func(item scanItem) error // function to call to assimilate a node, can be overridden for testing
+	// called by WarmupIDCache after the walk, before it writes the tree sizes; for tests only
+	warmupWalked func(root string)
+	// called by WarmupIDCache before each of its own assimilations; for tests only
+	warmupAssimilating func(path string)
 
 	options *options.Options
 	Ignorer *ignore.Ignorer

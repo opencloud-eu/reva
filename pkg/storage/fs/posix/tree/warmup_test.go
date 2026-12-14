@@ -4,13 +4,17 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
+
+	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/pkg/xattr"
 
 	posixhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/tree"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
 )
@@ -318,6 +322,118 @@ var _ = Describe("WarmupIDCache", func() {
 			Expect(treesize(spaceRoot)).To(Equal(rootSize))
 		})
 	})
+
+	// https://github.com/opencloud-eu/reva/issues/1167
+	Describe("racing with a change", func() {
+		var sub, file string
+
+		nodeOf := func(p string) *node.Node {
+			rel, err := filepath.Rel(spaceRoot, p)
+			Expect(err).ToNot(HaveOccurred())
+			n, err := env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes, Path: "./" + rel})
+			Expect(err).ToNot(HaveOccurred())
+			return n
+		}
+
+		// setTreeSize stores a wrong tree size through the metadata backend: an xattr set behind its back would not
+		// be seen through its cache
+		setTreeSize := func(p, size string) {
+			Expect(env.Lookup.MetadataBackend().Set(env.Ctx, nodeOf(p), prefixes.TreesizeAttr, []byte(size))).To(Succeed())
+		}
+
+		// treeSizes returns the tree sizes of sub/nested and sub
+		treeSizes := func() []uint64 {
+			var sizes []uint64
+			for _, p := range []string{filepath.Join(sub, "nested"), sub} {
+				size, err := nodeOf(p).GetTreeSize(env.Ctx)
+				Expect(err).ToNot(HaveOccurred())
+				sizes = append(sizes, size)
+			}
+			return sizes
+		}
+
+		BeforeEach(func() {
+			sub = filepath.Join(spaceRoot, "sub")
+			file = filepath.Join(sub, "nested", "file.txt")
+			Expect(os.MkdirAll(filepath.Dir(file), 0700)).To(Succeed())
+			Expect(os.WriteFile(file, []byte("hello"), 0600)).To(Succeed())
+			Expect(env.Tree.WarmupIDCache(spaceRoot, true, false)).To(Succeed())
+			Expect(treeSizes()).To(Equal([]uint64{5, 5}))
+		})
+
+		It("keeps the tree sizes of a change that propagated after the walk counted the file", func() {
+			walked, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			releaseWalk := func() { releaseOnce.Do(func() { close(release) }) }
+			DeferCleanup(releaseWalk) // a failing assertion before the release must not leave the walk blocked
+			env.Tree.SetWarmupWalkedForTest(func(root string) {
+				if root == sub {
+					close(walked)
+					<-release
+				}
+			})
+			rootSize, err := nodeOf(spaceRoot).GetTreeSize(env.Ctx)
+			Expect(err).ToNot(HaveOccurred())
+			done := make(chan error)
+			go func() { done <- env.Tree.WarmupIDCache(sub, true, false) }()
+			Eventually(walked).Should(BeClosed())
+
+			// the walk counted 5 bytes, now the file changes before the walk stores the tree sizes
+			Expect(os.WriteFile(file, []byte("hello, changed world"), 0600)).To(Succeed())
+			Expect(env.Tree.AssimilateForTest(file)).To(Succeed())
+			Expect(treeSizes()).To(Equal([]uint64{20, 20}))
+			Expect(nodeOf(spaceRoot).GetTreeSize(env.Ctx)).To(Equal(rootSize + 15))
+
+			releaseWalk()
+			Eventually(done).Should(Receive(BeNil()))
+			Expect(treeSizes()).To(Equal([]uint64{20, 20}))
+			// sub is the root of the walk: no size difference of a stale count must reach the directories above it
+			Expect(nodeOf(spaceRoot).GetTreeSize(env.Ctx)).To(Equal(rootSize + 15))
+
+			By("counting the directories again in the recount the walk queued")
+			env.Tree.SetWarmupWalkedForTest(nil)
+			setTreeSize(sub, "0")
+			Expect(treeSizes()).To(Equal([]uint64{20, 0}))
+			// sub is known and didn't change: assimilating it skips it, the recount walks it anyway
+			Expect(env.Tree.AssimilateForTest(sub)).To(MatchError(tree.ErrSkipAlreadyKnownForTest))
+			env.Tree.RecountForTest(sub)
+			Expect(treeSizes()).To(Equal([]uint64{20, 20}))
+		})
+
+		It("keeps a change that propagated before one of its own assimilations", func() {
+			// the walk visits sub before z, and assimilates z/new.txt after the change to sub/nested/file.txt
+			newFile := filepath.Join(spaceRoot, "z", "new.txt")
+			Expect(os.MkdirAll(filepath.Dir(newFile), 0700)).To(Succeed())
+			Expect(env.Tree.WarmupIDCache(spaceRoot, true, false)).To(Succeed())
+			Expect(os.WriteFile(newFile, []byte("abc"), 0600)).To(Succeed())
+			rootSize, err := nodeOf(spaceRoot).GetTreeSize(env.Ctx)
+			Expect(err).ToNot(HaveOccurred())
+
+			env.Tree.SetWarmupAssimilatingForTest(func(path string) {
+				if path == newFile {
+					Expect(os.WriteFile(file, []byte("hello, changed world"), 0600)).To(Succeed())
+					Expect(env.Tree.AssimilateForTest(file)).To(Succeed())
+				}
+			})
+			Expect(env.Tree.WarmupIDCache(spaceRoot, true, false)).To(Succeed())
+
+			// taking over the tree attributes of the space root after assimilating z/new.txt must not hide the
+			// change to file.txt: the walk counted file.txt with 5 bytes
+			Expect(nodeOf(spaceRoot).GetTreeSize(env.Ctx)).To(Equal(rootSize + 15 + 3))
+			Expect(treeSizes()).To(Equal([]uint64{20, 20}))
+		})
+
+		It("keeps the tree sizes of directories it changed itself by assimilating", func() {
+			// a wrong tree size the walk corrects, and a new file the walk assimilates, which propagates to sub
+			setTreeSize(sub, "100")
+			Expect(os.WriteFile(filepath.Join(sub, "b.txt"), []byte("abc"), 0600)).To(Succeed())
+
+			Expect(env.Tree.WarmupIDCache(spaceRoot, true, false)).To(Succeed())
+
+			Expect(treeSizes()).To(Equal([]uint64{5, 8}))
+		})
+	})
+
 })
 
 var _ = Describe("WarmupIDCache with actions in the space path template", func() {
