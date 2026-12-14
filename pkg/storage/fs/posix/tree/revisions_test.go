@@ -5,6 +5,7 @@ package tree_test
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
 	helpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
@@ -254,6 +256,32 @@ var _ = Describe("Revisions", func() {
 
 			Expect(listKeys()).To(ConsistOf(keys[0], keys[1]))
 		})
+	})
+
+	It("downloads a revision through the blobstore", func() {
+		env := non_watching_env
+		call := env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).Return(&provider.ResourcePermissions{
+			Stat:                 true,
+			ListFileVersions:     true,
+			InitiateFileDownload: true,
+		}, nil)
+		DeferCleanup(call.Unset)
+		// the real blobstore: DownloadRevision builds a node of its own for the revision,
+		// which the mock wouldn't really read
+		bs, err := blobstore.New(env.Root)
+		Expect(err).ToNot(HaveOccurred())
+		download := env.Blobstore.On("Download", mock.Anything).Return(bs.Download, nil)
+		DeferCleanup(download.Unset)
+
+		Expect(os.WriteFile(revisionNode(keys[0]).InternalPath(), []byte("revision content"), 0600)).To(Succeed())
+
+		ref := &provider.Reference{ResourceId: &provider.ResourceId{SpaceId: n.SpaceID, OpaqueId: n.ID}}
+		_, reader, err := env.Fs.DownloadRevision(env.Ctx, ref, keys[0], func(*provider.ResourceInfo) bool { return true })
+		Expect(err).ToNot(HaveOccurred())
+		defer func() {
+			_ = reader.Close()
+		}()
+		Expect(io.ReadAll(reader)).To(Equal([]byte("revision content")))
 	})
 
 	Describe("a revision deleted by another process", func() {
@@ -542,12 +570,12 @@ var _ = Describe("CreateRevision of a file replaced by a symlink on disk", func(
 		// folder back afterwards.
 		moved := dir.InternalPath() + ".moved"
 		Expect(os.Rename(dir.InternalPath(), moved)).To(Succeed())
-		Expect(os.Symlink(outside, dir.InternalPath())).To(Succeed())
 		DeferCleanup(func() {
-			Expect(os.Remove(dir.InternalPath())).To(Succeed())
+			_ = os.Remove(dir.InternalPath())
 			Expect(os.Rename(moved, dir.InternalPath())).To(Succeed())
 			Expect(os.Remove(n.InternalPath())).To(Succeed())
 		})
+		Expect(os.Symlink(outside, dir.InternalPath())).To(Succeed())
 
 		_, err = env.Tree.CreateRevision(env.Ctx, n, time.Now().UTC().Format(time.RFC3339Nano))
 		Expect(err).To(MatchError(syscall.ELOOP))

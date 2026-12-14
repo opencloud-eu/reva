@@ -251,6 +251,12 @@ func (n *BaseNode) SetLockHeld(held bool) {
 	n.lock.Release()
 }
 
+// InternalSpaceRoot returns the internal path of the root of the Node's space. Unlike
+// n.SpaceRoot of a Node, it is available for every node, however it was created.
+func (n *BaseNode) InternalSpaceRoot() string {
+	return n.lu.InternalSpaceRoot(n.SpaceID)
+}
+
 // InternalPath returns the internal path of the Node
 func (n *BaseNode) InternalPath() string {
 	if len(n.internalPath) > 0 && n.ID == n.internalPathID {

@@ -234,7 +234,7 @@ func (bs *Blobstore) UploadFromReader(n *node.Node, r io.Reader, size int64) err
 func (bs *Blobstore) Download(node *node.Node) (io.ReadCloser, error) {
 	// a file or a folder above it can be replaced with a symlink on disk after it was
 	// assimilated, and reading through it would serve whatever the symlink points at
-	file, err := spacefs.Open(node.SpaceRoot.InternalPath(), node.InternalPath(), os.O_RDONLY)
+	file, err := spacefs.Open(node.InternalSpaceRoot(), node.InternalPath(), os.O_RDONLY)
 	if errors.Is(err, syscall.ELOOP) {
 		return nil, errors.Wrapf(err, "could not read blob '%s': symlinks are not followed", node.InternalPath())
 	}

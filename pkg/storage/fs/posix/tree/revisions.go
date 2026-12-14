@@ -57,7 +57,7 @@ func (tp *Tree) CreateRevision(ctx context.Context, n *node.Node, version string
 
 	// copy file content to version node, not through a symlink that replaced the file or a
 	// folder above it on disk, see Blobstore.Download
-	sf, err := spacefs.Open(n.SpaceRoot.InternalPath(), n.InternalPath(), os.O_RDONLY)
+	sf, err := spacefs.Open(n.InternalSpaceRoot(), n.InternalPath(), os.O_RDONLY)
 	if errors.Is(err, syscall.ELOOP) {
 		return "", errors.Wrapf(err, "could not create a revision of '%s': symlinks are not followed", n.InternalPath())
 	}

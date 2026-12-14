@@ -886,7 +886,7 @@ assimilate:
 			// a symlink that replaced it or a folder above it since it was checked above: if that
 			// fails, no empty '.CURRENT' is left behind, which the next change would turn into an
 			// empty revision.
-			r, err := spacefs.Open(n.SpaceRoot.InternalPath(), path, os.O_RDONLY)
+			r, err := spacefs.Open(n.InternalSpaceRoot(), path, os.O_RDONLY)
 			if errors.Is(err, syscall.ELOOP) {
 				t.log.Error().Err(err).Str("path", path).Msg("could not open file for reading: symlinks are not followed")
 				return
