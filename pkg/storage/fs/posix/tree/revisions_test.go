@@ -520,4 +520,36 @@ var _ = Describe("CreateRevision of a file replaced by a symlink on disk", func(
 		Expect(err).ToNot(HaveOccurred())
 		Expect(revs).To(BeEmpty())
 	})
+
+	It("does not copy through a folder replaced by a symlink", func() {
+		env := non_watching_env
+		dir, err := env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+			ResourceId: env.SpaceRootRes,
+			Path:       "dir1/subdir1",
+		})
+		Expect(err).ToNot(HaveOccurred())
+		name := uuid.NewString()
+		n, err := env.CreateTestFile(name, "", dir.ID, dir.SpaceID, 0)
+		Expect(err).ToNot(HaveOccurred())
+
+		// a folder outside of the storage tree with a file of the same name in it, that no
+		// user of the storage may reach
+		outside := GinkgoT().TempDir()
+		Expect(os.WriteFile(filepath.Join(outside, name), []byte("not for the users of the storage"), 0600)).To(Succeed())
+
+		// move the folder away and put a symlink in its place; the cached id -> path
+		// mapping of the file still points into it. The environment is shared, so put the
+		// folder back afterwards.
+		moved := dir.InternalPath() + ".moved"
+		Expect(os.Rename(dir.InternalPath(), moved)).To(Succeed())
+		Expect(os.Symlink(outside, dir.InternalPath())).To(Succeed())
+		DeferCleanup(func() {
+			Expect(os.Remove(dir.InternalPath())).To(Succeed())
+			Expect(os.Rename(moved, dir.InternalPath())).To(Succeed())
+			Expect(os.Remove(n.InternalPath())).To(Succeed())
+		})
+
+		_, err = env.Tree.CreateRevision(env.Ctx, n, time.Now().UTC().Format(time.RFC3339Nano))
+		Expect(err).To(MatchError(syscall.ELOOP))
+	})
 })

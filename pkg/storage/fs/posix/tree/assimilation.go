@@ -43,6 +43,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/events"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/internal/spacefs"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/watcher"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/internal/goroutinelock"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
@@ -882,9 +883,10 @@ assimilate:
 			}
 
 			// Copy the new version to the current version. Open the file first, and not through
-			// a symlink that replaced it since it was checked above: if that fails, no empty
-			// '.CURRENT' is left behind, which the next change would turn into an empty revision.
-			r, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			// a symlink that replaced it or a folder above it since it was checked above: if that
+			// fails, no empty '.CURRENT' is left behind, which the next change would turn into an
+			// empty revision.
+			r, err := spacefs.Open(n.SpaceRoot.InternalPath(), path, os.O_RDONLY)
 			if errors.Is(err, syscall.ELOOP) {
 				t.log.Error().Err(err).Str("path", path).Msg("could not open file for reading: symlinks are not followed")
 				return

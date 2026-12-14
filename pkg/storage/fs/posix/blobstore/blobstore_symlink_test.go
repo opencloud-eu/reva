@@ -12,6 +12,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
+
 	posixblobstore "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
 	posixhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
@@ -70,6 +72,30 @@ var _ = Describe("Blobstore with a file replaced by a symlink on disk", func() {
 
 	It("does not read through the symlink", func() {
 		swapInSymlink()
+
+		reader, err := bs.Download(n)
+		Expect(err).To(MatchError(syscall.ELOOP))
+		Expect(reader).To(BeNil())
+	})
+
+	It("does not read through a folder replaced by a symlink", func() {
+		dir1, err := env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+			ResourceId: env.SpaceRootRes,
+			Path:       "dir1",
+		})
+		Expect(err).ToNot(HaveOccurred())
+		n, err = env.CreateTestFile("nested.bin", "", dir1.ID, dir1.SpaceID, 0)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(os.WriteFile(n.InternalPath(), []byte("content"), 0600)).To(Succeed())
+
+		// a folder outside of the storage tree with a file of the same name in it
+		outside := GinkgoT().TempDir()
+		Expect(os.WriteFile(filepath.Join(outside, "nested.bin"), secretData, 0600)).To(Succeed())
+
+		// move the folder away and put a symlink in its place; the cached id -> path
+		// mapping of the file still points into it
+		Expect(os.Rename(dir1.InternalPath(), dir1.InternalPath()+".moved")).To(Succeed())
+		Expect(os.Symlink(outside, dir1.InternalPath())).To(Succeed())
 
 		reader, err := bs.Download(n)
 		Expect(err).To(MatchError(syscall.ELOOP))

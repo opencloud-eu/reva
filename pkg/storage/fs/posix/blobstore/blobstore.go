@@ -32,6 +32,8 @@ import (
 	"github.com/pkg/errors"
 	"github.com/pkg/xattr"
 
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/internal/spacefs"
+
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/disk"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
@@ -230,9 +232,9 @@ func (bs *Blobstore) UploadFromReader(n *node.Node, r io.Reader, size int64) err
 
 // Download retrieves a blob from the blobstore for reading
 func (bs *Blobstore) Download(node *node.Node) (io.ReadCloser, error) {
-	// O_NOFOLLOW: a file in the tree can be replaced with a symlink on disk after it was
+	// a file or a folder above it can be replaced with a symlink on disk after it was
 	// assimilated, and reading through it would serve whatever the symlink points at
-	file, err := os.OpenFile(node.InternalPath(), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	file, err := spacefs.Open(node.SpaceRoot.InternalPath(), node.InternalPath(), os.O_RDONLY)
 	if errors.Is(err, syscall.ELOOP) {
 		return nil, errors.Wrapf(err, "could not read blob '%s': symlinks are not followed", node.InternalPath())
 	}
