@@ -756,8 +756,13 @@ func (fs *Decomposedfs) Move(ctx context.Context, oldRef, newRef *provider.Refer
 		}
 	}
 
-	if err := fs.tp.Move(ctx, oldNode, newNode); err != nil {
+	unshared, err := fs.tp.Move(ctx, oldNode, newNode)
+	if err != nil {
 		return nil, err
+	}
+	unsharedAt := time.Now()
+	for _, id := range unshared {
+		id.StorageId = oldRef.GetResourceId().GetStorageId()
 	}
 
 	log := appctx.GetLogger(ctx)
@@ -777,6 +782,8 @@ func (fs *Decomposedfs) Move(ctx context.Context, oldRef, newRef *provider.Refer
 		SpaceOwner:   newNode.SpaceOwnerOrManager(ctx),
 		OldReference: oldResolved,
 		NewReference: newResolved,
+		UnsharedIDs:  unshared,
+		UnsharedAt:   unsharedAt,
 	}, nil
 }
 
