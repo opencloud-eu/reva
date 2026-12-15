@@ -441,6 +441,33 @@ func (t *Tree) generateTempNodeId(path string) string {
 	}
 }
 
+// lockNewItem locks a new item at path that has no id yet, before it gets one. When its parent folder has an id
+// it locks the names in the parent, see metadata.NamesLocker, which a request creating a folder there holds until
+// the folder has its id. When the parent has no id yet, no request can create anything in it, only assimilations
+// of the same item compete, and a lock named after the path does.
+func (t *Tree) lockNewItem(spaceID, path string) (metadata.UnlockFunc, error) {
+	_, parentID, _, _, err := t.lookup.MetadataBackend().IdentifyPath(context.Background(), filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	if parentID != "" {
+		return t.lockNames(spaceID, parentID)
+	}
+	return t.lookup.MetadataBackend().Lock(&assimilationNode{
+		spaceID: spaceID,
+		// Use the path as the node ID (which is used for calculating the lock file path) since we do not have an ID yet
+		// In the case path is too long, we do sha256 and extract first 240 characters
+		nodeId: t.generateTempNodeId(path),
+	})
+}
+
+// releaseOnce returns a func that calls unlock the first time it is called, to release a lock early and again in
+// a defer
+func releaseOnce(unlock metadata.UnlockFunc) func() {
+	var once sync.Once
+	return func() { once.Do(func() { _ = unlock() }) }
+}
+
 func (t *Tree) assimilate(item scanItem) error {
 	t.log.Debug().Str("path", item.Path).Bool("recurse", item.Recurse).Msg("assimilate")
 	var err error
@@ -495,9 +522,15 @@ func (t *Tree) assimilate(item scanItem) error {
 
 		// read the metadata and the file again now that we hold the lock. The previous holder may have changed
 		// both, e.g. an upload sets the mtime on disk before it writes the mtime attribute.
-		_, _, parentID, mtime, err := t.lookup.MetadataBackend().IdentifyPath(context.Background(), item.Path)
+		_, idNow, parentID, mtime, err := t.lookup.MetadataBackend().IdentifyPath(context.Background(), item.Path)
 		if err != nil {
 			return err
+		}
+		if idNow != id {
+			// the id changed while we waited, e.g. a new item's assimilation or creation failed and removed its id
+			_ = unlock()
+			locked = false
+			return t.assimilate(item)
 		}
 		fi, err = os.Lstat(item.Path)
 		if err != nil {
@@ -633,17 +666,16 @@ func (t *Tree) assimilate(item scanItem) error {
 		}
 	} else {
 		t.log.Debug().Str("path", item.Path).Msg("new item detected")
-		assimilationNode := &assimilationNode{
-			spaceID: spaceID,
-			// Use the path as the node ID (which is used for calculating the lock file path) since we do not have an ID yet
-			// In the case path is too long, we do sha256 and extract first 240 characters
-			nodeId: t.generateTempNodeId(item.Path),
-		}
-		unlock, err := t.lookup.MetadataBackend().Lock(assimilationNode)
+
+		// A request that creates a folder cannot give it its id before its name exists. It holds the lock on the
+		// names in the parent folder until the id is written, so we take that lock before we look at the item
+		// again and give it an id of our own.
+		unlockNew, err := t.lockNewItem(spaceID, item.Path)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = unlock() }()
+		releaseNew := releaseOnce(unlockNew)
+		defer releaseNew()
 
 		// check if the file got an ID while we were waiting for the lock
 		_, id, _, _, err = t.lookup.MetadataBackend().IdentifyPath(context.Background(), item.Path)
@@ -651,15 +683,46 @@ func (t *Tree) assimilate(item scanItem) error {
 			return err
 		}
 		if id != "" {
-			// file was assimilated by another thread while we were waiting for the lock
+			// file was assimilated by another thread or created by a request while we were waiting for the lock
 			t.log.Debug().Str("path", item.Path).Msg("file was assimilated by another thread")
 			return nil
 		}
 
 		// assimilate new file
 		newId := uuid.New().String()
+
+		// Lock the new id before claiming it. From the claim on, another assimilation finds the
+		// id on disk and takes the known-item path, which locks by id. It has to wait until the
+		// item is cached, or it updates and propagates it a second time.
+		idUnlock, err := t.lookup.MetadataBackend().Lock(&assimilationNode{spaceID: spaceID, nodeId: newId, path: item.Path})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = idUnlock() }()
+
+		// Claim the id before anything else. XATTR_CREATE fails when the item got an id since we
+		// looked, e.g. from something that does not take the lock on the names. Whoever sets the id
+		// first owns the item, so it never gets two. Other errors, e.g. on a read-only file, are left
+		// to updateFile, which fails the same way and records it.
+		claimErr := xattr.SetWithFlags(item.Path, prefixes.IDAttr, []byte(newId), xattr.XATTR_CREATE)
+		if errors.Is(claimErr, syscall.EEXIST) {
+			t.log.Debug().Str("path", item.Path).Msg("item got an id meanwhile")
+			return nil
+		}
+		// from here on others wait for the lock of the new id, not for the names in the parent
+		releaseNew()
+		if claimErr == nil && t.idClaimed != nil {
+			t.idClaimed(item.Path)
+		}
+
 		fi, attrs, err := t.updateFile(item.Path, newId, spaceID, nil)
 		if err != nil {
+			if claimErr == nil {
+				// nobody else can have set an id since our claim, so this only removes ours
+				if rErr := xattr.Remove(item.Path, prefixes.IDAttr); rErr != nil && !metadata.IsAttrUnset(rErr) {
+					t.log.Error().Err(rErr).Str("path", item.Path).Msg("could not remove the id of an item that failed to assimilate")
+				}
+			}
 			return err
 		}
 
