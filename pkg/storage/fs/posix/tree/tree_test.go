@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"syscall"
 	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
@@ -648,6 +649,49 @@ var _ = Describe("Watching tree", func() {
 					g.Expect(treeSize(g, subtree+"/moved")).To(Equal(uint64(11)))
 					g.Expect(treeSize(g, subtree)).To(Equal(uint64(11)))
 				}, 2*time.Second).Should(Succeed())
+			})
+		})
+
+		Describe("of non-regular files", func() {
+			var secretPath string
+
+			BeforeEach(func() {
+				// a file outside of the storage tree that no user of the storage may reach
+				secretPath = GinkgoT().TempDir() + "/secret.txt"
+				Expect(os.WriteFile(secretPath, []byte("not for the users of the storage"), 0600)).To(Succeed())
+			})
+
+			// assimilated reports whether the item made it into the id cache
+			assimilated := func(name string) error {
+				_, _, err := env.Lookup.IDsForPath(env.Ctx, root+"/"+name)
+				return err
+			}
+
+			// waitForScanner waits until a regular file created after the item under test
+			// has been assimilated: by then the scanner is past the event of that item
+			waitForScanner := func() {
+				Expect(os.WriteFile(root+"/sentinel.txt", nil, 0600)).To(Succeed())
+				Eventually(func() error {
+					return assimilated("sentinel.txt")
+				}).ProbeEvery(200 * time.Millisecond).Should(Succeed())
+			}
+
+			It("skips symlinks", func() {
+				Expect(os.Symlink(secretPath, root+"/link.txt")).To(Succeed())
+				waitForScanner()
+
+				Consistently(func() error {
+					return assimilated("link.txt")
+				}, 2*time.Second, 200*time.Millisecond).ShouldNot(Succeed())
+			})
+
+			It("skips fifos without stalling the scanner", func() {
+				Expect(syscall.Mkfifo(root+"/fifo", 0600)).To(Succeed())
+				waitForScanner()
+
+				Consistently(func() error {
+					return assimilated("fifo")
+				}, 2*time.Second, 200*time.Millisecond).ShouldNot(Succeed())
 			})
 		})
 	})

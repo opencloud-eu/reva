@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/internal/spacefs"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
@@ -53,8 +55,12 @@ func (tp *Tree) CreateRevision(ctx context.Context, n *node.Node, version string
 		return "", err
 	}
 
-	// copy file content to version node
-	sf, err := os.OpenFile(n.InternalPath(), os.O_RDONLY, 0)
+	// copy file content to version node, not through a symlink that replaced the file or a
+	// folder above it on disk, see Blobstore.Download
+	sf, err := spacefs.Open(n.InternalSpaceRoot(), n.InternalPath(), os.O_RDONLY)
+	if errors.Is(err, syscall.ELOOP) {
+		return "", errors.Wrapf(err, "could not create a revision of '%s': symlinks are not followed", n.InternalPath())
+	}
 	if err != nil {
 		return "", err
 	}

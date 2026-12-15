@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -317,5 +318,30 @@ var _ = Describe("WarmupIDCache", func() {
 			Expect(treesize(clean)).To(Equal(int64(11)))
 			Expect(treesize(spaceRoot)).To(Equal(rootSize))
 		})
+	})
+	It("walks past symlinks and fifos without assimilating or counting them", func() {
+		// a file outside of the storage tree that no user of the storage may reach
+		secretPath := filepath.Join(GinkgoT().TempDir(), "secret.txt")
+		Expect(os.WriteFile(secretPath, []byte("not for the users of the storage"), 0600)).To(Succeed())
+
+		dir := filepath.Join(spaceRoot, "mixed")
+		Expect(os.Mkdir(dir, 0700)).To(Succeed())
+		linkPath := filepath.Join(dir, "link.txt")
+		fifoPath := filepath.Join(dir, "fifo")
+		filePath := filepath.Join(dir, "file.txt")
+		Expect(os.Symlink(secretPath, linkPath)).To(Succeed())
+		Expect(syscall.Mkfifo(fifoPath, 0600)).To(Succeed())
+		Expect(os.WriteFile(filePath, []byte("hello world"), 0600)).To(Succeed())
+
+		Expect(env.Tree.WarmupIDCache(spaceRoot, true, false)).To(Succeed())
+
+		_, _, err := env.Lookup.IDsForPath(env.Ctx, filePath)
+		Expect(err).ToNot(HaveOccurred())
+		_, _, err = env.Lookup.IDsForPath(env.Ctx, linkPath)
+		Expect(err).To(HaveOccurred())
+		_, _, err = env.Lookup.IDsForPath(env.Ctx, fifoPath)
+		Expect(err).To(HaveOccurred())
+		// only file.txt counts, not the length of the path the symlink points at
+		Expect(treesize(dir)).To(Equal(int64(len("hello world"))))
 	})
 })

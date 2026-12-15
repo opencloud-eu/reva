@@ -5,6 +5,7 @@ package tree_test
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
 	helpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
@@ -256,6 +258,32 @@ var _ = Describe("Revisions", func() {
 		})
 	})
 
+	It("downloads a revision through the blobstore", func() {
+		env := non_watching_env
+		call := env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).Return(&provider.ResourcePermissions{
+			Stat:                 true,
+			ListFileVersions:     true,
+			InitiateFileDownload: true,
+		}, nil)
+		DeferCleanup(call.Unset)
+		// the real blobstore: DownloadRevision builds a node of its own for the revision,
+		// which the mock wouldn't really read
+		bs, err := blobstore.New(env.Root)
+		Expect(err).ToNot(HaveOccurred())
+		download := env.Blobstore.On("Download", mock.Anything).Return(bs.Download, nil)
+		DeferCleanup(download.Unset)
+
+		Expect(os.WriteFile(revisionNode(keys[0]).InternalPath(), []byte("revision content"), 0600)).To(Succeed())
+
+		ref := &provider.Reference{ResourceId: &provider.ResourceId{SpaceId: n.SpaceID, OpaqueId: n.ID}}
+		_, reader, err := env.Fs.DownloadRevision(env.Ctx, ref, keys[0], func(*provider.ResourceInfo) bool { return true })
+		Expect(err).ToNot(HaveOccurred())
+		defer func() {
+			_ = reader.Close()
+		}()
+		Expect(io.ReadAll(reader)).To(Equal([]byte("revision content")))
+	})
+
 	Describe("a revision deleted by another process", func() {
 		var ref *provider.Reference
 
@@ -488,5 +516,68 @@ var _ = Describe("Switching to the group of a space for the revision cleanup", f
 		Expect(unscope()).To(Succeed())
 
 		Expect(ctx.Value(decomposedfs.CtxKeySpaceGID)).To(BeNil())
+	})
+})
+
+var _ = Describe("CreateRevision of a file replaced by a symlink on disk", func() {
+	It("does not copy through the symlink", func() {
+		env := non_watching_env
+		dir1, err := env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+			ResourceId: env.SpaceRootRes,
+			Path:       "dir1",
+		})
+		Expect(err).ToNot(HaveOccurred())
+		n, err := env.CreateTestFile(uuid.NewString(), "", dir1.ID, dir1.SpaceID, 0)
+		Expect(err).ToNot(HaveOccurred())
+
+		// a file outside of the storage tree that no user of the storage may reach
+		secretPath := filepath.Join(GinkgoT().TempDir(), "secret.txt")
+		Expect(os.WriteFile(secretPath, []byte("not for the users of the storage"), 0600)).To(Succeed())
+
+		// replace the file with a symlink, the way someone with write access to the tree
+		// on disk could; the rename keeps the cached id -> path mapping valid
+		staging := n.InternalPath() + ".staging"
+		Expect(os.Symlink(secretPath, staging)).To(Succeed())
+		Expect(os.Rename(staging, n.InternalPath())).To(Succeed())
+		DeferCleanup(os.Remove, n.InternalPath())
+
+		_, err = env.Tree.CreateRevision(env.Ctx, n, time.Now().UTC().Format(time.RFC3339Nano))
+		Expect(err).To(MatchError(syscall.ELOOP))
+
+		revs, err := env.Tree.ListRevisions(env.Ctx, n)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(revs).To(BeEmpty())
+	})
+
+	It("does not copy through a folder replaced by a symlink", func() {
+		env := non_watching_env
+		dir, err := env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+			ResourceId: env.SpaceRootRes,
+			Path:       "dir1/subdir1",
+		})
+		Expect(err).ToNot(HaveOccurred())
+		name := uuid.NewString()
+		n, err := env.CreateTestFile(name, "", dir.ID, dir.SpaceID, 0)
+		Expect(err).ToNot(HaveOccurred())
+
+		// a folder outside of the storage tree with a file of the same name in it, that no
+		// user of the storage may reach
+		outside := GinkgoT().TempDir()
+		Expect(os.WriteFile(filepath.Join(outside, name), []byte("not for the users of the storage"), 0600)).To(Succeed())
+
+		// move the folder away and put a symlink in its place; the cached id -> path
+		// mapping of the file still points into it. The environment is shared, so put the
+		// folder back afterwards.
+		moved := dir.InternalPath() + ".moved"
+		Expect(os.Rename(dir.InternalPath(), moved)).To(Succeed())
+		DeferCleanup(func() {
+			_ = os.Remove(dir.InternalPath())
+			Expect(os.Rename(moved, dir.InternalPath())).To(Succeed())
+			Expect(os.Remove(n.InternalPath())).To(Succeed())
+		})
+		Expect(os.Symlink(outside, dir.InternalPath())).To(Succeed())
+
+		_, err = env.Tree.CreateRevision(env.Ctx, n, time.Now().UTC().Format(time.RFC3339Nano))
+		Expect(err).To(MatchError(syscall.ELOOP))
 	})
 })
