@@ -12,6 +12,12 @@ This package is the shared core of three storage drivers:
 `posix` keeps a normal, browsable directory tree, which may also be changed directly on disk, and keeps its own data in extended attributes and hidden directories.
 Despite these differences, all three share most of their logic (the CS3 API, uploads, spaces, shares/grants, locks, revisions, quotas) through this package.
 
+The `decomposeds3` driver accepts an optional `s3.prefix`, such as `opencloud/`,
+to namespace all blob operations within a shared bucket. Empty preserves existing
+keys; nested prefixes and optional trailing slashes are supported. Changing the
+prefix requires migrating existing blobs; local metadata is unchanged and there
+is no fallback to root-level objects.
+
 Uploads are driven by the upload coordinator in `pkg/upload`, which is the same for every driver: it keeps the upload sessions, stages the bytes and hands them to postprocessing, and calls the driver at a few defined steps (see [Uploads](#uploads)).
 
 ## Architecture overview
