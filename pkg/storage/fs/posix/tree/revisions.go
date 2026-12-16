@@ -409,7 +409,7 @@ func (tp *Tree) RestoreRevision(ctx context.Context, srcNode, targetNode metadat
 		}
 		// Writing into the target keeps its ACL, as the restore always did before it was made
 		// atomic.
-		tp.log.Warn().Err(aclErr).Str("target", target).Msg("restoring the version in place instead, as require_atomic_restore isn't set: readers can see a partially restored file meanwhile")
+		tp.log.Warn().Err(aclErr).Str("target", target).Msg("restoring the version in place instead, as require_atomic_restore is turned off: readers can see a partially restored file meanwhile")
 		return tp.restoreInPlace(ctx, srcNode, targetNode, rf, fi, mtime)
 	}
 
