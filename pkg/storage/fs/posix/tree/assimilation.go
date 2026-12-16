@@ -1026,9 +1026,39 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 			sizes[dir] += size
 		}
 	}
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	// WalkDir calls the function for a directory before it lists the directory, unlike Walk: clearing the dirty flag
+	// of a directory in there keeps a flag that the watcher sets for a file created after the listing, see
+	// https://github.com/opencloud-eu/reva/pull/1177#issuecomment-7739081895
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if d != nil && d.IsDir() {
+				// listing the directory failed, after the call for it: its count is incomplete, count it again later
+				delete(sizes, path)
+				delete(seen, path)
+				if err := t.setDirty(path, true); err != nil {
+					t.log.Error().Err(err).Str("path", path).Msg("failed to mark directory as dirty")
+				}
+			}
 			return err
+		}
+		// skipEntry skips an entry that changed since its directory was listed. SkipDir keeps WalkDir from listing a
+		// directory, and must not be returned for a file: WalkDir would skip the rest of its directory
+		skipEntry := func() error {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, err := d.Info()
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// removed since its directory was listed
+			return skipEntry()
+		case err != nil:
+			return err
+		case info.IsDir() != d.IsDir():
+			// replaced by a file or a directory since its directory was listed: a later scan picks it up
+			return skipEntry()
 		}
 
 		// skip irrelevant files
@@ -1057,7 +1087,9 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 		if !info.IsDir() {
 			addToParents(path, info.Size())
 		} else {
-			if onlyDirty {
+			// the root of the walk is walked in any case: a scan item exists because its directory changed, also when
+			// the dirty flag doesn't say so (any more)
+			if onlyDirty && path != root {
 				dirty, err := t.isDirty(path)
 				if err != nil {
 					return err
@@ -1169,6 +1201,7 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 		}
 
 		if info.IsDir() {
+			// WalkDir lists the directory only after this call: a file created after the listing sets the flag again
 			return t.setDirty(path, false)
 		}
 		return nil

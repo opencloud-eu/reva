@@ -315,7 +315,7 @@ var _ = Describe("WarmupIDCache", func() {
 			Expect(treesize(spaceRoot)).To(Equal(rootSize))
 		})
 
-		It("does not change anything when the root is clean", func() {
+		It("keeps the tree sizes when the root is clean", func() {
 			Expect(env.Tree.WarmupIDCache(clean, false, true)).To(Succeed())
 
 			Expect(treesize(clean)).To(Equal(int64(11)))
@@ -421,6 +421,61 @@ var _ = Describe("WarmupIDCache", func() {
 			// change to file.txt: the walk counted file.txt with 5 bytes
 			Expect(nodeOf(spaceRoot).GetTreeSize(env.Ctx)).To(Equal(rootSize + 15 + 3))
 			Expect(treeSizes()).To(Equal([]uint64{20, 20}))
+		})
+
+		// https://github.com/opencloud-eu/reva/pull/1177#issuecomment-7739081895
+		It("assimilates a file created in a directory while the walk is at that directory", func() {
+			dir := filepath.Join(spaceRoot, "new")
+			Expect(os.Mkdir(dir, 0700)).To(Succeed())
+			created := filepath.Join(dir, "created.txt")
+			env.Tree.SetWarmupAssimilatingForTest(func(path string) {
+				if path == dir {
+					// what the watcher does for a file created in a directory that a walk is about to work on: the
+					// walk will work on it, so it only marks the directory as dirty
+					Expect(os.WriteFile(created, []byte("abc"), 0600)).To(Succeed())
+					Expect(xattr.Set(dir, "user.oc.dirty", []byte("true"))).To(Succeed())
+				}
+			})
+
+			Expect(env.Tree.WarmupIDCache(spaceRoot, true, true)).To(Succeed())
+
+			id, err := xattr.Get(created, prefixes.IDAttr)
+			Expect(err).ToNot(HaveOccurred(), "the walk did not assimilate the file")
+			Expect(id).ToNot(BeEmpty())
+		})
+
+		It("goes on when a directory is removed after its parent was listed", func() {
+			dir := filepath.Join(spaceRoot, "r")
+			Expect(os.MkdirAll(filepath.Join(dir, "b"), 0700)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(dir, "c.txt"), []byte("0123456789"), 0600)).To(Succeed())
+			Expect(env.Tree.WarmupIDCache(spaceRoot, true, false)).To(Succeed())
+			Expect(treesize(dir)).To(Equal(int64(10)))
+			// the walk lists r, assimilates the new a.txt, and then comes to b
+			newFile := filepath.Join(dir, "a.txt")
+			Expect(os.WriteFile(newFile, []byte("a"), 0600)).To(Succeed())
+			env.Tree.SetWarmupAssimilatingForTest(func(path string) {
+				if path == newFile {
+					Expect(os.Remove(filepath.Join(dir, "b"))).To(Succeed())
+				}
+			})
+
+			Expect(env.Tree.WarmupIDCache(dir, true, false)).To(Succeed())
+
+			Expect(treesize(dir)).To(Equal(int64(11)))
+		})
+
+		It("walks the root even when it is clean", func() {
+			// a Recurse item exists because its directory changed, whatever its dirty flag says
+			created := filepath.Join(sub, "nested", "created.txt")
+			Expect(os.WriteFile(created, []byte("abc"), 0600)).To(Succeed())
+			Expect(xattr.Set(filepath.Join(sub, "nested"), "user.oc.dirty", []byte("false"))).To(Succeed())
+
+			Expect(env.Tree.WarmupIDCache(filepath.Join(sub, "nested"), true, true)).To(Succeed())
+
+			id, err := xattr.Get(created, prefixes.IDAttr)
+			Expect(err).ToNot(HaveOccurred(), "the walk did not assimilate the file")
+			Expect(id).ToNot(BeEmpty())
+			Expect(treeSizes()).To(Equal([]uint64{8, 8}))
 		})
 
 		It("keeps the tree sizes of directories it changed itself by assimilating", func() {
