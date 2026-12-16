@@ -6,6 +6,7 @@ package decomposedfs
 import (
 	"context"
 	"fmt"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -187,6 +188,7 @@ func (fs *Decomposedfs) revisionCleanupRoot(ctx context.Context, spaceID, path s
 	if path == "" {
 		n, err = fs.lu.NodeFromSpaceID(ctx, spaceID)
 	} else {
+		ctx = ctxpkg.ContextAllowHidden(ctx)
 		n, err = fs.lu.NodeFromResource(ctx, &provider.Reference{
 			ResourceId: &provider.ResourceId{SpaceId: spaceID, OpaqueId: spaceID},
 			Path:       "./" + strings.TrimLeft(path, "/"),
