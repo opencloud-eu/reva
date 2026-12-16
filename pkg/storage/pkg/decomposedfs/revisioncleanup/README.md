@@ -160,6 +160,33 @@ reva_revision_cleanup_running / reva_revision_cleanup_workers
 sum(increase(reva_revision_cleanup_purge_failures_total[1h])) > 0
 ```
 
+## Audit log
+
+With the audit log enabled (the `audit` options of the driver: `enabled`, `mode`, `service`, `service_version` and the NATS connection, like the `events` options), the cleanup records the versions it deletes as `file.version.delete` (F014).
+The events middleware, which records the CS3 calls, doesn't see these deletions: they happen inside the storage driver, in a background worker, after a change on disk, or in a command line tool.
+
+- **One record per file.** The target is the file. `change.before` lists the deleted versions (`key`, `time`, `size`, at most 1000, with `count`, `bytes` and `omitted` for the rest; `bytes` is the size of the deleted versions, not necessarily the space freed, as a blob that another version or the file itself still uses is kept), `change.after` the strategy and where it came from (`strategy`, `strategy_source`).
+- **Failures:** versions that could not be deleted get a second record for the file, with the outcome `failure` and the reason `purge_failed`.
+- **The actor is the system**, as the versions are deleted according to the strategy an administrator configured. `change.after.triggered_by` says what triggered the cleanup (`upload`, `restore`, `change_on_disk`, `on_demand`), with the user whose request it was, if any (`user_id`, `user_name`): several, when requests for the same file were merged while it waited in the queue. At most 10 are listed; `triggered_by_omitted` counts the further requests, repeats of the same user and trigger included. The tenant is the one of that user, or of the space. Each trigger also has what is known about its request: `client_address`, `user_agent`, `session_id`, `auth_method`, `auth_client_id` and `trace_id` (the trace of the request; the record's own `trace_id` is the one of the cleanup). After an upload whose data came with a transfer token, they are the ones of the request that created the upload. The top-level fields of the record (`client.address`, `user_agent.original`, `session.id`, …) stay empty, as for every action of the system, also when the cleanup runs right away within the request.
+- **On demand**, the actor is the one the caller gives, by default the CLI.
+- `service.instance.id` is the host name of the machine or container the cleanup ran on, e.g. the replica of the storage service, or the container of a command line tool.
+- A dry run records nothing, and nothing is recorded for files where nothing was deleted.
+
+Example record (shortened):
+
+```json
+{
+  "event.name": "file.version.delete",
+  "outcome": "success",
+  "actor.type": "system",
+  "target.type": "file",
+  "target.id": "storage-users-1$<space id>!<file id>",
+  "target.path": "./Documents/report.odt",
+  "change.before": {"versions": [{"key": "<file id>.REV.2026-11-02T10:15:00Z", "time": "2026-11-02T10:15:03.120Z", "size": 52104}], "count": 1, "bytes": 52104},
+  "change.after": {"strategy": "auto", "strategy_source": "default", "triggered_by": [{"trigger": "upload", "user_id": "<user id>", "user_name": "Alice", "client_address": "192.0.2.1", "user_agent": "Mozilla/5.0 …", "session_id": "<session id>", "auth_method": "oidc", "trace_id": "<trace id>"}]}
+}
+```
+
 ## Logging
 
 - At startup with background workers: one info line `revision cleanup: running in the background` with the strategy, workers, queue size, queue full policy and timeout.

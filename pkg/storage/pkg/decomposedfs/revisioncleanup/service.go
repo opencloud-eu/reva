@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	"github.com/opencloud-eu/reva/v3/pkg/audit"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/options"
@@ -132,6 +133,13 @@ type Service struct {
 	report func(Result)
 	// the metrics this Service updates, see m
 	metrics *serviceMetrics
+	// the audit records of the deleted versions, see recordCleanup: emitter records them as
+	// actor, with the ids of storageID; closeEmitter is set when the Service created emitter
+	// itself, and closes it on Shutdown
+	emitter      audit.Emitter
+	actor        *audit.Actor
+	storageID    string
+	closeEmitter bool
 	// set for the Service of an on-demand Run: it leaves the metrics of the storage driver's
 	// Service alone (see unregisteredMetrics), and it can be stopped through the caller's
 	// context: a caller blocked on a full queue gives up when its context ends, and a cleanup
@@ -174,6 +182,9 @@ type request struct {
 	link    trace.Link
 	spaceID string
 	nodeID  string
+	// what triggered the cleanup, also in ctx, see withTriggers; requests for the node while
+	// this one waits in the queue are merged into it
+	triggers *triggers
 }
 
 func (r *request) key() string {
@@ -186,6 +197,9 @@ func (r *request) key() string {
 // It returns a disabled Service when no strategy is configured, and an error for invalid
 // settings.
 //
+// The Service records the versions it deletes in the audit log if the Audit options enable it,
+// with an emitter of its own, which it closes on Shutdown.
+//
 // The instances of the driver for the same storage (Root) in a process share one Service, see
 // shared: only the first one creates it, with its lu and rs. Each instance shuts it down once,
 // see Service.Shutdown.
@@ -195,8 +209,24 @@ func NewServiceFromOptions(o *options.Options, lu node.PathLookup, rs RevisionSt
 	if err != nil {
 		return nil, err
 	}
-	return sharedService(o.Root, policy.String(), async, func() (*Service, error) {
-		return NewService(policy, lu, rs, async, log)
+	return sharedService(o.Root, policy.String(), async, o.Audit, func() (*Service, error) {
+		emitter := audit.Emitter(audit.Discard{})
+		if policy.Enabled() {
+			// a disabled cleanup deletes nothing, it needs no connection
+			e, err := NewAuditEmitter(context.Background(), o.Audit, log)
+			if err != nil {
+				return nil, err
+			}
+			emitter = e
+		}
+		s, err := NewService(policy, lu, rs, async, log, emitter)
+		if err != nil {
+			audit.CloseEmitter(emitter)
+			return nil, err
+		}
+		s.storageID = o.MountID
+		s.closeEmitter = true
+		return s, nil
 	})
 }
 
@@ -217,14 +247,17 @@ func AsyncOptionsFromOptions(o *options.Options) AsyncOptions {
 // one), it returns a disabled Service, which starts no workers and never cleans up anything.
 // The options are validated in any case, so that invalid settings are reported even while
 // the cleanup is disabled.
-func NewService(strategies *Policy, lu node.PathLookup, rs RevisionStore, opts AsyncOptions, log *zerolog.Logger) (*Service, error) {
-	return newService(strategies, lu, rs, opts, log, false, false, nil)
+//
+// The Service records the versions it deletes with emitter, as the system (see recordCleanup);
+// nil records nothing. The caller keeps emitter, and closes it after Shutdown.
+func NewService(strategies *Policy, lu node.PathLookup, rs RevisionStore, opts AsyncOptions, log *zerolog.Logger, emitter audit.Emitter) (*Service, error) {
+	return newService(strategies, lu, rs, opts, log, emitter, &audit.Actor{Type: audit.ActorSystem}, false, false, nil)
 }
 
-// newService creates a Service, see NewService; onDemand creates the Service of an on-demand
-// Run, with dryRun it only decides without deleting, and report, if not nil, gets the Result
-// of every cleanup.
-func newService(strategies *Policy, lu node.PathLookup, rs RevisionStore, opts AsyncOptions, log *zerolog.Logger, onDemand, dryRun bool, report func(Result)) (*Service, error) {
+// newService creates a Service, see NewService; actor is the actor of its audit records,
+// onDemand creates the Service of an on-demand Run, with dryRun it only decides without
+// deleting, and report, if not nil, gets the Result of every cleanup.
+func newService(strategies *Policy, lu node.PathLookup, rs RevisionStore, opts AsyncOptions, log *zerolog.Logger, emitter audit.Emitter, actor *audit.Actor, onDemand, dryRun bool, report func(Result)) (*Service, error) {
 	workers, queueSize, policy, err := opts.resolve()
 	if err != nil {
 		return nil, err
@@ -235,7 +268,10 @@ func newService(strategies *Policy, lu node.PathLookup, rs RevisionStore, opts A
 	if !strategies.Enabled() {
 		return &Service{strategies: strategies, log: log}, nil
 	}
-	s := &Service{strategies: strategies, lu: lu, rs: rs, log: log, onDemand: onDemand, dryRun: dryRun, report: report}
+	if emitter == nil {
+		emitter = audit.Discard{}
+	}
+	s := &Service{strategies: strategies, lu: lu, rs: rs, log: log, emitter: emitter, actor: actor, onDemand: onDemand, dryRun: dryRun, report: report}
 	if onDemand {
 		s.metrics = unregisteredMetrics()
 	}
@@ -293,11 +329,11 @@ func (s *Service) startWorkers(workers, queueSize int, policy QueueFullPolicy, p
 // file as skipped.
 //
 // It checks no permissions, see Cleaner.Cleanup.
-func (s *Service) HandleRevisionCreated(ctx context.Context, n *node.Node) {
+func (s *Service) HandleRevisionCreated(ctx context.Context, n *node.Node, trigger Trigger) {
 	if !s.Enabled() || n == nil {
 		return
 	}
-	s.handle(ctx, n.SpaceID, n.ID, n)
+	s.handle(ctx, n.SpaceID, n.ID, n, trigger)
 }
 
 // HandleRevisionCreatedByID is HandleRevisionCreated for a node given by its ids, for callers
@@ -306,17 +342,20 @@ func (s *Service) HandleRevisionCreated(ctx context.Context, n *node.Node) {
 // asynchronous mode only in the worker, which reads the node anyway.
 //
 // It checks no permissions, see Cleaner.Cleanup.
-func (s *Service) HandleRevisionCreatedByID(ctx context.Context, spaceID, nodeID string) {
+func (s *Service) HandleRevisionCreatedByID(ctx context.Context, spaceID, nodeID string, trigger Trigger) {
 	if !s.Enabled() {
 		return
 	}
-	s.handle(ctx, spaceID, nodeID, nil)
+	s.handle(ctx, spaceID, nodeID, nil, trigger)
 }
 
 // handle cleans up the node right away in synchronous mode, n if given, otherwise read by its
-// ids, and queues it in asynchronous mode.
-func (s *Service) handle(ctx context.Context, spaceID, nodeID string, n *node.Node) {
+// ids, and queues it in asynchronous mode. The trigger and the user in ctx, if any, go into the
+// audit records of the cleanup, see recordCleanup.
+func (s *Service) handle(ctx context.Context, spaceID, nodeID string, n *node.Node, trigger Trigger) {
+	ts := newTriggers(ctx, trigger)
 	if !s.async {
+		ctx = withTriggers(ctx, ts)
 		if s.onDemand {
 			// don't leave a file half cleaned up, the run stops before the next one
 			ctx = context.WithoutCancel(ctx)
@@ -330,7 +369,7 @@ func (s *Service) handle(ctx context.Context, spaceID, nodeID string, n *node.No
 	}
 	// the cleanup outlives the request that triggered it, see detach
 	detached, link := detach(ctx)
-	s.enqueue(ctx, &request{ctx: detached, link: link, spaceID: spaceID, nodeID: nodeID})
+	s.enqueue(ctx, &request{ctx: withTriggers(detached, ts), link: link, spaceID: spaceID, nodeID: nodeID, triggers: ts})
 }
 
 // detach returns the context for a cleanup in the background, which outlives the request that
@@ -371,8 +410,9 @@ func (s *Service) enqueue(ctx context.Context, r *request) {
 		log.Debug().Msg("revision cleanup: shutting down, not scheduling cleanup")
 		return
 	}
-	if _, ok := s.queued[key]; ok {
+	if queued, ok := s.queued[key]; ok {
 		// already waiting in the queue, it will see the new revision as well
+		queued.triggers.merge(r.triggers)
 		s.mu.Unlock()
 		return
 	}
@@ -382,6 +422,8 @@ func (s *Service) enqueue(ctx context.Context, r *request) {
 			s.running[key] = r
 			s.addPending()
 			s.m().queueLength.Inc()
+		} else {
+			again.triggers.merge(r.triggers)
 		}
 		s.mu.Unlock()
 		return
@@ -587,9 +629,11 @@ func (s *Service) clean(ctx context.Context, n *node.Node) {
 			Skipped: "the revision cleanup is disabled for this space"})
 		return
 	}
-	// the details of the revisions only for someone who reads them
-	result := cleaner.run(ctx, s.lu, s.rs, n, s.dryRun, s.report != nil)
+	// the details of the revisions only for someone who reads them: the caller of an on-demand
+	// run, or the audit log
+	result := cleaner.run(ctx, s.lu, s.rs, n, s.dryRun, s.report != nil || (!s.dryRun && audit.Enabled(s.emitter)))
 	result.Strategy, result.StrategySource = cleaner.config, source
+	s.recordCleanup(ctx, n, result)
 	s.reportResult(result)
 }
 
@@ -651,6 +695,23 @@ func (s *Service) Wait(ctx context.Context) error {
 	}
 }
 
+// closeEmitterWithin closes the emitter, which sends the records still in its buffer, but waits
+// no longer than ctx allows: with NATS unreachable, each record waits for its publish timeout,
+// and sending all of them could hold up the shutdown of the storage for minutes. The records
+// not sent by then may be lost.
+func (s *Service) closeEmitterWithin(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		audit.CloseEmitter(s.emitter)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		s.log.Warn().Msg("revision cleanup: shut down before all audit records were sent, they may be lost")
+	}
+}
+
 // Shutdown stops the background workers. A Service shared by the instances of a storage (see
 // NewServiceFromOptions) only stops when the last of them shuts it down: each instance calls
 // Shutdown once. A cleanup that is running is finished, the ones
@@ -659,7 +720,15 @@ func (s *Service) Wait(ctx context.Context) error {
 // Blocked callers are released. It returns when the
 // workers have stopped, or with ctx's error if ctx ends first.
 func (s *Service) Shutdown(ctx context.Context) error {
-	if s == nil || !s.release() || !s.async {
+	if s == nil || !s.release() {
+		return nil
+	}
+	if s.closeEmitter {
+		// once the workers have stopped, so that the records of their last cleanups are sent,
+		// see closeEmitterWithin; closing it more than once is harmless
+		defer s.closeEmitterWithin(ctx)
+	}
+	if !s.async {
 		return nil
 	}
 	s.mu.Lock()
