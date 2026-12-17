@@ -31,6 +31,7 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/pkg/xattr"
+	"github.com/rs/zerolog"
 
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/disk"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
@@ -45,14 +46,20 @@ const (
 // Blobstore provides an interface to an filesystem based blobstore
 type Blobstore struct {
 	root string
+	log  *zerolog.Logger
 
 	canUseRenameForUpload bool
 }
 
 // New returns a new Blobstore
-func New(root string) (*Blobstore, error) {
+func New(root string, log *zerolog.Logger) (*Blobstore, error) {
+	if log == nil {
+		nop := zerolog.Nop()
+		log = &nop
+	}
 	return &Blobstore{
 		root:                  root,
+		log:                   log,
 		canUseRenameForUpload: true, // let's assume the upload area is on the same device as the blobstore root by default
 	}, nil
 }
@@ -107,6 +114,17 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 		}
 	}
 
+	// The attributes of the file are kept through this handle. It stays valid across the rename, so
+	// the copy to copyTarget below needs neither the source file, which the rename above may have
+	// consumed, nor a second lookup of the final path.
+	tempFile, err := os.Open(tempName)
+	if err != nil {
+		return errors.Wrapf(err, "could not open temp file '%s'", tempName)
+	}
+	defer func() {
+		_ = tempFile.Close()
+	}()
+
 	nodeAttributes, err := n.Xattrs(context.Background())
 	if err != nil {
 		return fmt.Errorf("failed to get xattrs for node '%s': %v", n.InternalPath(), err)
@@ -146,18 +164,19 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 		return fmt.Errorf("failed to set mtime on temp file '%s' - %v", tempName, err)
 	}
 
-	// keep a handle on the blob before it moves to its final location. the handle stays valid
-	// across the rename, so the copy below needs neither the source file, which the rename above
-	// may have consumed, nor a second lookup of the final path
-	var blobFile *os.File
-	if copyTarget != "" {
-		blobFile, err = os.Open(tempName)
-		if err != nil {
-			return errors.Wrapf(err, "could not open temp file '%s' for reading", tempName)
+	// A new version of a file replaces it with a new file: keep its owner, its mode and its ACL, so
+	// that who may access it through the file system doesn't change with every version:
+	// https://github.com/opencloud-eu/reva/issues/1153
+	// Last, as it gives the file to its owner. Where they can't all be kept, the new file is only
+	// accessible to its owner, which is stricter than before, rather than to others than the ACL
+	// allowed: e.g. with the mode of the file but without its ACL, the group bits would no longer
+	// be the mask of an ACL.
+	err = keepFileAttributes(n.InternalPath(), tempFile, bs.log, false)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		bs.log.Warn().Err(err).Str("path", n.InternalPath()).Msg("the new version of the file is only accessible to its owner, as its owner, mode and ACL could not all be kept")
+		if err := restrictToOwner(tempFile); err != nil {
+			return errors.Wrapf(err, "the upload to %s was aborted", n.InternalPath())
 		}
-		defer func() {
-			_ = blobFile.Close()
-		}()
 	}
 
 	// atomically move the file to its final location,
@@ -184,7 +203,7 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 		_ = copyFile.Close()
 	}()
 
-	if err := copyWithPeriodicSync(copyFile, blobFile); err != nil {
+	if err := copyWithPeriodicSync(copyFile, tempFile); err != nil {
 		return errors.Wrapf(err, "could not write blob copy of '%s' to '%s'", n.InternalPath(), copyTarget)
 	}
 

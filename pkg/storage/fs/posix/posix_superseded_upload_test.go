@@ -15,6 +15,7 @@ import (
 	posixhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/mock"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -45,7 +46,8 @@ var _ = Describe("a newer upload supersedes one still processing on posix", func
 			&provider.ResourcePermissions{Stat: true, InitiateFileUpload: true}, nil)
 
 		// the test env mocks the blobstore; let it write through the real posix blobstore
-		bs, err := posixblobstore.New(env.Root)
+		logger := zerolog.New(GinkgoWriter)
+		bs, err := posixblobstore.New(env.Root, &logger)
 		Expect(err).ToNot(HaveOccurred())
 		env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(bs.UploadFromReader).Maybe()
 		env.Blobstore.On("Delete", mock.Anything).Return(nil).Maybe()

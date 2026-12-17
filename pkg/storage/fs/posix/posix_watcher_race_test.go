@@ -15,6 +15,7 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/google/uuid"
 	"github.com/pkg/xattr"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/mock"
 
 	"github.com/opencloud-eu/reva/v3/pkg/storage"
@@ -240,7 +241,8 @@ func newWatchedEnv() *posixhelpers.TestEnv {
 	env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything).Return(
 		&provider.ResourcePermissions{Stat: true, InitiateFileUpload: true}, nil)
 
-	bs, err := posixblobstore.New(env.Root)
+	logger := zerolog.New(GinkgoWriter)
+	bs, err := posixblobstore.New(env.Root, &logger)
 	Expect(err).ToNot(HaveOccurred())
 	env.Blobstore.EXPECT().Upload(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(bs.Upload).Maybe()
 	env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(bs.UploadFromReader).Maybe()

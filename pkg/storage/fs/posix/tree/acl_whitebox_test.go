@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"errors"
 	"os"
-	"strings"
 	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -15,8 +14,18 @@ import (
 	"github.com/pkg/xattr"
 	"github.com/rs/zerolog"
 
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/options"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/sysxattr"
 )
+
+// keepFails fails to keep the ACL, as KeepFileAttributes does where it can't be copied
+func keepFails(_ string, temp *os.File, _ *zerolog.Logger) error {
+	return &xattr.Error{Op: "xattr.fsetxattr", Path: temp.Name(), Name: sysxattr.POSIXACLAccess, Err: syscall.EPERM}
+}
+
+// aclCheckFailure is part of the error of a failed ACL check
+const aclCheckFailure = "could not copy the ACL, mode and xattrs of a file to another"
 
 var _ = Describe("checkACLCopy", func() {
 	var (
@@ -46,7 +55,7 @@ var _ = Describe("checkACLCopy", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(f.Close()).To(Succeed())
 		defer func() { _ = os.Remove(f.Name()) }()
-		err = xattr.Set(f.Name(), posixACLAccessAttr, posixACLForUser(uint32(os.Geteuid())))
+		err = xattr.Set(f.Name(), sysxattr.POSIXACLAccess, posixACLForUser(uint32(os.Geteuid())))
 		if errors.Is(err, syscall.ENOTSUP) {
 			return false
 		}
@@ -58,18 +67,18 @@ var _ = Describe("checkACLCopy", func() {
 		if !posixACLSupported() {
 			Skip("the file system doesn't support POSIX ACLs")
 		}
-		Expect(t.checkACLCopy(dir, xattr.Set)).To(Succeed())
+		Expect(t.checkACLCopy(dir, xattr.Set, blobstore.KeepFileAttributes)).To(Succeed())
 		Expect(leftovers()).To(BeEmpty())
 	})
 
 	It("passes where the file system has no ACLs", func() {
 		noACLs := func(path, name string, value []byte) error {
-			if name == posixACLAccessAttr {
+			if name == sysxattr.POSIXACLAccess {
 				return &xattr.Error{Op: "xattr.set", Path: path, Name: name, Err: syscall.ENOTSUP}
 			}
 			return xattr.Set(path, name, value)
 		}
-		Expect(t.checkACLCopy(dir, noACLs)).To(Succeed())
+		Expect(t.checkACLCopy(dir, noACLs, blobstore.KeepFileAttributes)).To(Succeed())
 		Expect(leftovers()).To(BeEmpty())
 	})
 
@@ -77,41 +86,32 @@ var _ = Describe("checkACLCopy", func() {
 		if !posixACLSupported() {
 			Skip("the file system doesn't support POSIX ACLs")
 		}
-		copyFails := func(path, name string, value []byte) error {
-			if strings.Contains(path, "posixfs-acl-check-dst-") {
-				return &xattr.Error{Op: "xattr.set", Path: path, Name: name, Err: syscall.EPERM}
-			}
-			return xattr.Set(path, name, value)
-		}
-		err := t.checkACLCopy(dir, copyFails)
-		Expect(err).To(MatchError(ContainSubstring("could not copy the ACL")))
+		err := t.checkACLCopy(dir, xattr.Set, keepFails)
+		Expect(err).To(MatchError(ContainSubstring(aclCheckFailure)))
 		Expect(errors.Is(err, syscall.EPERM)).To(BeTrue())
 		Expect(leftovers()).To(BeEmpty())
 	})
 
 	It("passes where the test ACL can't be set, as it can't tell then", func() {
 		setFails := func(path, name string, value []byte) error {
-			if name == posixACLAccessAttr {
+			if name == sysxattr.POSIXACLAccess {
 				return &xattr.Error{Op: "xattr.set", Path: path, Name: name, Err: syscall.EINVAL}
 			}
 			return xattr.Set(path, name, value)
 		}
-		Expect(t.checkACLCopy(dir, setFails)).To(Succeed())
+		Expect(t.checkACLCopy(dir, setFails, blobstore.KeepFileAttributes)).To(Succeed())
 		Expect(leftovers()).To(BeEmpty())
 	})
 })
 
 var _ = Describe("checkACLs", func() {
 	var (
-		dir    string
-		logs   *bytes.Buffer
-		t      *Tree
-		failed = func(path, name string, value []byte) error {
-			if strings.Contains(path, "posixfs-acl-check-dst-") {
-				return &xattr.Error{Op: "xattr.set", Path: path, Name: name, Err: syscall.EPERM}
-			}
-			// the test ACL on the source "can be set" even where the file system has none
-			if name == posixACLAccessAttr {
+		dir  string
+		logs *bytes.Buffer
+		t    *Tree
+		// the test ACL on the source "can be set" even where the file system has none
+		aclSet = func(path, name string, value []byte) error {
+			if name == sysxattr.POSIXACLAccess {
 				return nil
 			}
 			return xattr.Set(path, name, value)
@@ -127,22 +127,22 @@ var _ = Describe("checkACLs", func() {
 
 	It("refuses to start where the ACL check fails, with require_atomic_restore", func() {
 		t.options.RequireAtomicRestore = true
-		err := t.checkACLs(dir, failed)
-		Expect(err).To(MatchError(ContainSubstring("could not copy the ACL")))
+		err := t.checkACLs(dir, aclSet, keepFails)
+		Expect(err).To(MatchError(ContainSubstring(aclCheckFailure)))
 		Expect(logs.String()).To(BeEmpty())
 	})
 
 	It("only logs a warning where the ACL check fails", func() {
-		Expect(t.checkACLs(dir, failed)).To(Succeed())
+		Expect(t.checkACLs(dir, aclSet, keepFails)).To(Succeed())
 		Expect(logs.String()).To(ContainSubstring(`"level":"warn"`))
-		Expect(logs.String()).To(ContainSubstring("could not copy the ACL"))
+		Expect(logs.String()).To(ContainSubstring(aclCheckFailure))
 	})
 
 	It("logs nothing where the ACL check passes", func() {
 		noACLs := func(path, name string, value []byte) error {
 			return &xattr.Error{Op: "xattr.set", Path: path, Name: name, Err: syscall.ENOTSUP}
 		}
-		Expect(t.checkACLs(dir, noACLs)).To(Succeed())
+		Expect(t.checkACLs(dir, noACLs, blobstore.KeepFileAttributes)).To(Succeed())
 		Expect(logs.String()).To(BeEmpty())
 	})
 })
