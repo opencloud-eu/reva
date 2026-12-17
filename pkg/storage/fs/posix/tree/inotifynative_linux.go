@@ -1,0 +1,544 @@
+//go:build linux
+
+// Copyright 2026 OpenCloud GmbH <mail@opencloud.eu>
+// SPDX-License-Identifier: Apache-2.0
+
+package tree
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/rs/zerolog"
+	"golang.org/x/sys/unix"
+
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/options"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/watcher"
+)
+
+// inotifyNativeMask is what the inotify-native watcher watches on every directory: the events it passes on to
+// Tree.Scan, the ones of the directory itself, which tell it that the root is gone, and IN_ONLYDIR | IN_DONT_FOLLOW,
+// so that it never watches a file, or a directory through a symlink, that replaced a directory before the watch was
+// added.
+const inotifyNativeMask = unix.IN_CREATE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_CLOSE_WRITE | unix.IN_DELETE |
+	unix.IN_DELETE_SELF | unix.IN_MOVE_SELF | unix.IN_ONLYDIR | unix.IN_DONT_FOLLOW | unix.IN_EXCL_UNLINK
+
+const (
+	// inotifyMoveTimeout is how long the watcher waits for the IN_MOVED_TO of a directory that was moved away. The
+	// kernel queues both events of a move together, so it only waits that long for a directory that left the tree:
+	// then it removes the watches below it.
+	inotifyMoveTimeout = 2 * time.Second
+	// inotifyRescanMinInterval and inotifyRescanMaxInterval are the bounds of the backoff between two rescans, e.g.
+	// after overflows of the event queue: a rescan reads the whole tree.
+	inotifyRescanMinInterval = 10 * time.Second
+	inotifyRescanMaxInterval = 10 * time.Minute
+	// inotifyRetryInterval is how often the watcher tries again to watch the directories it couldn't watch because
+	// the limit of inotify watches was reached.
+	inotifyRetryInterval = 1 * time.Minute
+	// inotifyReadBufferSize is the size of the buffer for reading events, room for at least one event with the
+	// longest name, see inotify(7).
+	inotifyReadBufferSize = 64 * 1024
+)
+
+// inotifyNativeWatcher watches a tree with inotify in this process, see
+// https://github.com/opencloud-eu/reva/issues/1205
+//
+// inotify watches single directories, so the watcher walks the tree and watches every directory itself. It adds the
+// watch of a directory before reading it: a directory created meanwhile is either in the listing or reported by an
+// event, unlike with inotifywait, which reads a directory before watching it, see
+// https://github.com/opencloud-eu/reva/issues/1181 and https://github.com/opencloud-eu/reva/issues/1007
+//
+// All fields below options are only used by the goroutine of Watch, in the order of the kernel's events.
+type inotifyNativeWatcher struct {
+	options *options.Options
+	log     *zerolog.Logger
+	// scanFunc is Tree.Scan, ignored is Ignorer.IsIgnored, and assimilate is Tree.WarmupIDCache with assimilation
+	scanFunc   func(path string, action watcher.EventAction, isDir bool) error
+	ignored    func(path string) bool
+	assimilate func(root string) error
+
+	fd     int
+	rootWD int32
+	// paths holds the path of every watch descriptor, and wds the watch descriptor of every watched path.
+	paths map[int32]string
+	wds   map[string]int32
+	// moves holds the directories that were moved away, by the cookie of their IN_MOVED_FROM, until their
+	// IN_MOVED_TO arrives or inotifyMoveTimeout has passed.
+	moves map[uint32]inotifyPendingMove
+	// unwatched holds the directories that could not be watched because of the limit of inotify watches, to retry.
+	unwatched map[string]struct{}
+	nextRetry time.Time
+	// failures counts the directories the current walk could not watch, and firstFailure names the first of them.
+	failures     int
+	firstFailure string
+	// seen holds the watch descriptors found by a rescan, to remove the ones of directories that are gone.
+	seen map[int32]struct{}
+
+	rescanDue     bool
+	nextRescan    time.Time
+	rescanBackoff time.Duration
+	// rescanning is closed when the last id cache warmup of a rescan is done.
+	rescanning chan struct{}
+}
+
+// inotifyPendingMove is a directory that was moved away, with the watch descriptors of its subtree.
+type inotifyPendingMove struct {
+	from string
+	wds  []int32
+	at   time.Time
+}
+
+// inotifyEvent is an event read from inotify. name is empty for events of the watched directory itself.
+type inotifyEvent struct {
+	wd     int32
+	mask   uint32
+	cookie uint32
+	name   string
+}
+
+// newInotifyNativeWatcher returns the watcher of the watch type inotify-native.
+func newInotifyNativeWatcher(tree *Tree, o *options.Options, log *zerolog.Logger) (*inotifyNativeWatcher, error) {
+	return &inotifyNativeWatcher{
+		options:  o,
+		log:      log,
+		scanFunc: tree.Scan,
+		ignored:  tree.Ignorer.IsIgnored,
+		assimilate: func(root string) error {
+			return tree.WarmupIDCache(root, true, false)
+		},
+	}, nil
+}
+
+// Watch watches root recursively and passes every change to Tree.Scan, until ctx is done. It calls watching once it
+// watches the whole tree, and returns early if root can't be watched, or is removed, moved or unmounted.
+func (w *inotifyNativeWatcher) Watch(ctx context.Context, root string, watching func()) {
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	if err != nil {
+		w.log.Error().Err(err).Msg("could not set up inotify, the watcher stops")
+		return
+	}
+	// as a non-blocking file, reads go through the runtime's poller, and Close ends a pending Read
+	f := os.NewFile(uintptr(fd), "inotify")
+	w.init(fd)
+	root = filepath.Clean(root)
+
+	events := make(chan []inotifyEvent, 16)
+	stop := make(chan struct{})
+	readerDone := make(chan error, 1)
+	go func() { readerDone <- readInotifyEvents(f, events, stop) }()
+	readerRunning := true
+	defer func() {
+		close(stop)
+		_ = f.Close()
+		if readerRunning {
+			if err := <-readerDone; err != nil && !errors.Is(err, os.ErrClosed) {
+				w.log.Debug().Err(err).Msg("reading inotify events ended")
+			}
+		}
+	}()
+
+	start := time.Now()
+	if !w.watchTree(root) {
+		w.log.Error().Str("path", root).Msg("could not watch the root of the tree, the watcher stops")
+		return
+	}
+	w.rootWD = w.wds[root]
+	w.reportFailures("could not watch directories at startup, changes in them are not picked up until they can be watched")
+	w.log.Info().Str("path", root).Int("watches", len(w.paths)).Dur("duration", time.Since(start)).Msg("watching")
+	watching()
+
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var stats <-chan time.Time
+	if w.options.InotifyStatsFrequency > 0 {
+		statsTicker := time.NewTicker(w.options.InotifyStatsFrequency)
+		defer statsTicker.Stop()
+		stats = statsTicker.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case err := <-readerDone:
+			readerRunning = false
+			w.log.Error().Err(err).Msg("could not read inotify events, the watcher stops")
+			return
+		case evs := <-events:
+			for _, e := range evs {
+				if !w.handle(e) {
+					return
+				}
+			}
+		case now := <-ticker.C:
+			w.expireMoves(now)
+			w.retryUnwatched(now)
+			w.rescanIfDue(now)
+		case <-stats:
+			w.logStats()
+		}
+	}
+}
+
+// init resets the state of the watcher for the inotify file descriptor fd.
+func (w *inotifyNativeWatcher) init(fd int) {
+	w.fd = fd
+	w.paths = map[int32]string{}
+	w.wds = map[string]int32{}
+	w.moves = map[uint32]inotifyPendingMove{}
+	w.unwatched = map[string]struct{}{}
+	w.rescanBackoff = inotifyRescanMinInterval
+}
+
+// readInotifyEvents reads events from f and sends them to events until reading fails, e.g. because f was closed, or
+// stop is closed.
+func readInotifyEvents(f *os.File, events chan<- []inotifyEvent, stop <-chan struct{}) error {
+	buf := make([]byte, inotifyReadBufferSize)
+	for {
+		n, err := f.Read(buf)
+		if err != nil {
+			return err
+		}
+		evs, err := parseInotifyEvents(buf[:n])
+		if err != nil {
+			return err
+		}
+		select {
+		case events <- evs:
+		case <-stop:
+			return nil
+		}
+	}
+}
+
+// parseInotifyEvents parses the events in b, as read from an inotify file descriptor, see inotify(7). Names are
+// taken as they are, without any decoding: they are bytes, not necessarily valid UTF-8, and may contain newlines.
+func parseInotifyEvents(b []byte) ([]inotifyEvent, error) {
+	var evs []inotifyEvent
+	for len(b) > 0 {
+		if len(b) < unix.SizeofInotifyEvent {
+			return evs, fmt.Errorf("incomplete inotify event of %d bytes", len(b))
+		}
+		end := unix.SizeofInotifyEvent + int(binary.NativeEndian.Uint32(b[12:16]))
+		if end > len(b) {
+			return evs, fmt.Errorf("inotify event of %d bytes, only %d read", end, len(b))
+		}
+		name := b[unix.SizeofInotifyEvent:end]
+		// the name is padded with NUL bytes
+		if i := bytes.IndexByte(name, 0); i >= 0 {
+			name = name[:i]
+		}
+		evs = append(evs, inotifyEvent{
+			wd:     int32(binary.NativeEndian.Uint32(b[0:4])),
+			mask:   binary.NativeEndian.Uint32(b[4:8]),
+			cookie: binary.NativeEndian.Uint32(b[8:12]),
+			name:   string(name),
+		})
+		b = b[end:]
+	}
+	return evs, nil
+}
+
+// handle updates the watches for e and passes it on to Tree.Scan. It returns false if the watcher has to stop.
+func (w *inotifyNativeWatcher) handle(e inotifyEvent) bool {
+	if e.mask&unix.IN_Q_OVERFLOW != 0 {
+		w.log.Warn().Msg("the inotify event queue overflowed, events were lost, the tree will be rescanned")
+		w.rescanDue = true
+		return true
+	}
+	dir, known := w.paths[e.wd]
+	if e.mask&unix.IN_IGNORED != 0 {
+		// the watch is gone: the directory was removed, unmounted, or the watch was removed by the watcher
+		if known {
+			w.forget(e.wd, dir)
+		}
+		if e.wd == w.rootWD {
+			w.log.Error().Str("path", dir).Msg("the root of the tree is no longer watched, the watcher stops")
+			return false
+		}
+		return true
+	}
+	if !known {
+		w.log.Warn().Int32("wd", e.wd).Uint32("mask", e.mask).Str("name", e.name).
+			Msg("inotify event of an unknown watch, the tree will be rescanned")
+		w.rescanDue = true
+		return true
+	}
+	if e.mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF|unix.IN_UNMOUNT) != 0 {
+		if e.wd == w.rootWD {
+			w.log.Error().Str("path", dir).Uint32("mask", e.mask).
+				Msg("the root of the tree was removed, moved or unmounted, the watcher stops")
+			return false
+		}
+		// the events of the parent cover it
+		return true
+	}
+
+	path := filepath.Join(dir, e.name)
+	isDir := e.mask&unix.IN_ISDIR != 0
+	switch {
+	case e.mask&unix.IN_CREATE != 0:
+		if isDir {
+			// before Tree.Scan reads it, so that whatever is created in it from now on is either read or reported
+			w.watchNewTree(path)
+		}
+		w.scan(path, watcher.ActionCreate, isDir)
+	case e.mask&unix.IN_MOVED_FROM != 0:
+		if isDir {
+			w.moves[e.cookie] = inotifyPendingMove{from: path, wds: w.subtree(path), at: time.Now()}
+		}
+		w.scan(path, watcher.ActionMoveFrom, isDir)
+	case e.mask&unix.IN_MOVED_TO != 0:
+		if isDir {
+			if m, ok := w.moves[e.cookie]; ok {
+				delete(w.moves, e.cookie)
+				w.move(m, path)
+			}
+			// a directory moved in from outside the tree is new, and one moved within it may have gained
+			// directories that were never watched, e.g. while its watches were in the move
+			w.watchNewTree(path)
+		}
+		w.scan(path, watcher.ActionMove, isDir)
+	case e.mask&unix.IN_CLOSE_WRITE != 0:
+		w.scan(path, watcher.ActionUpdate, isDir)
+	case e.mask&unix.IN_DELETE != 0:
+		// the watch of a directory is removed by its IN_IGNORED, never here: a new directory may have the same
+		// path already
+		w.scan(path, watcher.ActionDelete, isDir)
+	}
+	return true
+}
+
+// scan passes a change to scanFunc in the background, unless path is ignored.
+func (w *inotifyNativeWatcher) scan(path string, action watcher.EventAction, isDir bool) {
+	if w.ignored(path) {
+		return
+	}
+	go func() {
+		if err := w.scanFunc(path, action, isDir); err != nil {
+			w.log.Error().Err(err).Str("path", path).Msg("error scanning file")
+		}
+	}()
+}
+
+// watchTree watches dir and every directory below it. It watches each directory before reading it, so that every
+// directory created in it meanwhile is either read or reported by an event. It returns whether it could watch dir.
+func (w *inotifyNativeWatcher) watchTree(dir string) bool {
+	if !w.addWatch(dir) {
+		return false
+	}
+	// on an error, ReadDir returns the entries it read before
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		w.log.Debug().Err(err).Str("path", dir).Msg("could not read a watched directory")
+	}
+	for _, e := range entries {
+		// Type comes from the directory entry, and is a symlink for a symlink to a directory
+		if e.IsDir() {
+			w.watchTree(filepath.Join(dir, e.Name()))
+		}
+	}
+	return true
+}
+
+// watchNewTree watches a directory that was created or moved into the tree, see watchTree, and reports the
+// directories it couldn't watch.
+func (w *inotifyNativeWatcher) watchNewTree(dir string) {
+	w.watchTree(dir)
+	w.reportFailures("could not watch new directories, changes in them are not picked up until they can be watched")
+}
+
+// addWatch watches dir. It returns false if dir can't be watched, e.g. because it is gone already, or because the
+// limit of inotify watches is reached: then it remembers dir for a retry.
+func (w *inotifyNativeWatcher) addWatch(dir string) bool {
+	wd, err := unix.InotifyAddWatch(w.fd, dir, inotifyNativeMask)
+	switch {
+	case err == nil:
+		// the same directory has the same watch descriptor, also after a move the watcher didn't see
+		if old, ok := w.paths[int32(wd)]; ok && old != dir && w.wds[old] == int32(wd) {
+			delete(w.wds, old)
+		}
+		w.paths[int32(wd)] = dir
+		w.wds[dir] = int32(wd)
+		delete(w.unwatched, dir)
+		if w.seen != nil {
+			w.seen[int32(wd)] = struct{}{}
+		}
+		return true
+	case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.ENOMEM):
+		// ENOSPC: the limit of watches (max_user_watches) is reached
+		inotifyWatchFailures.Inc()
+		w.unwatched[dir] = struct{}{}
+		if w.failures == 0 {
+			w.firstFailure = dir
+		}
+		w.failures++
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR), errors.Is(err, unix.EACCES):
+		// gone again, replaced by a file or a symlink, or not readable: nothing to watch
+		w.log.Debug().Err(err).Str("path", dir).Msg("not watching a directory")
+	default:
+		w.log.Warn().Err(err).Str("path", dir).Msg("could not watch a directory")
+	}
+	return false
+}
+
+// reportFailures logs the directories the last walk could not watch, if any, with msg.
+func (w *inotifyNativeWatcher) reportFailures(msg string) {
+	if w.failures == 0 {
+		return
+	}
+	w.log.Error().Int("directories", w.failures).Str("first", w.firstFailure).Int("watches", len(w.paths)).
+		Msg(msg + ": the limit of inotify watches (fs.inotify.max_user_watches) is reached")
+	w.failures = 0
+	w.firstFailure = ""
+}
+
+// forget removes the watch descriptor wd of dir from the maps.
+func (w *inotifyNativeWatcher) forget(wd int32, dir string) {
+	delete(w.paths, wd)
+	if w.wds[dir] == wd {
+		delete(w.wds, dir)
+	}
+}
+
+// subtree returns the watch descriptors of dir and of the directories below it.
+func (w *inotifyNativeWatcher) subtree(dir string) []int32 {
+	var wds []int32
+	for wd, p := range w.paths {
+		if isSubtreeOf(p, dir) {
+			wds = append(wds, wd)
+		}
+	}
+	return wds
+}
+
+// isSubtreeOf returns whether path is dir or below it.
+func isSubtreeOf(path, dir string) bool {
+	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
+}
+
+// move updates the paths of the watches of a directory that was moved from m.from to to.
+func (w *inotifyNativeWatcher) move(m inotifyPendingMove, to string) {
+	for _, wd := range m.wds {
+		p, ok := w.paths[wd]
+		if !ok || !isSubtreeOf(p, m.from) {
+			continue
+		}
+		w.forget(wd, p)
+		np := to + p[len(m.from):]
+		w.paths[wd] = np
+		w.wds[np] = wd
+	}
+}
+
+// expireMoves removes the watches of the directories that were moved away more than inotifyMoveTimeout ago without
+// an IN_MOVED_TO: they left the tree. Their IN_IGNORED removes them from the maps.
+func (w *inotifyNativeWatcher) expireMoves(now time.Time) {
+	for cookie, m := range w.moves {
+		if now.Sub(m.at) < inotifyMoveTimeout {
+			continue
+		}
+		delete(w.moves, cookie)
+		for _, wd := range m.wds {
+			if p, ok := w.paths[wd]; ok && isSubtreeOf(p, m.from) {
+				w.removeWatch(wd, p)
+			}
+		}
+	}
+}
+
+// removeWatch removes the watch wd of dir.
+func (w *inotifyNativeWatcher) removeWatch(wd int32, dir string) {
+	if _, err := unix.InotifyRmWatch(w.fd, uint32(wd)); err != nil {
+		// EINVAL: the watch is gone already, and its IN_IGNORED was lost or is still queued
+		w.forget(wd, dir)
+	}
+}
+
+// retryUnwatched tries again to watch the directories that couldn't be watched because of the limit of watches, and
+// scans the ones it can watch now, as changes in them were missed.
+func (w *inotifyNativeWatcher) retryUnwatched(now time.Time) {
+	if len(w.unwatched) == 0 || now.Before(w.nextRetry) {
+		return
+	}
+	w.nextRetry = now.Add(inotifyRetryInterval)
+	dirs := make([]string, 0, len(w.unwatched))
+	for dir := range w.unwatched {
+		dirs = append(dirs, dir)
+	}
+	for _, dir := range dirs {
+		if _, err := os.Lstat(dir); err != nil {
+			delete(w.unwatched, dir)
+			continue
+		}
+		if w.watchTree(dir) {
+			w.scan(dir, watcher.ActionCreate, true)
+		}
+		if w.failures > 0 {
+			// still at the limit, no use trying the others now
+			break
+		}
+	}
+	w.failures = 0
+	w.firstFailure = ""
+}
+
+// rescanIfDue rescans the tree if events were lost, at most once per backoff interval: it watches every directory
+// that isn't watched, removes the watches of directories that are gone, and assimilates the whole tree.
+func (w *inotifyNativeWatcher) rescanIfDue(now time.Time) {
+	if !w.rescanDue || now.Before(w.nextRescan) {
+		return
+	}
+	if w.rescanning != nil {
+		select {
+		case <-w.rescanning:
+		default:
+			// the last one is still assimilating
+			return
+		}
+	}
+	if !w.nextRescan.IsZero() && now.Sub(w.nextRescan) > inotifyRescanMaxInterval {
+		// quiet for a while
+		w.rescanBackoff = inotifyRescanMinInterval
+	}
+	w.rescanDue = false
+	w.nextRescan = now.Add(w.rescanBackoff)
+	w.rescanBackoff = min(2*w.rescanBackoff, inotifyRescanMaxInterval)
+
+	root := w.paths[w.rootWD]
+	start := time.Now()
+	w.seen = map[int32]struct{}{}
+	w.watchTree(root)
+	for wd, p := range w.paths {
+		if _, ok := w.seen[wd]; !ok {
+			w.removeWatch(wd, p)
+		}
+	}
+	w.seen = nil
+	w.reportFailures("could not watch directories in a rescan, changes in them are not picked up until they can be watched")
+	w.log.Info().Int("watches", len(w.paths)).Dur("duration", time.Since(start)).Msg("rescanned the watches")
+
+	done := make(chan struct{})
+	w.rescanning = done
+	go func() {
+		defer close(done)
+		if err := w.assimilate(root); err != nil {
+			w.log.Error().Err(err).Msg("could not assimilate the tree after lost events")
+		}
+	}()
+}
+
+// logStats logs the number of watches in use.
+func (w *inotifyNativeWatcher) logStats() {
+	ev := w.log.Info().Int("watches", len(w.paths)).Int("unwatched", len(w.unwatched))
+	if limit, err := readProcFile("sys/fs/inotify/max_user_watches"); err == nil {
+		ev = ev.Int("max_user_watches", limit)
+	}
+	ev.Msg("Inotify usage stats")
+}
