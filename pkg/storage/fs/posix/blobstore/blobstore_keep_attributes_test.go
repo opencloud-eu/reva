@@ -52,9 +52,10 @@ var _ = Describe("Uploading a new version of a file", func() {
 		return bs.Upload(n, source, "")
 	}
 
-	DescribeTable("keeps the mode and the owner of the file",
+	DescribeTable("keeps the xattrs, the mode and the owner of the file",
 		func(rename bool) {
 			bs.SetCanUseRenameForUpload(rename)
+			Expect(xattr.Set(n.InternalPath(), "user.custom", []byte("value"))).To(Succeed())
 			Expect(os.Chmod(n.InternalPath(), 0640|os.ModeSetgid)).To(Succeed())
 			before, err := os.Stat(n.InternalPath())
 			Expect(err).ToNot(HaveOccurred())
@@ -62,6 +63,7 @@ var _ = Describe("Uploading a new version of a file", func() {
 			Expect(upload("new content")).To(Succeed())
 
 			Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("new content")))
+			Expect(xattr.Get(n.InternalPath(), "user.custom")).To(Equal([]byte("value")))
 			after, err := os.Stat(n.InternalPath())
 			Expect(err).ToNot(HaveOccurred())
 			Expect(after.Mode() & (os.ModePerm | os.ModeSetgid)).To(Equal(0640 | os.ModeSetgid))

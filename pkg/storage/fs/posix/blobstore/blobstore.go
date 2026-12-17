@@ -186,14 +186,15 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 		return fmt.Errorf("failed to set mtime on temp file '%s' - %v", tempName, err)
 	}
 
-	// A new version of a file replaces it with a new file: keep its owner, its mode and its ACL, so
-	// that who may access it through the file system doesn't change with every version:
+	// A new version of a file replaces it with a new file: keep everything of the file besides its
+	// content, its owner, its mode, its ACL and the xattrs of other tools, so that who may access
+	// it through the file system doesn't change with every version:
 	// https://github.com/opencloud-eu/reva/issues/1153
 	// Last, as it gives the file to its owner. A file whose ACL can't be kept is only accessible to
 	// its owner, rather than to others than the ACL allowed. Any other failure aborts the upload
 	// before the file is replaced: e.g. a file replaced by a symlink, or one the service may not
 	// write to.
-	err = keepFileAttributes(n.InternalPath(), tempFile, bs.log, false)
+	err = KeepFileAttributes(n.InternalPath(), tempFile, bs.log)
 	switch {
 	case err == nil, errors.Is(err, os.ErrNotExist):
 	case errors.Is(err, ErrACLNotKept):

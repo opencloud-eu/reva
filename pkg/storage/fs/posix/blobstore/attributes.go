@@ -80,12 +80,6 @@ var fsetXattr = xattr.FSet
 // to another group. With a POSIX ACL, they are its mask, so its group and named entries then grant
 // nothing either; on NFSv4, the server adapts the ACL to the mode the same way.
 func KeepFileAttributes(target string, temp *os.File, log *zerolog.Logger) error {
-	return keepFileAttributes(target, temp, log, true)
-}
-
-// keepFileAttributes is KeepFileAttributes, which keeps the xattrs of other tools only with
-// otherXattrs. Uploads don't keep them yet.
-func keepFileAttributes(target string, temp *os.File, log *zerolog.Logger, otherXattrs bool) error {
 	tempInfo, err := temp.Stat()
 	if err != nil {
 		return err
@@ -160,7 +154,6 @@ func keepFileAttributes(target string, temp *os.File, log *zerolog.Logger, other
 		case isContentBoundAttr(name) || newer[name]:
 		case isACLAttr(name):
 			aclNames = append(aclNames, name)
-		case !otherXattrs && !strings.HasPrefix(name, prefixes.OcPrefix):
 		default:
 			if err := keepXattr(tf, temp, target, name, log); err != nil {
 				return err
