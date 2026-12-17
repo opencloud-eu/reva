@@ -92,3 +92,22 @@ func TestValidateSpacePathTemplates(t *testing.T) {
 		}
 	}
 }
+
+func TestRequireAtomicRestore(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		conf map[string]any
+		want bool
+	}{
+		{name: "by default", conf: map[string]any{}, want: true},
+		{name: "turned off", conf: map[string]any{"require_atomic_restore": false}, want: false},
+	} {
+		o, err := options.New(tc.conf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.RequireAtomicRestore != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, o.RequireAtomicRestore, tc.want)
+		}
+	}
+}

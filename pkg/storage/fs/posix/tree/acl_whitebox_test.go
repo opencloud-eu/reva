@@ -132,7 +132,7 @@ var _ = Describe("checkACLs", func() {
 		Expect(logs.String()).To(BeEmpty())
 	})
 
-	It("only logs a warning where the ACL check fails", func() {
+	It("only logs a warning where the ACL check fails, without require_atomic_restore", func() {
 		Expect(t.checkACLs(dir, failed)).To(Succeed())
 		Expect(logs.String()).To(ContainSubstring(`"level":"warn"`))
 		Expect(logs.String()).To(ContainSubstring("could not copy the ACL"))
