@@ -72,22 +72,20 @@ var _ = Describe("Uploading a new version of a file", func() {
 		Entry("when the upload is copied", false),
 	)
 
-	// The node metadata is written to the xattrs of the file, which needs write access to it: with
-	// the mode of a file the service may not write to, it couldn't write it.
-	DescribeTable("leaves a file the service may not write to its owner only",
+	// The node metadata is written to the xattrs of the file, which needs write access to it.
+	DescribeTable("refuses a file the service may not write to, before replacing it",
 		func(rename bool) {
 			if os.Geteuid() == 0 {
 				Skip("root may write to any file")
 			}
 			bs.SetCanUseRenameForUpload(rename)
 			Expect(os.Chmod(n.InternalPath(), 0444)).To(Succeed())
+			source := filepath.Join(env.Root, "upload-source")
 
-			Expect(upload("new content")).To(Succeed())
+			Expect(upload("new content")).To(MatchError(ContainSubstring("may not write")))
 
-			Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("new content")))
-			after, err := os.Stat(n.InternalPath())
-			Expect(err).ToNot(HaveOccurred())
-			Expect(after.Mode().Perm()).To(Equal(os.FileMode(0600)))
+			Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("old content")))
+			Expect(os.ReadFile(source)).To(Equal([]byte("new content")))
 		},
 		Entry("when the upload is renamed into place", true),
 		Entry("when the upload is copied", false),
@@ -163,6 +161,56 @@ var _ = Describe("Uploading a new version of a file", func() {
 		after, err := os.Stat(n.InternalPath())
 		Expect(err).ToNot(HaveOccurred())
 		Expect(after.Mode()).To(Equal(before.Mode()))
+	})
+
+	// The id cache can still map the node to its path after a symlink was renamed over it.
+	It("refuses to replace a file that was replaced by a symlink", func() {
+		outside := filepath.Join(GinkgoT().TempDir(), "outside.txt")
+		Expect(os.WriteFile(outside, []byte("outside"), 0600)).To(Succeed())
+		Expect(os.Chmod(outside, 0640|os.ModeSetgid)).To(Succeed())
+		link := n.InternalPath() + ".link"
+		Expect(os.Symlink(outside, link)).To(Succeed())
+		Expect(os.Rename(link, n.InternalPath())).To(Succeed())
+
+		Expect(upload("new content")).To(MatchError(ContainSubstring("symlink")))
+
+		target, err := os.Readlink(n.InternalPath())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(target).To(Equal(outside))
+		Expect(os.ReadFile(outside)).To(Equal([]byte("outside")))
+	})
+
+	DescribeTable("leaves the upload in place when it fails, to be retried",
+		func(rename bool) {
+			bs.SetCanUseRenameForUpload(rename)
+			outside := filepath.Join(GinkgoT().TempDir(), "outside.txt")
+			Expect(os.WriteFile(outside, []byte("outside"), 0600)).To(Succeed())
+			link := n.InternalPath() + ".link"
+			Expect(os.Symlink(outside, link)).To(Succeed())
+			Expect(os.Rename(link, n.InternalPath())).To(Succeed())
+			source := filepath.Join(env.Root, "upload-source")
+
+			Expect(upload("new content")).To(MatchError(ContainSubstring("symlink")))
+
+			Expect(os.ReadFile(source)).To(Equal([]byte("new content")))
+			Expect(filepath.Join(n.SpaceRoot.InternalPath(), posixblobstore.TMPDir, "upload-source")).ToNot(BeAnExistingFile())
+		},
+		Entry("when the upload is renamed into place", true),
+		Entry("when the upload is copied", false),
+	)
+
+	It("doesn't write through a symlink in the tmp dir", func() {
+		bs.SetCanUseRenameForUpload(false)
+		victim := filepath.Join(GinkgoT().TempDir(), "victim.txt")
+		Expect(os.WriteFile(victim, []byte("victim"), 0600)).To(Succeed())
+		tmpDir := filepath.Join(n.SpaceRoot.InternalPath(), posixblobstore.TMPDir)
+		Expect(os.MkdirAll(tmpDir, 0700)).To(Succeed())
+		Expect(os.Symlink(victim, filepath.Join(tmpDir, "upload-source"))).To(Succeed())
+
+		Expect(upload("new content")).ToNot(Succeed())
+
+		Expect(os.ReadFile(victim)).To(Equal([]byte("victim")))
+		Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("old content")))
 	})
 
 	Context("when the service may not give the file to its owner", func() {

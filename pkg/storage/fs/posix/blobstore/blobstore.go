@@ -32,6 +32,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/pkg/xattr"
 	"github.com/rs/zerolog"
+	"golang.org/x/sys/unix"
 
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/disk"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
@@ -65,7 +66,8 @@ func New(root string, log *zerolog.Logger) (*Blobstore, error) {
 }
 
 // Upload is responsible for transferring data from a source file (upload) to its final location;
-// the file operation is done atomically using a temporary file followed by a rename
+// the file operation is done atomically using a temporary file followed by a rename. When it fails,
+// the source is left as it was, so that the upload can be retried.
 func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 	tempName := filepath.Join(n.SpaceRoot.InternalPath(), TMPDir, filepath.Base(source))
 
@@ -77,11 +79,28 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 	// a source staged in the tmp dir already is the temp file (see UploadFromReader)
 	staged := filepath.Clean(source) == tempName
 
+	// the source was moved to the temp file, and must be moved back if the upload fails
+	moved := false
+	// the temp file was created here, and must be removed if the upload fails
+	created := false
+	done := false
+	defer func() {
+		switch {
+		case done:
+		case moved:
+			if err := os.Rename(tempName, source); err != nil {
+				bs.log.Error().Err(err).Str("source", source).Str("temp", tempName).Msg("could not move the upload back after it failed")
+			}
+		case created:
+			_ = os.Remove(tempName)
+		}
+	}()
+
 	if !staged && bs.canUseRenameForUpload {
 		err := os.Rename(source, tempName)
 		switch {
 		case err == nil:
-			// continue
+			moved = true
 		case errors.Is(err, syscall.EXDEV):
 			// the upload and target file are on different devices, we need to copy the file instead of renaming it
 			bs.canUseRenameForUpload = false
@@ -99,10 +118,12 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 			_ = sourceFile.Close()
 		}()
 
-		tempFile, err := os.OpenFile(tempName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		// O_NOFOLLOW: a symlink in the tmp dir must not make the upload write elsewhere
+		tempFile, err := os.OpenFile(tempName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
 		if err != nil {
 			return fmt.Errorf("unable to create temp file '%s': %v", tempName, err)
 		}
+		created = true
 
 		if err := copyWithPeriodicSync(tempFile, sourceFile); err != nil {
 			_ = tempFile.Close()
@@ -114,10 +135,10 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 		}
 	}
 
-	// The attributes of the file are kept through this handle. It stays valid across the rename, so
-	// the copy to copyTarget below needs neither the source file, which the rename above may have
-	// consumed, nor a second lookup of the final path.
-	tempFile, err := os.Open(tempName)
+	// Everything below changes the temp file through this handle, which doesn't follow a symlink
+	// put in its place. The handle stays valid across the rename, so the copy to copyTarget below
+	// needs neither the source file nor a second lookup of the final path.
+	tempFile, err := os.OpenFile(tempName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return errors.Wrapf(err, "could not open temp file '%s'", tempName)
 	}
@@ -136,7 +157,7 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 			continue
 		}
 
-		if err := xattr.Set(tempName, k, v); err != nil {
+		if err := xattr.FSet(tempFile, k, v); err != nil {
 			return fmt.Errorf("failed to set xattr '%s' on temp file '%s' - %v", k, tempName, err)
 		}
 
@@ -160,23 +181,28 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 	}
 
 	// etags rely on the id and the mtime, so we need to ensure the mtime is set correctly
-	if err := os.Chtimes(tempName, *mtime, *mtime); err != nil {
+	ts := []unix.Timespec{unix.NsecToTimespec(mtime.UnixNano()), unix.NsecToTimespec(mtime.UnixNano())}
+	if err := unix.UtimesNanoAt(unix.AT_FDCWD, tempName, ts, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return fmt.Errorf("failed to set mtime on temp file '%s' - %v", tempName, err)
 	}
 
 	// A new version of a file replaces it with a new file: keep its owner, its mode and its ACL, so
 	// that who may access it through the file system doesn't change with every version:
 	// https://github.com/opencloud-eu/reva/issues/1153
-	// Last, as it gives the file to its owner. Where they can't all be kept, the new file is only
-	// accessible to its owner, which is stricter than before, rather than to others than the ACL
-	// allowed: e.g. with the mode of the file but without its ACL, the group bits would no longer
-	// be the mask of an ACL.
+	// Last, as it gives the file to its owner. A file whose ACL can't be kept is only accessible to
+	// its owner, rather than to others than the ACL allowed. Any other failure aborts the upload
+	// before the file is replaced: e.g. a file replaced by a symlink, or one the service may not
+	// write to.
 	err = keepFileAttributes(n.InternalPath(), tempFile, bs.log, false)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		bs.log.Warn().Err(err).Str("path", n.InternalPath()).Msg("the new version of the file is only accessible to its owner, as its owner, mode and ACL could not all be kept")
+	switch {
+	case err == nil, errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, ErrACLNotKept):
+		bs.log.Warn().Err(err).Str("path", n.InternalPath()).Msg("the new version of the file is only accessible to its owner, as its ACL could not be kept")
 		if err := restrictToOwner(tempFile); err != nil {
 			return errors.Wrapf(err, "the upload to %s was aborted", n.InternalPath())
 		}
+	default:
+		return errors.Wrapf(err, "the upload to %s was aborted", n.InternalPath())
 	}
 
 	// atomically move the file to its final location,
@@ -184,6 +210,7 @@ func (bs *Blobstore) Upload(n *node.Node, source, copyTarget string) error {
 	if err := os.Rename(tempName, n.InternalPath()); err != nil {
 		return fmt.Errorf("failed to move temp file '%s' to node '%s' - %v", tempName, n.InternalPath(), err)
 	}
+	done = true
 
 	// upload successfully, now handle the copy target if set
 	if copyTarget == "" {
