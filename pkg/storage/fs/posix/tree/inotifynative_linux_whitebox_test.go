@@ -82,6 +82,14 @@ func (r *nativeRecorder) covered(path string) bool {
 	})
 }
 
+// scanned returns a function for Eventually and Consistently that reports whether a scan with a path that matches
+// was passed on.
+func (r *nativeRecorder) scanned(matches func(path string) bool) func() bool {
+	return func() bool {
+		return slices.ContainsFunc(r.all(), func(s nativeScan) bool { return matches(s.path) })
+	}
+}
+
 func newTestInotifyNativeWatcher(rec *nativeRecorder) *inotifyNativeWatcher {
 	logger := zerolog.New(GinkgoWriter)
 	return &inotifyNativeWatcher{
@@ -354,7 +362,7 @@ var _ = Describe("inotify-native watcher", func() {
 			Expect(os.MkdirAll(filepath.Join(root, "other", "sub"), 0700)).To(Succeed())
 			before := testutil.ToFloat64(inotifyWatchFailures)
 
-			Expect(w.watchTree(root)).To(BeTrue())
+			Expect(w.watchTree(context.Background(), root)).To(BeTrue())
 			Expect(w.wds).To(HaveKey(filepath.Join(root, "other", "sub")))
 			Expect(w.wds).ToNot(HaveKey(filepath.Join(root, "limited")))
 			Expect(w.unwatched).To(Equal(map[string]struct{}{filepath.Join(root, "limited"): {}}))
@@ -369,21 +377,21 @@ var _ = Describe("inotify-native watcher", func() {
 		It("watches and scans a directory once the limit allows it, at the retry interval", func() {
 			limited := filepath.Join(root, "limited")
 			Expect(os.MkdirAll(filepath.Join(limited, "sub"), 0700)).To(Succeed())
-			Expect(w.watchTree(root)).To(BeTrue())
+			Expect(w.watchTree(context.Background(), root)).To(BeTrue())
 			Expect(w.unwatched).To(HaveKey(limited))
 
 			now := time.Now()
 			By("still at the limit")
-			w.retryUnwatched(now)
+			w.retryUnwatched(context.Background(), now)
 			Expect(w.unwatched).To(HaveKey(limited))
 
 			By("below the limit again, before the retry interval has passed")
 			w.addWatchFunc = unix.InotifyAddWatch
-			w.retryUnwatched(now.Add(inotifyRetryInterval / 2))
+			w.retryUnwatched(context.Background(), now.Add(inotifyRetryInterval/2))
 			Expect(w.unwatched).To(HaveKey(limited))
 
 			By("once it has passed")
-			w.retryUnwatched(now.Add(inotifyRetryInterval))
+			w.retryUnwatched(context.Background(), now.Add(inotifyRetryInterval))
 			Expect(w.unwatched).To(BeEmpty())
 			Expect(w.wds).To(HaveKey(filepath.Join(limited, "sub")))
 			// changes in it were missed meanwhile
@@ -394,24 +402,46 @@ var _ = Describe("inotify-native watcher", func() {
 			for _, name := range []string{"limited1", "limited2", "limited3"} {
 				Expect(os.Mkdir(filepath.Join(root, name), 0700)).To(Succeed())
 			}
-			Expect(w.watchTree(root)).To(BeTrue())
+			Expect(w.watchTree(context.Background(), root)).To(BeTrue())
 			Expect(w.unwatched).To(HaveLen(3))
 			w.reportFailures("could not watch directories")
 
+			attempts := 0
+			w.addWatchFunc = func(fd int, path string, mask uint32) (int, error) {
+				attempts++
+				return limitedAddWatch(fd, path, mask)
+			}
 			before := testutil.ToFloat64(inotifyWatchFailures)
-			w.retryUnwatched(time.Now())
-			Expect(testutil.ToFloat64(inotifyWatchFailures) - before).To(Equal(1.0))
+			w.retryUnwatched(context.Background(), time.Now())
+			Expect(attempts).To(Equal(1))
+			// every directory is counted once, when it can't be watched the first time
+			Expect(testutil.ToFloat64(inotifyWatchFailures) - before).To(BeZero())
 			Expect(w.unwatched).To(HaveLen(3))
 			Expect(w.failures).To(BeZero())
+		})
+
+		It("forgets a directory that is no longer a directory, or can't be read, at the retry", func() {
+			Expect(os.Mkdir(filepath.Join(root, "limited1"), 0700)).To(Succeed())
+			Expect(os.Mkdir(filepath.Join(root, "limited2"), 0700)).To(Succeed())
+			Expect(w.watchTree(context.Background(), root)).To(BeTrue())
+			Expect(w.unwatched).To(HaveLen(2))
+			Expect(os.Remove(filepath.Join(root, "limited1"))).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(root, "limited1"), []byte("x"), 0600)).To(Succeed())
+
+			// below the limit again, a file is not a directory
+			w.addWatchFunc = unix.InotifyAddWatch
+			w.retryUnwatched(context.Background(), time.Now())
+			Expect(w.unwatched).To(BeEmpty())
+			Expect(w.wds).To(HaveKey(filepath.Join(root, "limited2")))
 		})
 
 		It("forgets a directory that is gone before the retry", func() {
 			limited := filepath.Join(root, "limited")
 			Expect(os.Mkdir(limited, 0700)).To(Succeed())
-			Expect(w.watchTree(root)).To(BeTrue())
+			Expect(w.watchTree(context.Background(), root)).To(BeTrue())
 			Expect(os.Remove(limited)).To(Succeed())
 
-			w.retryUnwatched(time.Now())
+			w.retryUnwatched(context.Background(), time.Now())
 			Expect(w.unwatched).To(BeEmpty())
 			Consistently(rec.all).WithTimeout(200 * time.Millisecond).Should(BeEmpty())
 		})
@@ -460,6 +490,204 @@ var _ = Describe("inotify-native watcher", func() {
 		})
 	})
 
+	It("watches a root that is a symlink to a directory", func() {
+		target := filepath.Join(GinkgoT().TempDir(), "target")
+		Expect(os.MkdirAll(filepath.Join(target, "sub"), 0700)).To(Succeed())
+		link := filepath.Join(root, "link")
+		Expect(os.Symlink(target, link)).To(Succeed())
+		root = link
+		start()
+		eventuallyWatched(filepath.Join(link, "sub"))
+	})
+
+	It("doesn't follow a symlink to a directory below the root", func() {
+		target := GinkgoT().TempDir()
+		Expect(os.Symlink(target, filepath.Join(root, "link"))).To(Succeed())
+		start()
+		writeFile(filepath.Join(target, "outside"))
+		eventuallyWatched(root)
+		Expect(rec.scanned(func(p string) bool { return strings.HasSuffix(p, "/outside") })()).To(BeFalse())
+	})
+
+	It("stops when its root is moved", func() {
+		start()
+		moved := root + "-moved"
+		Expect(os.Rename(root, moved)).To(Succeed())
+		DeferCleanup(func() { _ = os.Rename(moved, root) })
+		Eventually(done).WithTimeout(5 * time.Second).Should(BeClosed())
+	})
+
+	It("passes nothing on from a directory that was moved out of the tree, also before the move timeout", func() {
+		outside := GinkgoT().TempDir()
+		Expect(os.MkdirAll(filepath.Join(root, "a", "sub"), 0700)).To(Succeed())
+		start()
+		away := filepath.Join(outside, "a")
+		Expect(os.Rename(filepath.Join(root, "a"), away)).To(Succeed())
+		writeFile(filepath.Join(away, "f"))
+		Expect(os.Mkdir(filepath.Join(away, "new"), 0700)).To(Succeed())
+		eventuallyWatched(root)
+		Consistently(rec.scanned(func(p string) bool { return strings.HasPrefix(p, filepath.Join(root, "a")+"/") })).
+			WithTimeout(time.Second).Should(BeFalse())
+	})
+
+	It("stops during the walk at startup when it is shut down, without calling watching", func() {
+		for i := range 10 {
+			Expect(os.Mkdir(filepath.Join(root, fmt.Sprintf("dir%d", i)), 0700)).To(Succeed())
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var mu sync.Mutex
+		added := 0
+		w := newTestInotifyNativeWatcher(rec)
+		w.addWatchFunc = func(fd int, path string, mask uint32) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			added++
+			if added == 3 {
+				cancel()
+			}
+			return unix.InotifyAddWatch(fd, path, mask)
+		}
+		watching := false
+		w.Watch(ctx, root, func() { watching = true })
+		Expect(watching).To(BeFalse())
+		Expect(added).To(Equal(3))
+	})
+
+	It("stops when it is shut down while events pile up", func() {
+		w := newTestInotifyNativeWatcher(rec)
+		block := make(chan struct{})
+		blocked := make(chan struct{})
+		w.addWatchFunc = func(fd int, path string, mask uint32) (int, error) {
+			if filepath.Base(path) == "slow" {
+				close(blocked)
+				<-block
+			}
+			return unix.InotifyAddWatch(fd, path, mask)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		ready := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.Watch(ctx, root, sync.OnceFunc(func() { close(ready) }))
+		}()
+		Eventually(ready).WithTimeout(5 * time.Second).Should(BeClosed())
+
+		Expect(os.Mkdir(filepath.Join(root, "slow"), 0700)).To(Succeed())
+		Eventually(blocked).Should(BeClosed())
+		// more events than the reader can hand over while the event loop is busy
+		for i := range 2000 {
+			writeFile(filepath.Join(root, fmt.Sprintf("f%d", i)))
+		}
+		cancel()
+		close(block)
+		Eventually(done).WithTimeout(5 * time.Second).Should(BeClosed())
+	})
+
+	Describe("handling events", func() {
+		var w *inotifyNativeWatcher
+		ctx := context.Background()
+
+		// direct calls of the watcher's methods, without Watch and without reading the events: the specs pass the
+		// events themselves
+		BeforeEach(func() {
+			fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+			Expect(err).ToNot(HaveOccurred())
+			DeferCleanup(func() { _ = unix.Close(fd) })
+			w = newTestInotifyNativeWatcher(rec)
+			w.init(fd)
+			w.root = root
+			Expect(w.watchTree(ctx, root)).To(BeTrue())
+			w.rootWD = w.wds[root]
+		})
+
+		It("keeps the watch of a directory created again at the same path when the old one's events come late", func() {
+			a := filepath.Join(root, "a")
+			Expect(os.Mkdir(a, 0700)).To(Succeed())
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_CREATE | unix.IN_ISDIR, name: "a"})).To(BeTrue())
+			oldWD := w.wds[a]
+
+			Expect(os.Remove(a)).To(Succeed())
+			Expect(os.Mkdir(a, 0700)).To(Succeed())
+			// a walk, e.g. of a rescan, watches the new directory before the old one's events are handled
+			Expect(w.watchTree(ctx, root)).To(BeTrue())
+			newWD := w.wds[a]
+			Expect(newWD).ToNot(Equal(oldWD))
+
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_DELETE | unix.IN_ISDIR, name: "a"})).To(BeTrue())
+			Expect(w.handle(ctx, inotifyEvent{wd: oldWD, mask: unix.IN_IGNORED})).To(BeTrue())
+			Expect(w.wds[a]).To(Equal(newWD))
+			Expect(w.paths).To(HaveKeyWithValue(newWD, a))
+			Expect(w.paths).ToNot(HaveKey(oldWD))
+		})
+
+		It("pairs a move by its cookie, however late its IN_MOVED_TO comes before the timeout", func() {
+			Expect(os.MkdirAll(filepath.Join(root, "a", "sub"), 0700)).To(Succeed())
+			Expect(w.watchTree(ctx, root)).To(BeTrue())
+			subWD := w.wds[filepath.Join(root, "a", "sub")]
+			Expect(os.Rename(filepath.Join(root, "a"), filepath.Join(root, "b"))).To(Succeed())
+
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 7, name: "a"})).To(BeTrue())
+			// e.g. in the next read
+			w.expireMoves(time.Now().Add(inotifyMoveTimeout / 2))
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_MOVED_TO | unix.IN_ISDIR, cookie: 7, name: "b"})).To(BeTrue())
+			Expect(w.moves).To(BeEmpty())
+			Expect(w.moving).To(BeEmpty())
+			Expect(w.paths).To(HaveKeyWithValue(subWD, filepath.Join(root, "b", "sub")))
+			Expect(w.wds).ToNot(HaveKey(filepath.Join(root, "a", "sub")))
+
+			w.expireMoves(time.Now().Add(2 * inotifyMoveTimeout))
+			Expect(w.paths).To(HaveKey(subWD))
+		})
+
+		It("removes the watches of a directory moved out of the tree after the timeout", func() {
+			outside := GinkgoT().TempDir()
+			Expect(os.MkdirAll(filepath.Join(root, "a", "sub"), 0700)).To(Succeed())
+			Expect(w.watchTree(ctx, root)).To(BeTrue())
+			aWD, subWD := w.wds[filepath.Join(root, "a")], w.wds[filepath.Join(root, "a", "sub")]
+			Expect(os.Rename(filepath.Join(root, "a"), filepath.Join(outside, "a"))).To(Succeed())
+
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 8, name: "a"})).To(BeTrue())
+			// events from the moved directory are held back
+			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_CLOSE_WRITE, name: "f"})).To(BeTrue())
+			Consistently(rec.scanned(func(p string) bool { return p == filepath.Join(root, "a", "sub", "f") })).
+				WithTimeout(200 * time.Millisecond).Should(BeFalse())
+
+			w.expireMoves(time.Now().Add(2 * inotifyMoveTimeout))
+			Expect(w.moves).To(BeEmpty())
+			Expect(w.moving).To(BeEmpty())
+			// the kernel confirms the removal with IN_IGNORED
+			Expect(w.handle(ctx, inotifyEvent{wd: aWD, mask: unix.IN_IGNORED})).To(BeTrue())
+			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_IGNORED})).To(BeTrue())
+			Expect(w.paths).To(HaveLen(1))
+		})
+
+		It("rescans after an event of an unknown watch", func() {
+			Expect(w.handle(ctx, inotifyEvent{wd: 9999, mask: unix.IN_CREATE, name: "x"})).To(BeTrue())
+			Expect(w.rescanDue).To(BeTrue())
+		})
+
+		DescribeTable("stops when its root is gone",
+			func(mask uint32) {
+				Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: mask})).To(BeFalse())
+			},
+			Entry("removed", uint32(unix.IN_DELETE_SELF)),
+			Entry("moved", uint32(unix.IN_MOVE_SELF)),
+			Entry("unmounted", uint32(unix.IN_UNMOUNT)),
+			Entry("no longer watched", uint32(unix.IN_IGNORED)),
+		)
+
+		It("goes on when a directory below the root is removed, moved or unmounted", func() {
+			Expect(os.Mkdir(filepath.Join(root, "a"), 0700)).To(Succeed())
+			Expect(w.watchTree(ctx, root)).To(BeTrue())
+			aWD := w.wds[filepath.Join(root, "a")]
+			for _, mask := range []uint32{unix.IN_DELETE_SELF, unix.IN_MOVE_SELF, unix.IN_UNMOUNT} {
+				Expect(w.handle(ctx, inotifyEvent{wd: aWD, mask: mask})).To(BeTrue())
+			}
+		})
+	})
+
 	Describe("a rescan", func() {
 		It("watches the directories it missed, forgets the ones that are gone, and assimilates the tree", func() {
 			Expect(os.MkdirAll(filepath.Join(root, "gone"), 0700)).To(Succeed())
@@ -469,7 +697,8 @@ var _ = Describe("inotify-native watcher", func() {
 
 			w := newTestInotifyNativeWatcher(rec)
 			w.init(fd)
-			Expect(w.watchTree(root)).To(BeTrue())
+			Expect(w.watchTree(context.Background(), root)).To(BeTrue())
+			w.root = root
 			w.rootWD = w.wds[root]
 			goneWD := w.wds[filepath.Join(root, "gone")]
 
@@ -478,8 +707,8 @@ var _ = Describe("inotify-native watcher", func() {
 			Expect(os.Remove(filepath.Join(root, "gone"))).To(Succeed())
 			Expect(os.MkdirAll(filepath.Join(root, "new", "sub"), 0700)).To(Succeed())
 
-			Expect(w.handle(inotifyEvent{wd: -1, mask: unix.IN_Q_OVERFLOW})).To(BeTrue())
-			w.rescanIfDue(time.Now())
+			Expect(w.handle(context.Background(), inotifyEvent{wd: -1, mask: unix.IN_Q_OVERFLOW})).To(BeTrue())
+			w.rescanIfDue(context.Background(), time.Now())
 
 			Expect(w.wds).To(HaveKey(filepath.Join(root, "new", "sub")))
 			Expect(w.paths).ToNot(HaveKey(goneWD))
@@ -492,7 +721,7 @@ var _ = Describe("inotify-native watcher", func() {
 
 			By("not again before the backoff has passed")
 			w.rescanDue = true
-			w.rescanIfDue(time.Now())
+			w.rescanIfDue(context.Background(), time.Now())
 			Expect(w.rescanDue).To(BeTrue())
 		})
 	})

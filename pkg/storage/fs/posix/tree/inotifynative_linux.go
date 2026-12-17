@@ -67,6 +67,7 @@ type inotifyNativeWatcher struct {
 	addWatchFunc func(fd int, path string, mask uint32) (int, error)
 
 	fd     int
+	root   string
 	rootWD int32
 	// paths holds the path of every watch descriptor, and wds the watch descriptor of every watched path.
 	paths map[int32]string
@@ -74,6 +75,9 @@ type inotifyNativeWatcher struct {
 	// moves holds the directories that were moved away, by the cookie of their IN_MOVED_FROM, until their
 	// IN_MOVED_TO arrives or inotifyMoveTimeout has passed.
 	moves map[uint32]inotifyPendingMove
+	// moving holds the watch descriptors of the subtrees in moves, whose events are held back until the move is
+	// paired or has expired: until then, they still have their paths in the tree.
+	moving map[int32]struct{}
 	// unwatched holds the directories that could not be watched because of the limit of inotify watches, to retry.
 	unwatched map[string]struct{}
 	nextRetry time.Time
@@ -131,6 +135,7 @@ func (w *inotifyNativeWatcher) Watch(ctx context.Context, root string, watching 
 	f := os.NewFile(uintptr(fd), "inotify")
 	w.init(fd)
 	root = filepath.Clean(root)
+	w.root = root
 
 	events := make(chan []inotifyEvent, 16)
 	stop := make(chan struct{})
@@ -148,8 +153,12 @@ func (w *inotifyNativeWatcher) Watch(ctx context.Context, root string, watching 
 	}()
 
 	start := time.Now()
-	if !w.watchTree(root) {
+	if !w.watchTree(ctx, root) {
 		w.log.Error().Str("path", root).Msg("could not watch the root of the tree, the watcher stops")
+		return
+	}
+	if ctx.Err() != nil {
+		// stopped during the walk, which takes a while on a big tree
 		return
 	}
 	w.rootWD = w.wds[root]
@@ -175,14 +184,14 @@ func (w *inotifyNativeWatcher) Watch(ctx context.Context, root string, watching 
 			return
 		case evs := <-events:
 			for _, e := range evs {
-				if !w.handle(e) {
+				if !w.handle(ctx, e) {
 					return
 				}
 			}
 		case now := <-ticker.C:
 			w.expireMoves(now)
-			w.retryUnwatched(now)
-			w.rescanIfDue(now)
+			w.retryUnwatched(ctx, now)
+			w.rescanIfDue(ctx, now)
 		case <-stats:
 			w.logStats()
 		}
@@ -195,6 +204,7 @@ func (w *inotifyNativeWatcher) init(fd int) {
 	w.paths = map[int32]string{}
 	w.wds = map[string]int32{}
 	w.moves = map[uint32]inotifyPendingMove{}
+	w.moving = map[int32]struct{}{}
 	w.unwatched = map[string]struct{}{}
 	w.rescanBackoff = inotifyRescanMinInterval
 }
@@ -249,7 +259,7 @@ func parseInotifyEvents(b []byte) ([]inotifyEvent, error) {
 }
 
 // handle updates the watches for e and passes it on to Tree.Scan. It returns false if the watcher has to stop.
-func (w *inotifyNativeWatcher) handle(e inotifyEvent) bool {
+func (w *inotifyNativeWatcher) handle(ctx context.Context, e inotifyEvent) bool {
 	if e.mask&unix.IN_Q_OVERFLOW != 0 {
 		w.log.Warn().Msg("the inotify event queue overflowed, events were lost, the tree will be rescanned")
 		w.rescanDue = true
@@ -282,6 +292,12 @@ func (w *inotifyNativeWatcher) handle(e inotifyEvent) bool {
 		// the events of the parent cover it
 		return true
 	}
+	if _, ok := w.moving[e.wd]; ok {
+		// a directory that was moved away, and has left the tree unless its IN_MOVED_TO comes. The kernel queues
+		// IN_MOVED_FROM and IN_MOVED_TO of a move together, so these events come from outside the tree, and its old
+		// path in the tree is wrong for them. Watching new directories in it would add watches outside the tree too.
+		return true
+	}
 
 	path := filepath.Join(dir, e.name)
 	isDir := e.mask&unix.IN_ISDIR != 0
@@ -289,23 +305,27 @@ func (w *inotifyNativeWatcher) handle(e inotifyEvent) bool {
 	case e.mask&unix.IN_CREATE != 0:
 		if isDir {
 			// before Tree.Scan reads it, so that whatever is created in it from now on is either read or reported
-			w.watchNewTree(path)
+			w.watchNewTree(ctx, path)
 		}
 		w.scan(path, watcher.ActionCreate, isDir)
 	case e.mask&unix.IN_MOVED_FROM != 0:
 		if isDir {
-			w.moves[e.cookie] = inotifyPendingMove{from: path, wds: w.subtree(path), at: time.Now()}
+			m := inotifyPendingMove{from: path, wds: w.subtree(path), at: time.Now()}
+			w.moves[e.cookie] = m
+			for _, wd := range m.wds {
+				w.moving[wd] = struct{}{}
+			}
 		}
 		w.scan(path, watcher.ActionMoveFrom, isDir)
 	case e.mask&unix.IN_MOVED_TO != 0:
 		if isDir {
 			if m, ok := w.moves[e.cookie]; ok {
-				delete(w.moves, e.cookie)
-				w.move(m, path)
+				w.endMove(e.cookie, m)
 			}
-			// a directory moved in from outside the tree is new, and one moved within it may have gained
-			// directories that were never watched, e.g. while its watches were in the move
-			w.watchNewTree(path)
+			// a directory moved in from outside the tree is new. For one moved within the tree, the walk updates the
+			// paths of its watches: the kernel returns the existing watch descriptor of a watched directory, see
+			// addWatch. It also watches directories that were never watched, e.g. at the limit of watches.
+			w.watchNewTree(ctx, path)
 		}
 		w.scan(path, watcher.ActionMove, isDir)
 	case e.mask&unix.IN_CLOSE_WRITE != 0:
@@ -332,8 +352,8 @@ func (w *inotifyNativeWatcher) scan(path string, action watcher.EventAction, isD
 
 // watchTree watches dir and every directory below it. It watches each directory before reading it, so that every
 // directory created in it meanwhile is either read or reported by an event. It returns whether it could watch dir.
-func (w *inotifyNativeWatcher) watchTree(dir string) bool {
-	if !w.addWatch(dir) {
+func (w *inotifyNativeWatcher) watchTree(ctx context.Context, dir string) bool {
+	if ctx.Err() != nil || !w.addWatch(dir) {
 		return false
 	}
 	// on an error, ReadDir returns the entries it read before
@@ -343,8 +363,11 @@ func (w *inotifyNativeWatcher) watchTree(dir string) bool {
 	}
 	for _, e := range entries {
 		// Type comes from the directory entry, and is a symlink for a symlink to a directory
+		if ctx.Err() != nil {
+			break
+		}
 		if e.IsDir() {
-			w.watchTree(filepath.Join(dir, e.Name()))
+			w.watchTree(ctx, filepath.Join(dir, e.Name()))
 		}
 	}
 	return true
@@ -352,15 +375,20 @@ func (w *inotifyNativeWatcher) watchTree(dir string) bool {
 
 // watchNewTree watches a directory that was created or moved into the tree, see watchTree, and reports the
 // directories it couldn't watch.
-func (w *inotifyNativeWatcher) watchNewTree(dir string) {
-	w.watchTree(dir)
+func (w *inotifyNativeWatcher) watchNewTree(ctx context.Context, dir string) {
+	w.watchTree(ctx, dir)
 	w.reportFailures("could not watch new directories, changes in them are not picked up until they can be watched")
 }
 
 // addWatch watches dir. It returns false if dir can't be watched, e.g. because it is gone already, or because the
 // limit of inotify watches is reached: then it remembers dir for a retry.
 func (w *inotifyNativeWatcher) addWatch(dir string) bool {
-	wd, err := w.addWatchFunc(w.fd, dir, inotifyNativeMask)
+	mask := uint32(inotifyNativeMask)
+	if dir == w.root {
+		// the root may be a symlink to a directory, which the storage accepts, as inotifywait does
+		mask &^= unix.IN_DONT_FOLLOW
+	}
+	wd, err := w.addWatchFunc(w.fd, dir, mask)
 	switch {
 	case err == nil:
 		// the same directory has the same watch descriptor, also after a move the watcher didn't see
@@ -375,15 +403,19 @@ func (w *inotifyNativeWatcher) addWatch(dir string) bool {
 		}
 		return true
 	case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.ENOMEM):
-		// ENOSPC: the limit of watches (max_user_watches) is reached
-		inotifyWatchFailures.Inc()
-		w.unwatched[dir] = struct{}{}
+		// ENOSPC: the limit of watches (max_user_watches) is reached. Every directory is counted once, not on
+		// every retry.
+		if _, ok := w.unwatched[dir]; !ok {
+			inotifyWatchFailures.Inc()
+			w.unwatched[dir] = struct{}{}
+		}
 		if w.failures == 0 {
 			w.firstFailure = dir
 		}
 		w.failures++
 	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR), errors.Is(err, unix.EACCES):
-		// gone again, replaced by a file or a symlink, or not readable: nothing to watch
+		// gone again, replaced by a file or a symlink, or not readable: nothing to watch, also not in a retry
+		delete(w.unwatched, dir)
 		w.log.Debug().Err(err).Str("path", dir).Msg("not watching a directory")
 	default:
 		w.log.Warn().Err(err).Str("path", dir).Msg("could not watch a directory")
@@ -426,17 +458,11 @@ func isSubtreeOf(path, dir string) bool {
 	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
-// move updates the paths of the watches of a directory that was moved from m.from to to.
-func (w *inotifyNativeWatcher) move(m inotifyPendingMove, to string) {
+// endMove ends the pending move with cookie: its events are no longer held back.
+func (w *inotifyNativeWatcher) endMove(cookie uint32, m inotifyPendingMove) {
+	delete(w.moves, cookie)
 	for _, wd := range m.wds {
-		p, ok := w.paths[wd]
-		if !ok || !isSubtreeOf(p, m.from) {
-			continue
-		}
-		w.forget(wd, p)
-		np := to + p[len(m.from):]
-		w.paths[wd] = np
-		w.wds[np] = wd
+		delete(w.moving, wd)
 	}
 }
 
@@ -447,7 +473,7 @@ func (w *inotifyNativeWatcher) expireMoves(now time.Time) {
 		if now.Sub(m.at) < inotifyMoveTimeout {
 			continue
 		}
-		delete(w.moves, cookie)
+		w.endMove(cookie, m)
 		for _, wd := range m.wds {
 			if p, ok := w.paths[wd]; ok && isSubtreeOf(p, m.from) {
 				w.removeWatch(wd, p)
@@ -466,7 +492,7 @@ func (w *inotifyNativeWatcher) removeWatch(wd int32, dir string) {
 
 // retryUnwatched tries again to watch the directories that couldn't be watched because of the limit of watches, and
 // scans the ones it can watch now, as changes in them were missed.
-func (w *inotifyNativeWatcher) retryUnwatched(now time.Time) {
+func (w *inotifyNativeWatcher) retryUnwatched(ctx context.Context, now time.Time) {
 	if len(w.unwatched) == 0 || now.Before(w.nextRetry) {
 		return
 	}
@@ -475,15 +501,16 @@ func (w *inotifyNativeWatcher) retryUnwatched(now time.Time) {
 	for dir := range w.unwatched {
 		dirs = append(dirs, dir)
 	}
+	failures := w.failures
 	for _, dir := range dirs {
 		if _, err := os.Lstat(dir); err != nil {
 			delete(w.unwatched, dir)
 			continue
 		}
-		if w.watchTree(dir) {
+		if w.watchTree(ctx, dir) {
 			w.scan(dir, watcher.ActionCreate, true)
 		}
-		if w.failures > 0 {
+		if w.failures > failures || ctx.Err() != nil {
 			// still at the limit, no use trying the others now
 			break
 		}
@@ -494,7 +521,7 @@ func (w *inotifyNativeWatcher) retryUnwatched(now time.Time) {
 
 // rescanIfDue rescans the tree if events were lost, at most once per backoff interval: it watches every directory
 // that isn't watched, removes the watches of directories that are gone, and assimilates the whole tree.
-func (w *inotifyNativeWatcher) rescanIfDue(now time.Time) {
+func (w *inotifyNativeWatcher) rescanIfDue(ctx context.Context, now time.Time) {
 	if !w.rescanDue || now.Before(w.nextRescan) {
 		return
 	}
@@ -514,10 +541,15 @@ func (w *inotifyNativeWatcher) rescanIfDue(now time.Time) {
 	w.nextRescan = now.Add(w.rescanBackoff)
 	w.rescanBackoff = min(2*w.rescanBackoff, inotifyRescanMaxInterval)
 
-	root := w.paths[w.rootWD]
+	root := w.root
 	start := time.Now()
 	w.seen = map[int32]struct{}{}
-	w.watchTree(root)
+	w.watchTree(ctx, root)
+	if ctx.Err() != nil {
+		// stopped during the walk: what it hasn't seen isn't gone
+		w.seen = nil
+		return
+	}
 	for wd, p := range w.paths {
 		if _, ok := w.seen[wd]; !ok {
 			w.removeWatch(wd, p)
