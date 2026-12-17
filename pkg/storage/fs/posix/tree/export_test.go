@@ -44,6 +44,12 @@ func (t *Tree) SetWarmupAssimilatingForTest(f func(path string)) {
 // ErrSkipAlreadyKnownForTest is the error of an assimilation that skips a known item, for tests only.
 var ErrSkipAlreadyKnownForTest = _errSkipAlreadyKnown
 
+// SetRecountingLaterForTest sets a function that WarmupIDCache calls for each directory whose tree size it marks for
+// a recount, for tests only.
+func (t *Tree) SetRecountingLaterForTest(f func(dir string)) {
+	t.recountingLater = f
+}
+
 // SetWarmupWalkedForTest sets a function that WarmupIDCache calls after its walk, before it
 // writes the tree sizes it computed, for tests only.
 func (t *Tree) SetWarmupWalkedForTest(f func(root string)) {

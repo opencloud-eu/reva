@@ -1020,6 +1020,47 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 		}
 		return err
 	}
+	// incomplete holds the walked directories with an entry below them that the walk couldn't work on, e.g. for lack
+	// of permission: their count misses it. The walk doesn't store their count and leaves them dirty, but doesn't
+	// queue a recount: it would fail the same way again, and queue the next one, see
+	// https://github.com/opencloud-eu/reva/pull/1177#discussion_r4960292067
+	incomplete := make(map[string]bool)
+	// skipErr is the error of the first entry the walk skipped: it goes on without the entry, and returns the error at
+	// the end
+	var skipErr error
+	// dirGone lets the walk go on without the directory path, which was removed during the walk. Its count, and those of
+	// the directories above it, may miss what changed meanwhile: count them again later
+	dirGone := func(path string) {
+		delete(sizes, path)
+		delete(seen, path)
+		if path != root {
+			forEachSeen(filepath.Dir(path), func(dir string) { changed[dir] = true })
+		}
+	}
+	// skip lets the walk go on without the entry path, which it couldn't work on, see incomplete. The caller returns
+	// SkipDir for a directory
+	skip := func(path string, isDir bool, err error) {
+		if skipErr == nil {
+			// the caller of WarmupIDCache logs it
+			skipErr = err
+		} else {
+			t.log.Error().Err(err).Str("path", path).Msg("skipping an entry, the tree sizes above it stay as they are")
+		}
+		if isDir {
+			delete(sizes, path)
+			delete(seen, path)
+			if err := t.setDirty(path, true); err != nil {
+				t.log.Error().Err(err).Str("path", path).Msg("failed to mark directory as dirty")
+			}
+		}
+		// also the directories above it that someone else changed: counting them again would fail the same way
+		for dir := path; dir != root && dir != filepath.Dir(dir); {
+			dir = filepath.Dir(dir)
+			if _, ok := seen[dir]; ok {
+				incomplete[dir] = true
+			}
+		}
+	}
 	addToParents := func(path string, size int64) {
 		for dir := path; dir != root; {
 			dir = filepath.Clean(filepath.Dir(dir))
@@ -1031,15 +1072,21 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 	// https://github.com/opencloud-eu/reva/pull/1177#issuecomment-7739081895
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if d != nil && d.IsDir() {
-				// listing the directory failed, after the call for it: its count is incomplete, count it again later
-				delete(sizes, path)
-				delete(seen, path)
-				if err := t.setDirty(path, true); err != nil {
-					t.log.Error().Err(err).Str("path", path).Msg("failed to mark directory as dirty")
-				}
+			if d == nil || !d.IsDir() {
+				return err
 			}
-			return err
+			// listing the directory failed, after the call for it. Ending the walk here would leave the directories
+			// above it with a count that misses the rest of the walk, see
+			// https://github.com/opencloud-eu/reva/pull/1177#discussion_r4960292067
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				// removed, or replaced by a file, since the call for it
+				dirGone(path)
+			} else {
+				skip(path, true, err)
+			}
+			// with nil WalkDir would go on with the entries that the listing read before the error, and recreate the
+			// count of the directory
+			return filepath.SkipDir
 		}
 		// skipEntry skips an entry that changed since its directory was listed. SkipDir keeps WalkDir from listing a
 		// directory, and must not be returned for a file: WalkDir would skip the rest of its directory
@@ -1055,7 +1102,9 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 			// removed since its directory was listed
 			return skipEntry()
 		case err != nil:
-			return err
+			// e.g. its directory can be listed, but not searched
+			skip(path, d.IsDir(), err)
+			return skipEntry()
 		case info.IsDir() != d.IsDir():
 			// replaced by a file or a directory since its directory was listed: a later scan picks it up
 			return skipEntry()
@@ -1091,8 +1140,15 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 			// the dirty flag doesn't say so (any more)
 			if onlyDirty && path != root {
 				dirty, err := t.isDirty(path)
-				if err != nil {
-					return err
+				switch {
+				case errors.Is(err, fs.ErrNotExist):
+					dirGone(path)
+					return filepath.SkipDir
+				case err != nil:
+					// e.g. no read permission: the directories above it are dirty again after skip, so the next walk
+					// comes here again
+					skip(path, true, err)
+					return filepath.SkipDir
 				}
 				if !dirty {
 					// the stored tree size of a clean directory is still valid. Count it for the
@@ -1202,7 +1258,14 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 
 		if info.IsDir() {
 			// WalkDir lists the directory only after this call: a file created after the listing sets the flag again
-			return t.setDirty(path, false)
+			switch err := t.setDirty(path, false); {
+			case errors.Is(err, fs.ErrNotExist):
+				dirGone(path)
+				return filepath.SkipDir
+			case err != nil:
+				// e.g. no write permission: the walk can still list and count it, the flag just stays as it is
+				t.log.Warn().Err(err).Str("path", path).Msg("could not clear the dirty flag of a directory")
+			}
 		}
 		return nil
 	})
@@ -1210,9 +1273,25 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 	if t.warmupWalked != nil {
 		t.warmupWalked(root)
 	}
+	if err != nil {
+		if skipErr != nil {
+			// only err is returned
+			t.log.Error().Err(skipErr).Str("path", root).Msg("skipped an entry before the walk ended early")
+		}
+		// the walk ended early: the count of every directory it was still in misses the rest of the walk
+		for dir := range sizes {
+			incomplete[dir] = true
+		}
+	}
 
 	for dir, size := range sizes {
 		if t.Ignorer.IsRootPath(dir) {
+			continue
+		}
+		if incomplete[dir] {
+			if err := t.setDirty(dir, true); err != nil {
+				t.log.Error().Err(err).Str("path", dir).Msg("failed to mark directory as dirty")
+			}
 			continue
 		}
 		if changed[dir] {
@@ -1246,8 +1325,7 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 	if err != nil {
 		return err
 	}
-
-	return nil
+	return skipErr
 }
 
 // metadataIsStale reports whether the name or the parent id stored for an item differ from where the item is on
@@ -1390,6 +1468,9 @@ func (t *Tree) recountLater(dir string) {
 	if _, err := os.Lstat(dir); os.IsNotExist(err) {
 		// removed during the walk: there is nothing left to count
 		return
+	}
+	if t.recountingLater != nil {
+		t.recountingLater(dir)
 	}
 	t.log.Debug().Str("path", dir).Msg("the tree size changed during the walk, counting it again later")
 	if err := t.setDirty(dir, true); err != nil {

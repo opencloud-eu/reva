@@ -125,6 +125,8 @@ type Tree struct {
 	warmupWalked func(root string)
 	// called by WarmupIDCache before each of its own assimilations; for tests only
 	warmupAssimilating func(path string)
+	// called by recountLater for each directory it marks for a recount; for tests only
+	recountingLater func(dir string)
 
 	options *options.Options
 	Ignorer *ignore.Ignorer

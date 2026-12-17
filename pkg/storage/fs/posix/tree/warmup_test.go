@@ -489,6 +489,125 @@ var _ = Describe("WarmupIDCache", func() {
 		})
 	})
 
+	Describe("with a directory it can't work on", func() {
+		var (
+			dir, later string
+			recounted  []string
+		)
+
+		expectAssimilated := func(path string) {
+			id, err := xattr.Get(path, prefixes.IDAttr)
+			Expect(err).ToNot(HaveOccurred(), "the walk did not go on")
+			Expect(id).ToNot(BeEmpty())
+		}
+
+		BeforeEach(func() {
+			dir = filepath.Join(spaceRoot, "r")
+			Expect(os.MkdirAll(filepath.Join(dir, "a"), 0700)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(dir, "a", "x.txt"), []byte("1234567"), 0600)).To(Succeed()) // 7 bytes
+			Expect(os.WriteFile(filepath.Join(dir, "y.txt"), []byte("abc"), 0600)).To(Succeed())          // 3 bytes
+			Expect(env.Tree.WarmupIDCache(spaceRoot, true, false)).To(Succeed())
+			Expect(treesize(dir)).To(Equal(int64(10)))
+			// a new file, which the walk comes to after the directories a and b
+			later = filepath.Join(dir, "z.txt")
+			Expect(os.WriteFile(later, []byte("wxyz"), 0600)).To(Succeed()) // 4 bytes
+			recounted = nil
+			env.Tree.SetRecountingLaterForTest(func(d string) { recounted = append(recounted, d) })
+		})
+
+		// https://github.com/opencloud-eu/reva/pull/1177#discussion_r4960292067
+		// The directory is removed after the call for it began, before it is listed. Removing it between the end of the
+		// call and the listing would need a hook in WalkDir: that case ends in the same dirGone.
+		It("goes on when a directory is removed during the call for it, and counts the directories above it again", func() {
+			gone := filepath.Join(dir, "b")
+			Expect(os.Mkdir(gone, 0700)).To(Succeed())
+			env.Tree.SetWarmupAssimilatingForTest(func(path string) {
+				if path == gone {
+					Expect(os.Remove(gone)).To(Succeed())
+				}
+			})
+
+			Expect(env.Tree.WarmupIDCache(spaceRoot, true, false)).To(Succeed())
+
+			expectAssimilated(later)
+			Expect(recounted).To(ConsistOf(dir, spaceRoot))
+			// the assimilation of z.txt propagated its 4 bytes
+			Expect(treesize(dir)).To(Equal(int64(14)))
+		})
+
+		DescribeTable("goes on without a recount when it can't work on a directory",
+			func(mode os.FileMode) {
+				if os.Geteuid() == 0 {
+					Skip("root can read and write any directory")
+				}
+				locked := filepath.Join(dir, "a")
+				rootSize := treesize(spaceRoot)
+				// walk runs a walk with a locked, and gives it its mode back right after, also when the walk fails:
+				// env.Cleanup couldn't remove it otherwise
+				walk := func(onlyDirty bool) error {
+					Expect(os.Chmod(locked, mode)).To(Succeed())
+					defer func() { Expect(os.Chmod(locked, 0700)).To(Succeed()) }()
+					return env.Tree.WarmupIDCache(spaceRoot, true, onlyDirty)
+				}
+				expectKept := func() {
+					// counting them again would fail the same way, and queue the next recount
+					Expect(recounted).To(BeEmpty())
+					// the walk couldn't count the 7 bytes in a: it keeps the tree sizes, with the 4 bytes of z.txt that
+					// the assimilation propagated
+					Expect(treesize(dir)).To(Equal(int64(14)))
+					Expect(treesize(spaceRoot)).To(Equal(rootSize + 4))
+					Expect(xattr.Get(dir, "user.oc.dirty")).To(Equal([]byte("true")))
+					Expect(xattr.Get(spaceRoot, "user.oc.dirty")).To(Equal([]byte("true")))
+				}
+
+				err := walk(false)
+				expectAssimilated(later)
+				expectKept()
+				Expect(err).To(MatchError(os.ErrPermission))
+
+				By("walking the dirty directories again")
+				// a new file after a: the walk goes on past a
+				after := filepath.Join(dir, "zz.txt")
+				Expect(os.WriteFile(after, nil, 0600)).To(Succeed())
+				Expect(walk(true)).To(MatchError(os.ErrPermission))
+				expectAssimilated(after)
+				expectKept()
+
+				By("counting a once it can be read again")
+				Expect(env.Tree.WarmupIDCache(spaceRoot, true, true)).To(Succeed())
+				Expect(recounted).To(BeEmpty())
+				Expect(treesize(dir)).To(Equal(int64(14)))
+				Expect(treesize(spaceRoot)).To(Equal(rootSize + 4))
+				// stored by this walk: the walks never clear the flag of the space root
+				Expect(xattr.Get(dir, "user.oc.dirty")).To(Equal([]byte("false")))
+			},
+			Entry("without read permission, so that listing it fails", os.FileMode(0300)),
+			Entry("without any permission, so that marking and listing it fail", os.FileMode(0000)),
+			Entry("without search permission, so that it can be listed, but its entries can't be read", os.FileMode(0600)),
+		)
+
+		It("counts a directory that it can't mark", func() {
+			if os.Geteuid() == 0 {
+				Skip("root can write any directory")
+			}
+			locked := filepath.Join(dir, "a")
+			Expect(os.WriteFile(filepath.Join(locked, "x.txt"), []byte("123456789012"), 0600)).To(Succeed()) // 12 bytes
+			// read-only: the walk can't clear its dirty flag or store its tree size, but it can list it and count its
+			// entries for the directories above it
+			err := func() error {
+				Expect(os.Chmod(locked, 0500)).To(Succeed())
+				defer func() { Expect(os.Chmod(locked, 0700)).To(Succeed()) }()
+				return env.Tree.WarmupIDCache(spaceRoot, true, false)
+			}()
+
+			Expect(err).ToNot(HaveOccurred())
+			expectAssimilated(later)
+			Expect(recounted).To(BeEmpty())
+			Expect(treesize(dir)).To(Equal(int64(12 + 3 + 4)))
+			Expect(treesize(locked)).To(Equal(int64(7)))
+		})
+	})
+
 })
 
 var _ = Describe("WarmupIDCache with actions in the space path template", func() {
