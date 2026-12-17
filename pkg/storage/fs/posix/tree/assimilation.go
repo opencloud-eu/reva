@@ -27,6 +27,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -343,7 +344,7 @@ func (t *Tree) HandleFileDelete(path string, sendSSE bool) error {
 		return fmt.Errorf("internal path does not match path")
 	}
 	_, err = os.Stat(path)
-	if err == nil || !os.IsNotExist(err) {
+	if !isGone(err) {
 		t.log.Info().Str("path", path).Msg("file that was about to be cleared still exists/exists again. We'll leave it alone")
 		return nil
 	}
@@ -1158,6 +1159,93 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 	}
 
 	return nil
+}
+
+// HandleUnseenDeletes handles the items below root that the id cache knows of, but that are no longer on disk,
+// e.g. because they were deleted while no watcher was running, or the watcher lost the events: it forgets them and
+// publishes an ItemTrashed event for each of them, like for a delete seen by the watcher.
+//
+// Call it after a successful WarmupIDCache of the same root: the walk caches the new path of an item that was moved
+// on disk, which is how this tells a move from a delete. It's no replacement for the watcher, and only meant for
+// the cases where the watcher can't have seen the deletes, e.g. at startup: it lists every cached item below root.
+//
+// A path that is only gone for a while, e.g. an unmounted file system below a space, looks deleted too. An item that
+// is moved while this runs may be trashed: e.g. Tree.Move renames an item before it caches its new path.
+func (t *Tree) HandleUnseenDeletes(root string) error {
+	root = filepath.Clean(root)
+	var missing []string
+	for path, err := range t.lookup.IDCache.DescendantPaths(t.ctx, root) {
+		if err != nil {
+			return errors.Wrap(err, "could not list the cached items below "+root)
+		}
+		if _, err := os.Lstat(path); isGone(err) {
+			missing = append(missing, path)
+		}
+	}
+
+	// parents first: a trashed directory takes everything below it along. Children of a moved directory are left
+	// with stale paths of their own, so they are handled too.
+	slices.Sort(missing)
+	done := map[string]struct{}{}
+	for _, path := range missing {
+		if t.ctx.Err() != nil {
+			return t.ctx.Err()
+		}
+		if hasAncestorIn(done, path, root) {
+			continue
+		}
+		// space roots are left out, with everything below them: deleting a space is more than deleting its files
+		if t.Ignorer.IsIgnored(path) || t.handleUnseenDelete(path) {
+			done[path] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// isGone reports whether an error of a stat means that there's nothing at the path (any longer). ENOTDIR: a
+// directory above was replaced by a file.
+func isGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// hasAncestorIn reports whether a directory between root and path is in paths
+func hasAncestorIn(paths map[string]struct{}, path, root string) bool {
+	for dir := filepath.Dir(path); len(dir) > len(root); dir = filepath.Dir(dir) {
+		if _, ok := paths[dir]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// handleUnseenDelete handles a cached item that isn't on disk, and reports whether it was trashed. When the id cache
+// has the item at another path, it was moved on disk, and only the stale entry of its old path is left to remove.
+func (t *Tree) handleUnseenDelete(path string) bool {
+	// once more: it may have come back since the listing
+	if _, err := os.Lstat(path); !isGone(err) {
+		return false
+	}
+
+	spaceID, id, err := t.lookup.IDsForPath(t.ctx, path)
+	if err != nil {
+		if _, ok := err.(errtypes.NotFound); !ok {
+			t.log.Error().Err(err).Str("path", path).Msg("could not get ids for a path missing on disk")
+		}
+		return false
+	}
+
+	if current, err := t.lookup.GetCachedID(t.ctx, spaceID, id); err == nil && current != path {
+		if err := t.lookup.IDCache.DeletePath(t.ctx, path); err != nil {
+			t.log.Error().Err(err).Str("path", path).Str("current", current).Msg("could not delete the stale path of a moved item")
+		}
+		return false
+	}
+
+	t.log.Info().Str("path", path).Str("spaceID", spaceID).Str("nodeID", id).Msg("handling an item deleted while unwatched")
+	if err := t.HandleFileDelete(path, true); err != nil {
+		t.log.Error().Err(err).Str("path", path).Msg("could not handle an item deleted while unwatched")
+	}
+	return true
 }
 
 // metadataIsStale reports whether the name or the parent id stored for an item differ from where the item is on
