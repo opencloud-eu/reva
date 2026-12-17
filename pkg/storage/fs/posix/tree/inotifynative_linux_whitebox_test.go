@@ -6,18 +6,22 @@
 package tree
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
@@ -81,11 +85,91 @@ func (r *nativeRecorder) covered(path string) bool {
 func newTestInotifyNativeWatcher(rec *nativeRecorder) *inotifyNativeWatcher {
 	logger := zerolog.New(GinkgoWriter)
 	return &inotifyNativeWatcher{
-		options:    &options.Options{},
-		log:        &logger,
-		scanFunc:   rec.scan,
-		ignored:    func(string) bool { return false },
-		assimilate: rec.assimilate,
+		options:      &options.Options{},
+		log:          &logger,
+		scanFunc:     rec.scan,
+		ignored:      func(string) bool { return false },
+		assimilate:   rec.assimilate,
+		addWatchFunc: unix.InotifyAddWatch,
+	}
+}
+
+// limitedAddWatch is an addWatchFunc that fails with ENOSPC, as at the limit of watches, for every directory whose
+// name starts with "limited", and adds the others.
+func limitedAddWatch(fd int, path string, mask uint32) (int, error) {
+	if strings.HasPrefix(filepath.Base(path), "limited") {
+		return -1, unix.ENOSPC
+	}
+	return unix.InotifyAddWatch(fd, path, mask)
+}
+
+// inotifyNativeLimitChildEnv is set in the environment of the test binary that TestInotifyNativeWatchLimitChild runs
+// in, see the spec "with the real limit of watches".
+const inotifyNativeLimitChildEnv = "REVA_INOTIFY_NATIVE_LIMIT_CHILD"
+
+// TestInotifyNativeWatchLimitChild runs the watcher on a tree with more directories than the limit of watches allows.
+// It only runs in a user namespace with a limit of 5 watches, started by the spec "with the real limit of watches",
+// and skips otherwise.
+func TestInotifyNativeWatchLimitChild(t *testing.T) {
+	if os.Getenv(inotifyNativeLimitChildEnv) == "" {
+		t.Skip("only runs in a user namespace with a low limit of watches, see the spec \"with the real limit of watches\"")
+	}
+	root := t.TempDir()
+	for i := range 10 {
+		if err := os.Mkdir(filepath.Join(root, fmt.Sprintf("dir%d", i)), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := &nativeRecorder{}
+	logger := zerolog.New(os.Stderr)
+	w := &inotifyNativeWatcher{
+		options:      &options.Options{},
+		log:          &logger,
+		scanFunc:     rec.scan,
+		ignored:      func(string) bool { return false },
+		assimilate:   rec.assimilate,
+		addWatchFunc: unix.InotifyAddWatch,
+	}
+	before := testutil.ToFloat64(inotifyWatchFailures)
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Watch(ctx, root, sync.OnceFunc(func() { close(ready) }))
+	}()
+	select {
+	case <-ready:
+	case <-done:
+		t.Fatal("the watcher stopped before it was watching")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the watcher did not start watching")
+	}
+
+	// the root is watched
+	f := filepath.Join(root, "file")
+	if err := os.WriteFile(f, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !rec.has(f, watcher.ActionUpdate)() {
+		if time.Now().After(deadline) {
+			t.Fatal("a file in the root was not reported")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	// 1 watch for the root and 4 directories, the other 6 directories are left for a retry
+	if got := len(w.paths); got != 5 {
+		t.Errorf("expected 5 watches, got %d", got)
+	}
+	if got := len(w.unwatched); got != 6 {
+		t.Errorf("expected 6 directories to retry, got %d", got)
+	}
+	if got := testutil.ToFloat64(inotifyWatchFailures) - before; got != 6 {
+		t.Errorf("expected 6 counted failures, got %v", got)
 	}
 }
 
@@ -244,6 +328,136 @@ var _ = Describe("inotify-native watcher", func() {
 		start()
 		Expect(os.RemoveAll(root)).To(Succeed())
 		Eventually(done).WithTimeout(5 * time.Second).Should(BeClosed())
+	})
+
+	Describe("the limit of watches", func() {
+		var (
+			w      *inotifyNativeWatcher
+			logged *bytes.Buffer
+		)
+
+		// direct calls of the watcher's methods, without Watch: like Watch, they run in one goroutine
+		BeforeEach(func() {
+			fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+			Expect(err).ToNot(HaveOccurred())
+			DeferCleanup(func() { _ = unix.Close(fd) })
+			w = newTestInotifyNativeWatcher(rec)
+			logged = &bytes.Buffer{}
+			logger := zerolog.New(logged)
+			w.log = &logger
+			w.addWatchFunc = limitedAddWatch
+			w.init(fd)
+		})
+
+		It("counts, remembers and logs the directories it can't watch, and goes on with the others", func() {
+			Expect(os.MkdirAll(filepath.Join(root, "limited", "sub"), 0700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(root, "other", "sub"), 0700)).To(Succeed())
+			before := testutil.ToFloat64(inotifyWatchFailures)
+
+			Expect(w.watchTree(root)).To(BeTrue())
+			Expect(w.wds).To(HaveKey(filepath.Join(root, "other", "sub")))
+			Expect(w.wds).ToNot(HaveKey(filepath.Join(root, "limited")))
+			Expect(w.unwatched).To(Equal(map[string]struct{}{filepath.Join(root, "limited"): {}}))
+			Expect(testutil.ToFloat64(inotifyWatchFailures) - before).To(Equal(1.0))
+
+			w.reportFailures("could not watch directories")
+			Expect(logged.String()).To(ContainSubstring(filepath.Join(root, "limited")))
+			Expect(logged.String()).To(ContainSubstring("max_user_watches"))
+			Expect(w.failures).To(BeZero())
+		})
+
+		It("watches and scans a directory once the limit allows it, at the retry interval", func() {
+			limited := filepath.Join(root, "limited")
+			Expect(os.MkdirAll(filepath.Join(limited, "sub"), 0700)).To(Succeed())
+			Expect(w.watchTree(root)).To(BeTrue())
+			Expect(w.unwatched).To(HaveKey(limited))
+
+			now := time.Now()
+			By("still at the limit")
+			w.retryUnwatched(now)
+			Expect(w.unwatched).To(HaveKey(limited))
+
+			By("below the limit again, before the retry interval has passed")
+			w.addWatchFunc = unix.InotifyAddWatch
+			w.retryUnwatched(now.Add(inotifyRetryInterval / 2))
+			Expect(w.unwatched).To(HaveKey(limited))
+
+			By("once it has passed")
+			w.retryUnwatched(now.Add(inotifyRetryInterval))
+			Expect(w.unwatched).To(BeEmpty())
+			Expect(w.wds).To(HaveKey(filepath.Join(limited, "sub")))
+			// changes in it were missed meanwhile
+			Eventually(rec.has(limited, watcher.ActionCreate)).Should(BeTrue())
+		})
+
+		It("stops a retry at the first directory that still can't be watched", func() {
+			for _, name := range []string{"limited1", "limited2", "limited3"} {
+				Expect(os.Mkdir(filepath.Join(root, name), 0700)).To(Succeed())
+			}
+			Expect(w.watchTree(root)).To(BeTrue())
+			Expect(w.unwatched).To(HaveLen(3))
+			w.reportFailures("could not watch directories")
+
+			before := testutil.ToFloat64(inotifyWatchFailures)
+			w.retryUnwatched(time.Now())
+			Expect(testutil.ToFloat64(inotifyWatchFailures) - before).To(Equal(1.0))
+			Expect(w.unwatched).To(HaveLen(3))
+			Expect(w.failures).To(BeZero())
+		})
+
+		It("forgets a directory that is gone before the retry", func() {
+			limited := filepath.Join(root, "limited")
+			Expect(os.Mkdir(limited, 0700)).To(Succeed())
+			Expect(w.watchTree(root)).To(BeTrue())
+			Expect(os.Remove(limited)).To(Succeed())
+
+			w.retryUnwatched(time.Now())
+			Expect(w.unwatched).To(BeEmpty())
+			Consistently(rec.all).WithTimeout(200 * time.Millisecond).Should(BeEmpty())
+		})
+
+		It("passes on a new directory it can't watch while it runs", func() {
+			w := newTestInotifyNativeWatcher(rec)
+			w.addWatchFunc = limitedAddWatch
+			ctx, cancel := context.WithCancel(context.Background())
+			ready := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				w.Watch(ctx, root, sync.OnceFunc(func() { close(ready) }))
+			}()
+			DeferCleanup(func() {
+				cancel()
+				Eventually(done).WithTimeout(5 * time.Second).Should(BeClosed())
+			})
+			Eventually(ready).WithTimeout(5 * time.Second).Should(BeClosed())
+
+			before := testutil.ToFloat64(inotifyWatchFailures)
+			limited := filepath.Join(root, "limited")
+			Expect(os.Mkdir(limited, 0700)).To(Succeed())
+			// Tree.Scan reads it, even though changes in it are not picked up until the retry
+			Eventually(rec.has(limited, watcher.ActionCreate)).Should(BeTrue())
+			Eventually(func() float64 { return testutil.ToFloat64(inotifyWatchFailures) - before }).Should(Equal(1.0))
+		})
+
+		// A user namespace can lower the limit for the processes in it, without root, see
+		// https://github.com/opencloud-eu/reva/issues/1208. The watcher runs in this process, so the spec runs the
+		// test binary again in a user namespace. Docker's default seccomp profile doesn't allow user namespaces, so
+		// this skips in the CI, where the specs with limitedAddWatch above cover the same code.
+		It("with the real limit of watches, watches what it can and leaves the rest for a retry", func() {
+			if out, err := exec.Command("unshare", "--user", "--map-root-user", "sh", "-c", "echo 5 > /proc/sys/user/max_inotify_watches").CombinedOutput(); err != nil {
+				Skip("cannot lower the limit of inotify watches in a user namespace: " + err.Error() + ": " + string(out))
+			}
+			test, err := os.Executable()
+			Expect(err).ToNot(HaveOccurred())
+			cmd := exec.Command("unshare", "--user", "--map-root-user", "sh", "-c",
+				`echo 5 > /proc/sys/user/max_inotify_watches && exec "$0" "$@"`,
+				test, "-test.run", "^TestInotifyNativeWatchLimitChild$", "-test.v")
+			cmd.Env = append(os.Environ(), inotifyNativeLimitChildEnv+"=1")
+			out, err := cmd.CombinedOutput()
+			Expect(err).ToNot(HaveOccurred(), string(out))
+			Expect(string(out)).To(ContainSubstring("--- PASS: TestInotifyNativeWatchLimitChild"))
+		})
 	})
 
 	Describe("a rescan", func() {

@@ -63,6 +63,8 @@ type inotifyNativeWatcher struct {
 	scanFunc   func(path string, action watcher.EventAction, isDir bool) error
 	ignored    func(path string) bool
 	assimilate func(root string) error
+	// addWatchFunc is unix.InotifyAddWatch; specs replace it to reach the limit of watches
+	addWatchFunc func(fd int, path string, mask uint32) (int, error)
 
 	fd     int
 	rootWD int32
@@ -113,6 +115,7 @@ func newInotifyNativeWatcher(tree *Tree, o *options.Options, log *zerolog.Logger
 		assimilate: func(root string) error {
 			return tree.WarmupIDCache(root, true, false)
 		},
+		addWatchFunc: unix.InotifyAddWatch,
 	}, nil
 }
 
@@ -357,7 +360,7 @@ func (w *inotifyNativeWatcher) watchNewTree(dir string) {
 // addWatch watches dir. It returns false if dir can't be watched, e.g. because it is gone already, or because the
 // limit of inotify watches is reached: then it remembers dir for a retry.
 func (w *inotifyNativeWatcher) addWatch(dir string) bool {
-	wd, err := unix.InotifyAddWatch(w.fd, dir, inotifyNativeMask)
+	wd, err := w.addWatchFunc(w.fd, dir, inotifyNativeMask)
 	switch {
 	case err == nil:
 		// the same directory has the same watch descriptor, also after a move the watcher didn't see
