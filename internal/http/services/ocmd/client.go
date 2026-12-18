@@ -128,13 +128,13 @@ func (c *OCMClient) Discover(ctx context.Context, endpoint string) (*wellknown.O
 	remoteurl, _ := url.JoinPath(endpoint, "/.well-known/ocm")
 	body, err := c.discover(ctx, remoteurl)
 	if err != nil || len(body) == 0 {
-		log.Debug().Err(err).Str("sender", remoteurl).Str("response", string(body)).
+		log.Debug().Err(err).Str("sender", remoteurl).Int("size", len(body)).
 			Msg("invalid or empty response, falling back to legacy discovery")
 		remoteurl, _ := url.JoinPath(endpoint, "/ocm-provider") // legacy discovery endpoint
 
 		body, err = c.discover(ctx, remoteurl)
 		if err != nil || len(body) == 0 {
-			log.Warn().Err(err).Str("sender", remoteurl).Str("response", string(body)).
+			log.Warn().Err(err).Str("sender", remoteurl).Int("size", len(body)).
 				Msg("invalid or empty response")
 			return nil, errtypes.InternalError("Invalid response on OCM discovery")
 		}
@@ -143,12 +143,13 @@ func (c *OCMClient) Discover(ctx context.Context, endpoint string) (*wellknown.O
 	var disco wellknown.OcmDiscoveryData
 	err = json.Unmarshal(body, &disco)
 	if err != nil {
-		log.Warn().Err(err).Str("sender", remoteurl).Str("response", string(body)).
+		log.Warn().Err(err).Str("sender", remoteurl).Int("size", len(body)).
 			Msg("malformed response")
 		return nil, errtypes.InternalError("Invalid payload on OCM discovery")
 	}
 
-	log.Debug().Str("sender", remoteurl).Any("response", disco).Msg("discovery response")
+	log.Debug().Str("sender", remoteurl).Bool("enabled", disco.Enabled).Str("apiVersion", disco.APIVersion).
+		Int("resourceTypes", len(disco.ResourceTypes)).Msg("discovery response")
 	return &disco, nil
 }
 
@@ -201,7 +202,7 @@ func (c *OCMClient) GetDirectoryService(ctx context.Context, directoryURL string
 
 	var dirService DirectoryService
 	if err := json.Unmarshal(body, &dirService); err != nil {
-		log.Warn().Err(err).Str("url", directoryURL).Str("response", string(body)).Msg("malformed directory service response")
+		log.Warn().Err(err).Str("url", directoryURL).Int("size", len(body)).Msg("malformed directory service response")
 		return nil, errors.Wrap(err, "invalid directory service payload")
 	}
 

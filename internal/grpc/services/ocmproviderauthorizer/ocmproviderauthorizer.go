@@ -23,6 +23,7 @@ import (
 
 	ocmprovider "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
 	"github.com/go-viper/mapstructure/v2"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/provider"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/provider/authorizer/registry"
@@ -108,8 +109,10 @@ func (s *service) UnprotectedEndpoints() []string {
 func (s *service) GetInfoByDomain(ctx context.Context, req *ocmprovider.GetInfoByDomainRequest) (*ocmprovider.GetInfoByDomainResponse, error) {
 	domainInfo, err := s.pa.GetInfoByDomain(ctx, req.Domain)
 	if err != nil {
+		// the cause can name backend hosts and files: log it, don't send it to the caller
+		appctx.GetLogger(ctx).Error().Err(err).Str("domain", req.Domain).Msg("error getting provider info")
 		return &ocmprovider.GetInfoByDomainResponse{
-			Status: status.NewInternal(ctx, "error getting provider info: "+err.Error()),
+			Status: status.NewInternal(ctx, "error getting provider info"),
 		}, nil
 	}
 
