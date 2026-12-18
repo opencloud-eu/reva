@@ -53,11 +53,12 @@ type cleanupFunc func(bool) error
 
 // Revad represents a running revad process
 type Revad struct {
-	TmpRoot     string      // Temporary directory on disk. Will be cleaned up by the Cleanup func.
-	StorageRoot string      // Temporary directory used for the revad storage on disk. Will be cleaned up by the Cleanup func.
-	GrpcAddress string      // Address of the grpc service
-	ID          string      // ID of the grpc service
-	Cleanup     cleanupFunc // Function to kill the process and cleanup the temp. root. If the given parameter is true the files will be kept to make debugging failures easier.
+	TmpRoot      string      // Temporary directory on disk. Will be cleaned up by the Cleanup func.
+	StorageRoot  string      // Temporary directory used for the revad storage on disk. Will be cleaned up by the Cleanup func.
+	GrpcAddress  string      // Address of the grpc service
+	ExtraAddress string      // First additional address available to the configuration.
+	ID           string      // ID of the grpc service
+	Cleanup      cleanupFunc // Function to kill the process and cleanup the temp. root. If the given parameter is true the files will be kept to make debugging failures easier.
 }
 
 type res struct{}
@@ -83,6 +84,7 @@ type RevadConfig struct {
 	Config    string
 	Files     map[string]string
 	Resources map[string]Resource
+	Variables map[string]string
 }
 
 // startRevads takes a list of revad configuration files plus a map of
@@ -213,8 +215,13 @@ func startRevads(configs []RevadConfig, variables map[string]string) (map[string
 		for v, value := range variables {
 			cfg = strings.ReplaceAll(cfg, "{{"+v+"}}", value)
 		}
+		for name, value := range c.Variables {
+			cfg = strings.ReplaceAll(cfg, "{{"+name+"}}", value)
+		}
 		for name, address := range addresses {
 			cfg = strings.ReplaceAll(cfg, "{{"+name+"_address}}", address)
+			_, addressPort, _ := net.SplitHostPort(address)
+			cfg = strings.ReplaceAll(cfg, "{{"+name+"_port}}", addressPort)
 		}
 		for name, id := range ids {
 			cfg = strings.ReplaceAll(cfg, "{{"+name+"_id}}", id)
@@ -252,10 +259,11 @@ func startRevads(configs []RevadConfig, variables map[string]string) (map[string
 		time.Sleep(2 * time.Second)
 
 		revad := &Revad{
-			TmpRoot:     tmpRoot,
-			StorageRoot: path.Join(tmpRoot, "storage"),
-			GrpcAddress: ownAddress,
-			ID:          ownID,
+			TmpRoot:      tmpRoot,
+			StorageRoot:  path.Join(tmpRoot, "storage"),
+			GrpcAddress:  ownAddress,
+			ExtraAddress: addresses[c.Name+"+1"],
+			ID:           ownID,
 			Cleanup: func(keepLogs bool) error {
 				err := stopRevad(cmd)
 				if err != nil {

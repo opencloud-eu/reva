@@ -1,0 +1,44 @@
+{
+   "enabled": true,
+   "apiVersion": "1.4.0",
+   "endPoint": "https://peer.example/ocm",
+   "provider": "reva",
+   "resourceTypes": [
+      {
+         "name": "file",
+         "shareTypes": [
+            "user"
+         ],
+         "protocols": {
+            "webdav": "/remote.php/dav/ocm",
+            "webdav-receive": {
+               "uri": "absolute"
+            }
+         }
+      },
+      {
+         "name": "folder",
+         "shareTypes": [
+            "user"
+         ],
+         "protocols": {
+            "webdav": "/remote.php/dav/ocm",
+            "webdav-receive": {
+               "uri": "absolute"
+            }
+         }
+      }
+   ],
+   "capabilities": [
+      "invites",
+      "protocol-object",
+      "invite-wayf",
+      "notifications",
+      "http-sig"
+   ],
+   "criteria": [
+      "must-invite"
+   ],
+   "inviteAcceptDialog": "https://peer.example/open-cloud-mesh/accept-invite",
+   "jwksUri": "https://peer.example/.well-known/jwks.json"
+}
