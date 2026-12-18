@@ -30,7 +30,7 @@ func TestGetOCMShareTellsMissingFromUnreadable(t *testing.T) {
 
 	token, err := s.GetOCMShareByToken(ctx, &ocm.GetOCMShareByTokenRequest{Token: "missing"})
 	require.NoError(t, err)
-	require.Equal(t, rpc.Code_CODE_INTERNAL, token.GetStatus().GetCode(), "the token lookup keeps its status")
+	require.Equal(t, rpc.Code_CODE_NOT_FOUND, token.GetStatus().GetCode(), "an unknown token means the share is missing")
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
