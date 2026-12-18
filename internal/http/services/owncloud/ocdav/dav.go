@@ -207,39 +207,43 @@ func (h *DavHandler) Handler(s *svc) http.Handler {
 			// ocm share id.
 			var ocmshare, sharedSecret string
 			// With OCM 1.0, the share id is the shared secret too, so it
-			// must not be logged.
-			ocmlog := log.With().Logger()
+			// must not be logged. Neither the secret nor any header, path
+			// or raw gRPC status reaches the log: only the mode, the share
+			// id of a bearer request, the caller's address and result codes.
+			ocmlog := log.With().Str("remote", r.RemoteAddr).Logger()
 			username, _, ok := r.BasicAuth()
 			if ok {
 				// OCM 1.0
 				ocmshare = username
 				sharedSecret = username
 				r.URL.Path = filepath.Join("/", ocmshare, r.URL.Path)
+				ocmlog = ocmlog.With().Str("mode", "legacy").Logger()
 			} else {
 				ocmshare, _ = router.ShiftPath(r.URL.Path)
 				sharedSecret = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-				ocmlog = log.With().Str("ocmshare", ocmshare).Logger()
+				ocmlog = ocmlog.With().Str("mode", "bearer").Str("ocmshare", ocmshare).Logger()
 			}
 
 			authRes, err := handleOCMAuth(ctx, c, ocmshare, sharedSecret)
 			switch {
 			case err != nil:
-				log.Error().Err(err).Msg("error during ocm authentication")
+				// the transport error can quote the request, and with it the secret
+				ocmlog.Error().Str("error", maskOCMCredential(err.Error(), sharedSecret)).Msg("error during ocm authentication")
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			case authRes.Status.Code == rpc.Code_CODE_PERMISSION_DENIED:
-				ocmlog.Debug().Msg("permission denied")
+				ocmlog.Debug().Str("code", authRes.Status.Code.String()).Msg("permission denied")
 				fallthrough
 			case authRes.Status.Code == rpc.Code_CODE_UNAUTHENTICATED:
-				ocmlog.Debug().Msg("unauthorized")
+				ocmlog.Debug().Str("code", authRes.Status.Code.String()).Msg("unauthorized")
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			case authRes.Status.Code == rpc.Code_CODE_NOT_FOUND:
-				ocmlog.Debug().Msg("not found")
+				ocmlog.Debug().Str("code", authRes.Status.Code.String()).Msg("not found")
 				w.WriteHeader(http.StatusNotFound)
 				return
 			case authRes.Status.Code != rpc.Code_CODE_OK:
-				ocmlog.Error().Interface("status", authRes.Status).Msg("grpc auth request failed")
+				ocmlog.Error().Str("code", authRes.Status.Code.String()).Msg("grpc auth request failed")
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
@@ -461,6 +465,16 @@ func handleSignatureAuth(ctx context.Context, selector pool.Selectable[gatewayv1
 	}
 
 	return c.Authenticate(ctx, &authenticateRequest)
+}
+
+const maskedOCMCredential = "***"
+
+// maskOCMCredential hides the shared secret in text that may quote the request.
+func maskOCMCredential(text, secret string) string {
+	if secret == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, secret, maskedOCMCredential)
 }
 
 func handleOCMAuth(ctx context.Context, c gatewayv1beta1.GatewayAPIClient, ocmshare, sharedSecret string) (*gatewayv1beta1.AuthenticateResponse, error) {
