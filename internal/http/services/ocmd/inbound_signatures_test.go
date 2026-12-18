@@ -242,7 +242,7 @@ func TestInboundSignaturePolicy(t *testing.T) {
 				unauthenticated, discoveryFailure = http.StatusForbidden, http.StatusForbidden
 			}
 			for _, tc := range []struct {
-				name, mode, headers                   string
+				name, mode, headers, reason           string
 				off, advertises, denied, gatewayError bool
 				badAuthority, oversized, shortBody    bool
 				discoveryFails, keysFail, blockSocket bool
@@ -252,41 +252,41 @@ func TestInboundSignaturePolicy(t *testing.T) {
 			}{
 				{name: "disabled ignores broken signature header", off: true, headers: "missing signature", want: 200, authorization: 1},
 				{name: "permissive unsigned", want: 200, authorization: 1, discovery: 1},
-				{name: "permissive unsigned signer", advertises: true, want: unauthenticated, authorization: 1, discovery: 1},
-				{name: "strict unsigned", mode: "strict", advertises: true, want: unauthenticated},
-				{name: "strict unsigned non-signer", mode: "strict", want: unauthenticated},
+				{name: "permissive unsigned signer", reason: "signature missing", advertises: true, want: unauthenticated, authorization: 1, discovery: 1},
+				{name: "strict unsigned", reason: "signature missing", mode: "strict", advertises: true, want: unauthenticated},
+				{name: "strict unsigned non-signer", reason: "signature missing", mode: "strict", want: unauthenticated},
 				{name: "strict signed", mode: "strict", headers: "signed", advertises: true, want: 200, authorization: 1, discovery: 1, keys: 1},
 				{name: "permissive signed non-signer", headers: "signed", want: 200, authorization: 1, discovery: 1, keys: 1},
 				{name: "valid unrelated tag", headers: "unrelated", want: 200, authorization: 1, discovery: 1},
-				{name: "valid unrelated tag strict", mode: "strict", headers: "unrelated", want: unauthenticated},
+				{name: "valid unrelated tag strict", reason: "signature missing", mode: "strict", headers: "unrelated", want: unauthenticated},
 				{name: "unrelated with valid OCM signature", headers: "mixed", want: 200, authorization: 1, discovery: 1, keys: 1},
-				{name: "missing signature header", headers: "missing signature", want: unauthenticated},
-				{name: "missing input header", headers: "missing input", want: unauthenticated},
-				{name: "multiple OCM labels", headers: "multiple", want: unauthenticated},
-				{name: "duplicate label cannot hide OCM tag", headers: "duplicate label", want: unauthenticated},
-				{name: "duplicate tag parameter", headers: "duplicate tag", want: unauthenticated},
-				{name: "unpaired signature label", headers: "unpaired", want: unauthenticated},
-				{name: "non-binary unrelated signature", headers: "non-binary", want: unauthenticated},
-				{name: "non-string signature tag", headers: "invalid tag", want: unauthenticated},
-				{name: "unrelated non-string covered identifier", headers: "invalid component", want: unauthenticated},
-				{name: "unrelated duplicate covered parameter", headers: "duplicate component parameter", want: unauthenticated},
-				{name: "tampered body", headers: "signed", tamperBody: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
-				{name: "wrong provider key", headers: "wrong key", advertises: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
-				{name: "wrong public origin", headers: "signed", badTarget: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
-				{name: "wrong original path", headers: "signed", badPath: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
-				{name: "wrong original query", headers: "signed", badQuery: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
-				{name: "stale signed request", headers: "stale", want: unauthenticated},
-				{name: "future signed request", headers: "future", want: unauthenticated},
-				{name: "expired signed request with fresh creation", headers: "expired", want: unauthenticated},
+				{name: "missing signature header", reason: "signature malformed or not current", headers: "missing signature", want: unauthenticated},
+				{name: "missing input header", reason: "signature malformed or not current", headers: "missing input", want: unauthenticated},
+				{name: "multiple OCM labels", reason: "signature malformed or not current", headers: "multiple", want: unauthenticated},
+				{name: "duplicate label cannot hide OCM tag", reason: "signature malformed or not current", headers: "duplicate label", want: unauthenticated},
+				{name: "duplicate tag parameter", reason: "signature malformed or not current", headers: "duplicate tag", want: unauthenticated},
+				{name: "unpaired signature label", reason: "signature malformed or not current", headers: "unpaired", want: unauthenticated},
+				{name: "non-binary unrelated signature", reason: "signature malformed or not current", headers: "non-binary", want: unauthenticated},
+				{name: "non-string signature tag", reason: "signature malformed or not current", headers: "invalid tag", want: unauthenticated},
+				{name: "unrelated non-string covered identifier", reason: "signature malformed or not current", headers: "invalid component", want: unauthenticated},
+				{name: "unrelated duplicate covered parameter", reason: "signature malformed or not current", headers: "duplicate component parameter", want: unauthenticated},
+				{name: "tampered body", reason: "signature does not verify", headers: "signed", tamperBody: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
+				{name: "wrong provider key", reason: "signature does not verify", headers: "wrong key", advertises: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
+				{name: "wrong public origin", reason: "signature does not verify", headers: "signed", badTarget: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
+				{name: "wrong original path", reason: "signature does not verify", headers: "signed", badPath: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
+				{name: "wrong original query", reason: "signature does not verify", headers: "signed", badQuery: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
+				{name: "stale signed request", reason: "signature malformed or not current", headers: "stale", want: unauthenticated},
+				{name: "future signed request", reason: "signature malformed or not current", headers: "future", want: unauthenticated},
+				{name: "expired signed request with fresh creation", reason: "signature malformed or not current", headers: "expired", want: unauthenticated},
 				{name: "malformed JSON", malformed: true, want: 400},
 				{name: "invalid sender port", badAuthority: true, want: 400},
 				{name: "oversized exact body", oversized: true, want: 413},
 				{name: "short body", shortBody: true, want: 400},
 				{name: "provider denied before discovery", headers: "signed", denied: true, want: unauthenticated, authorization: 1},
 				{name: "gateway failure before discovery", headers: "signed", gatewayError: true, want: 500, authorization: 1},
-				{name: "permissive unsigned discovery failure", discoveryFails: true, want: discoveryFailure, authorization: 1, discovery: 1},
-				{name: "signed keys unavailable", headers: "signed", keysFail: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
-				{name: "wrong authorized socket port", headers: "signed", blockSocket: true, want: discoveryFailure, authorization: 1},
+				{name: "permissive unsigned discovery failure", reason: "sender discovery failed", discoveryFails: true, want: discoveryFailure, authorization: 1, discovery: 1},
+				{name: "signed keys unavailable", reason: "sender keys unavailable", headers: "signed", keysFail: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},
+				{name: "wrong authorized socket port", reason: "sender discovery failed", headers: "signed", blockSocket: true, want: discoveryFailure, authorization: 1},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					g := &inboundGateway{denied: tc.denied, fail: tc.gatewayError}
@@ -371,6 +371,11 @@ func TestInboundSignaturePolicy(t *testing.T) {
 					require.False(t, strings.Contains(logs.String(), "redact-"), "handler logged a request secret or remote error")
 					require.NotContains(t, w.Body.String(), "redact-")
 					require.Equal(t, tc.want, w.Code, w.Body.String())
+					if tc.reason == "" {
+						require.NotContains(t, logs.String(), "OCM signature refused")
+					} else {
+						requireRefusalLine(t, logs.String(), route, tc.reason)
+					}
 					if tc.discoveryFails {
 						require.Contains(t, logs.String(), `"level":"warn"`)
 						require.Contains(t, logs.String(), `"peer":"`+authority+`"`)

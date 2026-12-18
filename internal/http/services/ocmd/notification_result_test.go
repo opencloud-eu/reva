@@ -14,6 +14,7 @@ import (
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	ocmcore "github.com/cs3org/go-cs3apis/cs3/ocm/core/v1beta1"
+	invitepb "github.com/cs3org/go-cs3apis/cs3/ocm/invite/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
@@ -59,6 +60,18 @@ func (g *notificationResultGateway) DeleteOCMCoreShare(
 	return &ocmcore.DeleteOCMCoreShareResponse{Status: g.result}, g.err
 }
 
+func (g *notificationResultGateway) DeleteAcceptedUser(
+	context.Context,
+	*invitepb.DeleteAcceptedUserRequest,
+	...grpc.CallOption,
+) (*invitepb.DeleteAcceptedUserResponse, error) {
+	g.calls = append(g.calls, "contact")
+	if g.noResponse {
+		return nil, g.err
+	}
+	return &invitepb.DeleteAcceptedUserResponse{Status: g.result}, g.err
+}
+
 // Supply the sender's public keys in memory and exercise dispatch after verification.
 func verifiedNotificationRequest(t *testing.T, body string) (*http.Request, verifiedNotification) {
 	t.Helper()
@@ -73,7 +86,7 @@ func verifiedNotificationRequest(t *testing.T, body string) (*http.Request, veri
 	require.NoError(t, key.Sign(r, data))
 	r.RequestURI = "/ocm/notifications"
 	require.NoError(t, httpsig.Verify(r, data, notificationEndpoint, key.JWKS))
-	return r, verifiedNotification{claims: claims, known: known}
+	return r, verifiedNotification{envelope: envelope, body: data, claims: claims, known: known}
 }
 
 func testSignedResults(t *testing.T, h *notifHandler, body, operation string) {
@@ -148,6 +161,15 @@ func TestSignedGrantNotificationResult(t *testing.T) {
 			"resourceType":"file","notification":{"file":{"providerId":"remote-id","permissions":["read"]}}}`
 		testSignedResults(t, h, body, "update")
 	})
+}
+
+func TestSignedContactNotificationResult(t *testing.T) {
+	const body = `{"notificationType":"CONTACT_REMOVED","senderDomain":"sender.example","shareType":"user",
+		"notification":{"user":{"userId":"a@sender.example","targetUserId":"b@receiver.example"}}}`
+	attester, err := ocmnotification.NewContactAttester("test-only-notification-secret")
+	require.NoError(t, err)
+	h := &notifHandler{contactAttester: attester, signatures: &inboundSignatures{endpoint: notificationEndpoint}}
+	testSignedResults(t, h, body, "contact")
 }
 
 func TestInvalidNotificationSignature(t *testing.T) {

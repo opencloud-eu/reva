@@ -141,6 +141,7 @@ func (h *sharesHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 	}
 	signature, err := h.signatures.inspect(r)
 	if err != nil {
+		logSignatureRefusal(ctx, "shares", true, err)
 		reqres.WriteError(w, r, reqres.APIErrorUnauthenticated, "invalid HTTP signature", nil)
 		return
 	}
@@ -176,6 +177,9 @@ func (h *sharesHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, err = h.signatures.verify(ctx, signature, body, sender.Idp, gatewayClient)
+	if err != nil {
+		logSignatureRefusal(ctx, "shares", false, err)
+	}
 	if errors.Is(err, errSenderDiscovery) {
 		reqres.WriteError(w, r, reqres.APIErrorInvalidParameter, errSenderDiscovery.Error(), nil)
 		return

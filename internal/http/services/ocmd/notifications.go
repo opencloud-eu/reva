@@ -51,9 +51,10 @@ const (
 )
 
 type notifHandler struct {
-	gatewayClient func() (gateway.GatewayAPIClient, error)
-	attester      *ocmnotification.Attester
-	signatures    *inboundSignatures
+	gatewayClient   func() (gateway.GatewayAPIClient, error)
+	attester        *ocmnotification.Attester
+	contactAttester *ocmnotification.ContactAttester
+	signatures      *inboundSignatures
 }
 
 func (h *notifHandler) init(c *config) error {
@@ -66,7 +67,12 @@ func (h *notifHandler) init(c *config) error {
 	if err != nil || h.signatures == nil {
 		return err
 	}
-	h.attester, err = ocmnotification.NewAttester(sharedconf.GetJWTSecret(""))
+	secret := sharedconf.GetJWTSecret("")
+	h.attester, err = ocmnotification.NewAttester(secret)
+	if err != nil {
+		return err
+	}
+	h.contactAttester, err = ocmnotification.NewContactAttester(secret)
 	return err
 }
 
@@ -246,6 +252,11 @@ func (h *notifHandler) standardNotification(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if len(r.Header.Values("Signature")) == 0 || len(r.Header.Values("Signature-Input")) == 0 {
+		refusal := httpsig.ErrUnsigned
+		if len(r.Header.Values("Signature"))+len(r.Header.Values("Signature-Input")) > 0 {
+			refusal = errors.New("incomplete signature headers")
+		}
+		logSignatureRefusal(r.Context(), "notifications", true, refusal)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
@@ -255,6 +266,7 @@ func (h *notifHandler) standardNotification(w http.ResponseWriter, r *http.Reque
 	}
 	signature, err := httpsig.ParseRequestSignature(r)
 	if err != nil {
+		logSignatureRefusal(r.Context(), "notifications", true, err)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
@@ -271,6 +283,10 @@ func (h *notifHandler) standardNotification(w http.ResponseWriter, r *http.Reque
 	}
 
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if claims.Type == ocmnotification.ContactRemoved && net.ParseIP(ip) == nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	allowed, err := gatewayClient.IsProviderAllowed(ctx, &ocmprovider.IsProviderAllowedRequest{
 		Provider: &ocmprovider.ProviderInfo{Domain: claims.SenderDomain, Services: []*ocmprovider.Service{{Host: ip}}},
 	})
@@ -284,18 +300,21 @@ func (h *notifHandler) standardNotification(w http.ResponseWriter, r *http.Reque
 	}
 	verified, err := h.signatures.verify(ctx, signature, body, claims.SenderDomain, gatewayClient)
 	if err != nil || !verified {
+		logSignatureRefusal(ctx, "notifications", false, err)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 
 	h.dispatchVerifiedNotification(w, r, gatewayClient, verifiedNotification{
-		claims: claims, known: known,
+		envelope: envelope, body: body, claims: claims, known: known,
 	})
 }
 
 type verifiedNotification struct {
-	claims ocmnotification.Claims
-	known  bool
+	envelope notificationEnvelope
+	body     []byte
+	claims   ocmnotification.Claims
+	known    bool
 }
 
 func (h *notifHandler) dispatchVerifiedNotification(
@@ -306,6 +325,8 @@ func (h *notifHandler) dispatchVerifiedNotification(
 ) {
 	claims := n.claims
 	switch {
+	case claims.Type == ocmnotification.ContactRemoved:
+		h.removeNotifiedContact(w, r, gatewayClient, n.envelope, n.body, claims.SenderDomain)
 	case claims.Type == ocmnotification.PermissionChange || claims.Type == ocmnotification.Unshare:
 		claims.BodyDigest = strings.Join(r.Header.Values("Content-Digest"), ", ")
 		result, err := h.applyStandardNotification(r.Context(), gatewayClient, claims)
