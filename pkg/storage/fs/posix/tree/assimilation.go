@@ -124,16 +124,19 @@ func (d *ScanDebouncer) Debounce(item scanItem) {
 
 	path := item.Path
 	recurse := item.Recurse
+	recount := item.Recount
 	if i, ok := d.pending.Load(item.Path); ok {
 		AssimilationPendingTasks.Dec()
 		queueItem := i.(*queueItem)
 		recurse = recurse || queueItem.item.Recurse
+		recount = recount || queueItem.item.Recount
 		queueItem.timer.Stop()
 	}
 
 	AssimilationPendingTasks.Inc()
 	d.pending.Store(item.Path, &queueItem{
-		item: item,
+		// the merged item: the next item for the same path merges with it
+		item: scanItem{Path: path, Recurse: recurse, Recount: recount},
 		timer: time.AfterFunc(d.after, func() {
 			if _, ok := d.inProgress.Load(path); ok {
 				// Reschedule this run for when the previous run has finished
@@ -153,6 +156,7 @@ func (d *ScanDebouncer) Debounce(item scanItem) {
 			d.f(scanItem{
 				Path:    path,
 				Recurse: recurse,
+				Recount: recount,
 			})
 		}),
 	})
@@ -190,31 +194,36 @@ func (t *Tree) workScanQueue() {
 					return
 				}
 
-				err := t.assimilate(item)
-				if err != nil {
-					if errors.Is(err, _errSkipAlreadyKnown) {
-						log.Trace().Err(err).Str("path", item.Path).Msg("skip already known item")
-						continue
-					}
-					log.Error().Err(err).Str("path", item.Path).Msg("failed to assimilate item")
-					continue
-				}
-
-				if item.RefreshParent {
-					err = t.WarmupIDCache(filepath.Dir(item.Path), true, true)
-					if err != nil {
-						log.Error().Err(err).Str("path", item.Path).Msg("failed to warmup id cache")
-					}
-				}
-
-				if item.Recurse {
-					err = t.WarmupIDCache(item.Path, true, true)
-					if err != nil {
-						log.Error().Err(err).Str("path", item.Path).Msg("failed to warmup id cache")
-					}
-				}
+				t.workScanItem(item)
 			}
 		}()
+	}
+}
+
+func (t *Tree) workScanItem(item scanItem) {
+	err := t.assimilate(item)
+	switch {
+	case err == nil:
+	case errors.Is(err, _errSkipAlreadyKnown) && item.Recount:
+		// a recount walks known directories that didn't change too, that's what it is for
+	case errors.Is(err, _errSkipAlreadyKnown):
+		log.Trace().Err(err).Str("path", item.Path).Msg("skip already known item")
+		return
+	default:
+		log.Error().Err(err).Str("path", item.Path).Msg("failed to assimilate item")
+		return
+	}
+
+	if err == nil && item.RefreshParent {
+		if err := t.WarmupIDCache(filepath.Dir(item.Path), true, true); err != nil {
+			log.Error().Err(err).Str("path", item.Path).Msg("failed to warmup id cache")
+		}
+	}
+
+	if item.Recurse || item.Recount {
+		if err := t.WarmupIDCache(item.Path, true, true); err != nil {
+			log.Error().Err(err).Str("path", item.Path).Msg("failed to warmup id cache")
+		}
 	}
 }
 
@@ -975,22 +984,138 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 	}
 
 	sizes := make(map[string]int64)
+	// seen holds the tree attributes of each walked directory as the walk found them, see storeTreeSize
+	seen := make(map[string]treeAttrs)
+	// changed holds the walked directories whose tree attributes someone else changed during the walk: the walk
+	// doesn't store its count for them, but counts them again later
+	changed := make(map[string]bool)
+	// forEachSeen calls f for path and those of its parents up to root that the walk has seen and that are unchanged
+	forEachSeen := func(path string, f func(dir string)) {
+		for dir := path; ; dir = filepath.Dir(dir) {
+			if _, ok := seen[dir]; ok && !changed[dir] {
+				f(dir)
+			}
+			if dir == root || dir == filepath.Dir(dir) {
+				return
+			}
+		}
+	}
+	// assimilateItem assimilates path for the walk. The assimilation propagates its own changes to the tree
+	// attributes of path and its parents, which are no change by someone else: the walk takes them over in seen.
+	// Taking them over would also hide a change by someone else since the walk saw them, so it looks for those
+	// first, see https://github.com/opencloud-eu/reva/issues/1167. A change by someone else during the
+	// assimilation itself still goes unnoticed, see storeTreeSize for the other cases left.
+	assimilateItem := func(path string) error {
+		if t.warmupAssimilating != nil {
+			t.warmupAssimilating(path)
+		}
+		forEachSeen(path, func(dir string) {
+			if readTreeAttrs(dir) != seen[dir] {
+				changed[dir] = true
+			}
+		})
+		err := t.assimilate(scanItem{Path: path, reloaded: reloaded})
+		if err == nil {
+			forEachSeen(path, func(dir string) { seen[dir] = readTreeAttrs(dir) })
+		}
+		return err
+	}
+	// incomplete holds the walked directories with an entry below them that the walk couldn't work on, e.g. for lack
+	// of permission: their count misses it. The walk doesn't store their count and leaves them dirty, but doesn't
+	// queue a recount: it would fail the same way again, and queue the next one, see
+	// https://github.com/opencloud-eu/reva/pull/1177#discussion_r4960292067
+	incomplete := make(map[string]bool)
+	// skipErr is the error of the first entry the walk skipped: it goes on without the entry, and returns the error at
+	// the end
+	var skipErr error
+	// dirGone lets the walk go on without the directory path, which was removed during the walk. Its count, and those of
+	// the directories above it, may miss what changed meanwhile: count them again later
+	dirGone := func(path string) {
+		delete(sizes, path)
+		delete(seen, path)
+		if path != root {
+			forEachSeen(filepath.Dir(path), func(dir string) { changed[dir] = true })
+		}
+	}
+	// skip lets the walk go on without the entry path, which it couldn't work on, see incomplete. The caller returns
+	// SkipDir for a directory
+	skip := func(path string, isDir bool, err error) {
+		if skipErr == nil {
+			// the caller of WarmupIDCache logs it
+			skipErr = err
+		} else {
+			t.log.Error().Err(err).Str("path", path).Msg("skipping an entry, the tree sizes above it stay as they are")
+		}
+		if isDir {
+			delete(sizes, path)
+			delete(seen, path)
+			if err := t.setDirty(path, true); err != nil {
+				t.log.Error().Err(err).Str("path", path).Msg("failed to mark directory as dirty")
+			}
+		}
+		// also the directories above it that someone else changed: counting them again would fail the same way
+		for dir := path; dir != root && dir != filepath.Dir(dir); {
+			dir = filepath.Dir(dir)
+			if _, ok := seen[dir]; ok {
+				incomplete[dir] = true
+			}
+		}
+	}
 	addToParents := func(path string, size int64) {
 		for dir := path; dir != root; {
 			dir = filepath.Clean(filepath.Dir(dir))
 			sizes[dir] += size
 		}
 	}
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	// WalkDir calls the function for a directory before it lists the directory, unlike Walk: clearing the dirty flag
+	// of a directory in there keeps a flag that the watcher sets for a file created after the listing, see
+	// https://github.com/opencloud-eu/reva/pull/1177#issuecomment-7739081895
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if d == nil || !d.IsDir() {
+				return err
+			}
+			// listing the directory failed, after the call for it. Ending the walk here would leave the directories
+			// above it with a count that misses the rest of the walk, see
+			// https://github.com/opencloud-eu/reva/pull/1177#discussion_r4960292067
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				// removed, or replaced by a file, since the call for it
+				dirGone(path)
+			} else {
+				skip(path, true, err)
+			}
+			// with nil WalkDir would go on with the entries that the listing read before the error, and recreate the
+			// count of the directory
+			return filepath.SkipDir
+		}
+		// skipEntry skips an entry that changed since its directory was listed. SkipDir keeps WalkDir from listing a
+		// directory, and must not be returned for a file: WalkDir would skip the rest of its directory
+		skipEntry := func() error {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, err := d.Info()
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// removed since its directory was listed
+			return skipEntry()
+		case err != nil:
+			// e.g. its directory can be listed, but not searched
+			skip(path, d.IsDir(), err)
+			return skipEntry()
+		case info.IsDir() != d.IsDir():
+			// replaced by a file or a directory since its directory was listed: a later scan picks it up
+			return skipEntry()
 		}
 
 		// skip irrelevant files
 		if t.Ignorer.IsIgnored(path) {
 			switch {
 			case t.Ignorer.IsSpaceRoot(path):
-				// ignore the space root itself, but do not skip the whole tree
+				// ignore the space root itself, but do not skip the whole tree. The walk still counts its tree size
+				seen[path] = readTreeAttrs(path)
 				return nil
 			case t.Ignorer.IsRootPath(path):
 				// ignor the root path itself, but do not skip the whole tree
@@ -1011,10 +1136,19 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 		if !info.IsDir() {
 			addToParents(path, info.Size())
 		} else {
-			if onlyDirty {
+			// the root of the walk is walked in any case: a scan item exists because its directory changed, also when
+			// the dirty flag doesn't say so (any more)
+			if onlyDirty && path != root {
 				dirty, err := t.isDirty(path)
-				if err != nil {
-					return err
+				switch {
+				case errors.Is(err, fs.ErrNotExist):
+					dirGone(path)
+					return filepath.SkipDir
+				case err != nil:
+					// e.g. no read permission: the directories above it are dirty again after skip, so the next walk
+					// comes here again
+					skip(path, true, err)
+					return filepath.SkipDir
 				}
 				if !dirty {
 					// the stored tree size of a clean directory is still valid. Count it for the
@@ -1027,6 +1161,7 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 				}
 			}
 			sizes[path] += 0 // Make sure to set the size to 0 for empty directories
+			seen[path] = readTreeAttrs(path)
 		}
 
 		nodeSpaceID, id, parentID, mtime, err := t.lookup.MetadataBackend().IdentifyPath(context.Background(), path)
@@ -1105,8 +1240,7 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 				if isCopy || (assimilate && (isMove || isChanged || t.metadataIsStale(path))) {
 					// a copy with a clashing id, a move or a change on disk -> re-assimilate.
 					// assimilate skips items whose path and mtime still match the metadata
-					err := t.assimilate(scanItem{Path: path, reloaded: reloaded})
-					if err != nil && !errors.Is(err, _errSkipAlreadyKnown) {
+					if err := assimilateItem(path); err != nil && !errors.Is(err, _errSkipAlreadyKnown) {
 						t.log.Error().Err(err).Str("path", path).Msg("could not assimilate item")
 					}
 				} else {
@@ -1117,19 +1251,51 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 				}
 			}
 		} else if assimilate {
-			if err := t.assimilate(scanItem{Path: path, reloaded: reloaded}); err != nil {
+			if err := assimilateItem(path); err != nil {
 				t.log.Error().Err(err).Str("path", path).Msg("could not assimilate item")
 			}
 		}
 
 		if info.IsDir() {
-			return t.setDirty(path, false)
+			// WalkDir lists the directory only after this call: a file created after the listing sets the flag again
+			switch err := t.setDirty(path, false); {
+			case errors.Is(err, fs.ErrNotExist):
+				dirGone(path)
+				return filepath.SkipDir
+			case err != nil:
+				// e.g. no write permission: the walk can still list and count it, the flag just stays as it is
+				t.log.Warn().Err(err).Str("path", path).Msg("could not clear the dirty flag of a directory")
+			}
 		}
 		return nil
 	})
 
+	if t.warmupWalked != nil {
+		t.warmupWalked(root)
+	}
+	if err != nil {
+		if skipErr != nil {
+			// only err is returned
+			t.log.Error().Err(skipErr).Str("path", root).Msg("skipped an entry before the walk ended early")
+		}
+		// the walk ended early: the count of every directory it was still in misses the rest of the walk
+		for dir := range sizes {
+			incomplete[dir] = true
+		}
+	}
+
 	for dir, size := range sizes {
 		if t.Ignorer.IsRootPath(dir) {
+			continue
+		}
+		if incomplete[dir] {
+			if err := t.setDirty(dir, true); err != nil {
+				t.log.Error().Err(err).Str("path", dir).Msg("failed to mark directory as dirty")
+			}
+			continue
+		}
+		if changed[dir] {
+			t.recountLater(dir)
 			continue
 		}
 		spaceID, id, err := t.lookup.IDsForPath(context.Background(), dir)
@@ -1137,27 +1303,29 @@ func (t *Tree) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 			t.log.Error().Err(err).Str("path", dir).Msg("could not get ids for path")
 			continue
 		}
-		n, err := node.ReadNode(context.Background(), t.lookup, spaceID, id, dir, true, nil, false)
-		if err != nil {
-			t.log.Error().Err(err).Str("path", dir).Msg("could not read directory node")
+		n, oldSize, err := t.storeTreeSize(spaceID, id, dir, size, seen[dir])
+		switch {
+		case errors.Is(err, errTreeChanged):
+			t.recountLater(dir)
+			continue
+		case err != nil:
+			t.log.Error().Err(err).Str("path", dir).Int64("size", size).Msg("could not set tree size")
 			continue
 		}
 		if dir == root {
 			// Propagate the size diff further up the tree
-			if err := t.propagateSizeDiff(n, size); err != nil {
+			if oldSize < 0 {
+				t.log.Error().Str("path", dir).Msg("could not propagate size diff: the tree size stored before is unknown")
+			} else if err := t.Propagate(context.Background(), n, size-oldSize); err != nil {
 				t.log.Error().Err(err).Str("path", dir).Msg("could not propagate size diff")
 			}
-		}
-		if err := t.lookup.MetadataBackend().Set(context.Background(), n, prefixes.TreesizeAttr, []byte(fmt.Sprintf("%d", size))); err != nil {
-			t.log.Error().Err(err).Str("path", dir).Int64("size", size).Msg("could not set tree size")
 		}
 	}
 
 	if err != nil {
 		return err
 	}
-
-	return nil
+	return skipErr
 }
 
 // metadataIsStale reports whether the name or the parent id stored for an item differ from where the item is on
@@ -1230,13 +1398,89 @@ func (t *Tree) reloadCache(n *assimilationNode) error {
 	return err
 }
 
-func (t *Tree) propagateSizeDiff(n *node.Node, size int64) error {
-	// read the old tree size from disk. Another process can have changed it.
-	oldSize, ok := t.storedTreeSize(n.InternalPath())
-	if !ok {
-		return fmt.Errorf("could not read the tree size of %s", n.InternalPath())
+// treeAttrs are the tree size and the tree time of a directory as they are stored on disk, empty if unset
+type treeAttrs struct {
+	size, mtime string
+}
+
+// readTreeAttrs reads the tree attributes of the directory path from disk. Another process, e.g.
+// 'opencloud posixfs scan', can have changed them, so a cached copy won't do.
+func readTreeAttrs(path string) treeAttrs {
+	size, _ := xattr.Get(path, prefixes.TreesizeAttr)
+	mtime, _ := xattr.Get(path, prefixes.TreeMTimeAttr)
+	return treeAttrs{size: string(size), mtime: string(mtime)}
+}
+
+// errTreeChanged is returned by storeTreeSize when a change propagated to the directory during the walk
+var errTreeChanged = errors.New("the tree size or tree time changed during the walk")
+
+// storeTreeSize stores size, which the walk of WarmupIDCache counted, as the tree size of the directory dir. It
+// returns the node of dir and the tree size stored before, -1 if there was none.
+//
+// The walk reads seen, the tree attributes of dir, when it visits dir, before it counts the children. If they
+// differ now, a change propagated to dir meanwhile: the walk may or may not have counted it, so its count can't be
+// trusted, and storing it would undo the change, see https://github.com/opencloud-eu/reva/issues/1167.
+// storeTreeSize then stores nothing and returns errTreeChanged. With tree time accounting it compares the tree time
+// too, so that a change and its reversal during the walk, e.g. a file that grows and shrinks back, don't go
+// unnoticed. The propagator
+// updates the tree time with every propagation, also with those that change no size (e.g. for a new share or a
+// favorite): those make the walk count dir again for nothing. That is accepted, the recount only walks the dirty
+// directories.
+//
+// The comparison only covers dir itself, so overlapping walks can still get the tree sizes wrong: when another
+// walk of a subdirectory of dir stores its count and propagates the difference after this walk stored dir with a
+// count that already contains it, dir gets the difference twice.
+//
+// It holds the lock of dir from the comparison to the write, the same lock the propagator holds while it updates dir.
+func (t *Tree) storeTreeSize(spaceID, id, dir string, size int64, seen treeAttrs) (*node.Node, int64, error) {
+	// the comparison reads the tree attributes from disk itself, so the node can come from the cache, unlike with
+	// node.LockAndReadNode, which reads all attributes from disk again: a round trip each on a network file system
+	n, err := node.ReadNode(context.Background(), t.lookup, spaceID, id, dir, true, nil, false)
+	if err != nil {
+		return nil, 0, err
 	}
-	return t.Propagate(context.Background(), n, size-oldSize)
+	unlock, err := t.lookup.MetadataBackend().Lock(n)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = unlock() }()
+
+	current := readTreeAttrs(dir)
+	if current != seen {
+		return n, 0, errTreeChanged
+	}
+	oldSize, err := strconv.ParseInt(current.size, 10, 64)
+	if err != nil || oldSize < 0 {
+		oldSize = -1
+	}
+	if err := t.lookup.MetadataBackend().Set(context.Background(), n, prefixes.TreesizeAttr, []byte(strconv.FormatInt(size, 10))); err != nil {
+		return n, 0, err
+	}
+	return n, oldSize, nil
+}
+
+// recountLater marks dir as dirty, so that the next walk counts its tree size again, and queues that walk if the
+// watcher runs. Without the watcher nothing works the scan queue: the next walk that reaches dir counts it then.
+// The queued item is a recount: a plain Recurse item for a known directory that didn't change stops at the
+// assimilation, which skips it, and dir usually is such a directory (e.g. the space root, or the parent of a file
+// changed in place).
+func (t *Tree) recountLater(dir string) {
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		// removed during the walk: there is nothing left to count
+		return
+	}
+	if t.recountingLater != nil {
+		t.recountingLater(dir)
+	}
+	t.log.Debug().Str("path", dir).Msg("the tree size changed during the walk, counting it again later")
+	if err := t.setDirty(dir, true); err != nil {
+		t.log.Error().Err(err).Str("path", dir).Msg("failed to mark directory as dirty")
+	}
+	if t.options.WatchFS {
+		// without a debounce delay Debounce hands the item to the scan queue right away, and blocks until a worker
+		// takes it: the caller may be one of those workers
+		go t.scanDebouncer.Debounce(scanItem{Path: dir, Recount: true})
+	}
 }
 
 func (t *Tree) setDirty(path string, dirty bool) error {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
@@ -108,6 +109,63 @@ var _ = Describe("Tree", func() {
 			})
 		})
 	})
+
+	Describe("recountLater", func() {
+		It("marks the directory as dirty and queues a recount of it", func() {
+			dir := GinkgoT().TempDir()
+			Expect(os.WriteFile(filepath.Join(dir, "f"), nil, 0600)).To(Succeed())
+			items := make(chan scanItem, 1)
+			logger := zerolog.Nop()
+			t := &Tree{
+				log:           &logger,
+				options:       &options.Options{WatchFS: true},
+				scanDebouncer: NewScanDebouncer(0, func(item scanItem) { items <- item }),
+			}
+
+			// isDirty reports a directory without the flag as dirty
+			Expect(t.setDirty(dir, false)).To(Succeed())
+			Expect(t.isDirty(dir)).To(BeFalse())
+
+			t.recountLater(dir)
+
+			var item scanItem
+			Eventually(items).Should(Receive(&item))
+			Expect(item).To(Equal(scanItem{Path: dir, Recount: true}))
+			Expect(t.isDirty(dir)).To(BeTrue())
+		})
+
+		It("does nothing for a directory removed meanwhile", func() {
+			items := make(chan scanItem, 1)
+			logger := zerolog.Nop()
+			t := &Tree{
+				log:           &logger,
+				options:       &options.Options{WatchFS: true},
+				scanDebouncer: NewScanDebouncer(0, func(item scanItem) { items <- item }),
+			}
+
+			t.recountLater(filepath.Join(GinkgoT().TempDir(), "gone"))
+
+			Consistently(items, 100*time.Millisecond).ShouldNot(Receive())
+		})
+	})
+
+	Describe("ScanDebouncer", func() {
+		It("keeps the recount of an item merged with later ones for the same path", func() {
+			items := make(chan scanItem, 2)
+			// long enough that a slow test runner doesn't send the first item before the others come
+			d := NewScanDebouncer(500*time.Millisecond, func(item scanItem) { items <- item })
+
+			d.Debounce(scanItem{Path: "/a", Recount: true})
+			d.Debounce(scanItem{Path: "/a", Recurse: true})
+			d.Debounce(scanItem{Path: "/a"})
+
+			var item scanItem
+			Eventually(items, 5*time.Second).Should(Receive(&item))
+			Expect(item).To(Equal(scanItem{Path: "/a", Recurse: true, Recount: true}))
+			Consistently(items, time.Second).ShouldNot(Receive())
+		})
+	})
+
 })
 
 var _ = Describe("Tree.WaitUntilWatching", func() {
