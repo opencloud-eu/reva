@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/base32"
 	"errors"
+	"iter"
 	"path/filepath"
 	"strings"
 	"time"
@@ -158,6 +159,44 @@ func (c *IDCache) Get(ctx context.Context, spaceID, nodeID string) (string, erro
 	return string(record.Value()), nil
 }
 
+// DescendantPaths returns the paths of all cached items below dir, in no particular order. The keys of the
+// paths are hierarchical, one token per path segment, so this is a single filtered listing. Only a failure to
+// start the listing is yielded as an error: one later on, e.g. a lost connection, ends the sequence early without.
+func (c *IDCache) DescendantPaths(ctx context.Context, dir string) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		// The keys are NATS subjects: one token per path segment, separated by ".". In a filter, ">" stands for one or
+		// more tokens at the end, so prefix+">" matches the keys of everything below dir, at any depth ("*" would only
+		// match one token, i.e. the direct children). The "." ends the last token of dir: a wildcard has to be a token
+		// of its own, and ">" needs at least one token, so the key of dir itself doesn't match.
+		// E.g. for dir "/a/b", the filter is "ME======.MI======.>".
+		prefix := reverseCacheKey(dir) + "."
+		lister, err := retry(ctx, func() (jetstream.KeyLister, error) {
+			return c.kv.ListKeysFiltered(ctx, prefix+">")
+		})
+		if err != nil {
+			yield("", err)
+			return
+		}
+		defer func() {
+			// stop the listing and let it finish when the caller stops early
+			_ = lister.Stop()
+			for range lister.Keys() {
+			}
+		}()
+
+		for key := range lister.Keys() {
+			path, err := pathBelow(dir, strings.TrimPrefix(key, prefix))
+			if err != nil {
+				appctx.GetLogger(ctx).Error().Err(err).Str("record", key).Msg("could not decode a cached path")
+				continue
+			}
+			if !yield(path, nil) {
+				return
+			}
+		}
+	}
+}
+
 func (c *IDCache) getByReverseCacheKey(ctx context.Context, reverseKey string) (string, string, error) {
 	record, err := retry(ctx, func() (jetstream.KeyValueEntry, error) {
 		return c.kv.Get(ctx, reverseKey)
@@ -196,6 +235,22 @@ func reverseCacheKey(path string) string {
 	}
 
 	return strings.Join(encoded, ".")
+}
+
+// pathBelow returns the path below dir that the tokens of a reverse cache key stand for, see reverseCacheKey. tokens
+// is what follows the tokens of dir in the key, without the "." in between: e.g. for dir "/a/b" and the key
+// "ME======.MI======.MZXW6===.MJQXE===" (/a/b/foo/bar), tokens is "MZXW6===.MJQXE===" (base32 of "foo" and
+// "bar"), and the result "/a/b/foo/bar". The result is relative if dir is.
+func pathBelow(dir, tokens string) (string, error) {
+	parts := []string{dir}
+	for token := range strings.SplitSeq(tokens, ".") {
+		part, err := base32.StdEncoding.DecodeString(token)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, string(part))
+	}
+	return filepath.Join(parts...), nil
 }
 
 func retry[T any](ctx context.Context, f func() (T, error)) (T, error) {

@@ -197,3 +197,61 @@ var _ = Describe("IDCache", func() {
 
 	})
 })
+
+var _ = Describe("IDCache.DescendantPaths", func() {
+	var c *idcache.IDCache
+
+	BeforeEach(func() {
+		_, js, cleanup, err := helpers.NewInProcessNATSServer()
+		Expect(err).ToNot(HaveOccurred())
+		DeferCleanup(cleanup)
+		kv, err := cache.NewNatsKeyValueFromJetStream(cache.Config{Database: "test-id-cache-descendants"}, js)
+		Expect(err).ToNot(HaveOccurred())
+		c, err = idcache.NewStoreIDCache(kv)
+		Expect(err).ToNot(HaveOccurred())
+
+		for id, path := range map[string]string{
+			"dir":        "/space/dir",
+			"file":       "/space/dir/file.txt",
+			"sub":        "/space/dir/sub",
+			"grandchild": "/space/dir/sub/deep.txt",
+			"sibling":    "/space/dir2",
+			"prefix":     "/space/dir2/other.txt",
+			"relative":   "data/space/file.txt",
+			"dots":       "/space/dir/a.b/c..d",
+		} {
+			Expect(c.Set(context.TODO(), "space", id, path)).To(Succeed())
+		}
+	})
+
+	collect := func(dir string) []string {
+		var paths []string
+		for path, err := range c.DescendantPaths(context.TODO(), dir) {
+			Expect(err).ToNot(HaveOccurred())
+			paths = append(paths, path)
+		}
+		return paths
+	}
+
+	It("returns everything below a directory, but not the directory itself", func() {
+		Expect(collect("/space/dir")).To(ConsistOf("/space/dir/file.txt", "/space/dir/sub", "/space/dir/sub/deep.txt", "/space/dir/a.b/c..d"))
+	})
+
+	It("returns relative paths below a relative directory", func() {
+		Expect(collect("data/space")).To(ConsistOf("data/space/file.txt"))
+	})
+
+	It("returns nothing for a directory without cached items below it", func() {
+		Expect(collect("/space/dir/sub/deep.txt")).To(BeEmpty())
+		Expect(collect("/space/unknown")).To(BeEmpty())
+	})
+
+	It("can be stopped early", func() {
+		for range 2 {
+			for range c.DescendantPaths(context.TODO(), "/space") {
+				break
+			}
+		}
+		Expect(collect("/space")).To(HaveLen(7))
+	})
+})

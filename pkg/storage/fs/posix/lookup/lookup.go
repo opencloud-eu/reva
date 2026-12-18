@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,6 +71,8 @@ func init() {
 type IDCache interface {
 	Get(ctx context.Context, spaceID, nodeID string) (string, error)
 	GetByPath(ctx context.Context, path string) (string, string, error)
+	// DescendantPaths lists the paths of all cached items below dir, e.g. to find the ones that are gone from disk
+	DescendantPaths(ctx context.Context, dir string) iter.Seq2[string, error]
 
 	Set(ctx context.Context, spaceID, nodeID, val string) error
 

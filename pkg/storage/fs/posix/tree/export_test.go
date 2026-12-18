@@ -3,7 +3,10 @@
 
 package tree
 
-import "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/usermapper"
+import (
+	"github.com/opencloud-eu/reva/v3/pkg/events"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/usermapper"
+)
 
 // AssimilateForTest assimilates the given path like the watcher would after a change, for tests only.
 //
@@ -28,4 +31,10 @@ func (t *Tree) SetUserMapperForTest(um usermapper.Mapper) {
 // that refuses it otherwise.
 func (t *Tree) SetXattrSetForTest(set func(path, name string, value []byte) error) {
 	t.xattrSet = set
+}
+
+// SetEventStreamForTest replaces the stream the tree publishes its events to, for tests only: the test
+// helpers create the tree without one.
+func (t *Tree) SetEventStreamForTest(es events.Stream) {
+	t.es = es
 }
