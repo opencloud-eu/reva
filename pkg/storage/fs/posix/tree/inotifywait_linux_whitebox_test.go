@@ -88,6 +88,33 @@ var _ = Describe("stale inotifywait processes", func() {
 		return pids
 	}
 
+	// inotifywaits describes the inotifywait processes in /proc and those of the spec, for failure messages: the
+	// spec can fail because of processes of other test packages running in parallel
+	inotifywaits := func() string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "this process %d (uid %d), stale %d, live %d, unmarked %d; inotifywait processes:",
+			os.Getpid(), os.Geteuid(), stale.cmd.Process.Pid, live.cmd.Process.Pid, unmarked.cmd.Process.Pid)
+		entries, _ := os.ReadDir("/proc")
+		for _, e := range entries {
+			p := "/proc/" + e.Name()
+			cmdline, err := os.ReadFile(p + "/cmdline")
+			if err != nil || !strings.HasPrefix(string(cmdline), "inotifywait\x00") {
+				continue
+			}
+			uid := -1
+			if info, err := os.Stat(p); err == nil {
+				if st, ok := info.Sys().(*syscall.Stat_t); ok {
+					uid = int(st.Uid)
+				}
+			}
+			ppid, _ := parentOf(p)
+			watcher, ok := watcherOf(p)
+			fmt.Fprintf(&b, "\n  pid %s, uid %d, parent %d, %s %d (set: %t): %s", e.Name(), uid, ppid, watcherPIDEnv, watcher, ok,
+				strings.TrimSpace(strings.ReplaceAll(string(cmdline), "\x00", " ")))
+		}
+		return b.String()
+	}
+
 	newWatcher := func() *InotifyWatcher {
 		log := zerolog.Nop()
 		return &InotifyWatcher{options: &options.Options{}, log: &log}
@@ -107,16 +134,17 @@ var _ = Describe("stale inotifywait processes", func() {
 	It("finds only the inotifywait processes of the user whose watcher no longer runs", func() {
 		pids, err := staleInotifywaits("/proc", GinkgoT().TempDir(), os.Geteuid())
 		Expect(err).ToNot(HaveOccurred())
+		found := func() string { return fmt.Sprintf("found %v; %s", pids, inotifywaits()) }
 		// a watcher of another test package running in parallel may have stopped it already
 		if !slices.Contains(pids, stale.cmd.Process.Pid) {
-			Eventually(stale.done).Should(BeClosed(), "the stale inotifywait is found")
+			Eventually(stale.done).Should(BeClosed(), func() string { return "the stale inotifywait is found or stopped: " + found() })
 		}
-		Expect(pids).ToNot(ContainElement(live.cmd.Process.Pid))
-		Expect(pids).ToNot(ContainElement(unmarked.cmd.Process.Pid))
+		Expect(pids).ToNot(ContainElement(live.cmd.Process.Pid), found)
+		Expect(pids).ToNot(ContainElement(unmarked.cmd.Process.Pid), found)
 
 		pids, err = staleInotifywaits("/proc", GinkgoT().TempDir(), os.Geteuid()+1)
 		Expect(err).ToNot(HaveOccurred())
-		Expect(pids).ToNot(ContainElement(stale.cmd.Process.Pid))
+		Expect(pids).ToNot(ContainElement(stale.cmd.Process.Pid), found)
 	})
 
 	It("finds the inotifywait of an earlier watcher of the same directory in this process", func() {
