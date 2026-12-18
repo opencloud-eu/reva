@@ -657,6 +657,26 @@ var _ = Describe("inotify-native watcher", func() {
 			Expect(w.paths).To(HaveKey(subWD))
 		})
 
+		It("passes on the events of a directory moved into a new directory before that one is watched", func() {
+			Expect(os.MkdirAll(filepath.Join(root, "a", "sub"), 0700)).To(Succeed())
+			Expect(w.watchTree(ctx, root)).To(BeTrue())
+			subWD := w.wds[filepath.Join(root, "a", "sub")]
+			Expect(os.Mkdir(filepath.Join(root, "c"), 0700)).To(Succeed())
+			Expect(os.Rename(filepath.Join(root, "a"), filepath.Join(root, "c", "d"))).To(Succeed())
+
+			// c wasn't watched when a was moved into it: no IN_MOVED_TO, the walk of c finds the directory instead
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 10, name: "a"})).To(BeTrue())
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_CREATE | unix.IN_ISDIR, name: "c"})).To(BeTrue())
+			Expect(w.moving).To(BeEmpty())
+			f := filepath.Join(root, "c", "d", "sub", "f")
+			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_CLOSE_WRITE, name: "f"})).To(BeTrue())
+			Eventually(rec.has(f, watcher.ActionUpdate)).Should(BeTrue())
+
+			w.expireMoves(time.Now().Add(2 * inotifyMoveTimeout))
+			Expect(w.moves).To(BeEmpty())
+			Expect(w.paths).To(HaveKeyWithValue(subWD, filepath.Join(root, "c", "d", "sub")))
+		})
+
 		It("removes the watches of a directory moved out of the tree after the timeout", func() {
 			outside := GinkgoT().TempDir()
 			Expect(os.MkdirAll(filepath.Join(root, "a", "sub"), 0700)).To(Succeed())

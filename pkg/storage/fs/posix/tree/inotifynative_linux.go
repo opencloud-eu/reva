@@ -426,6 +426,9 @@ func (w *inotifyNativeWatcher) addWatch(dir string) bool {
 		}
 		w.paths[int32(wd)] = dir
 		w.wds[dir] = int32(wd)
+		// a directory moved away is back in the tree, also without an IN_MOVED_TO: e.g. moved into a directory that
+		// wasn't watched yet, whose walk finds it
+		delete(w.moving, int32(wd))
 		delete(w.unwatched, dir)
 		if w.seen != nil {
 			w.seen[int32(wd)] = struct{}{}
