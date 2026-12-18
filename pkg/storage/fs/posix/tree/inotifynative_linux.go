@@ -89,9 +89,11 @@ type inotifyNativeWatcher struct {
 	// moves holds the directories that were moved away, by the cookie of their IN_MOVED_FROM, until their
 	// IN_MOVED_TO arrives or inotifyMoveTimeout has passed.
 	moves map[uint32]inotifyPendingMove
-	// moving holds the watch descriptors of the subtrees in moves, whose events are held back until the move is
-	// paired or has expired: until then, they still have their paths in the tree.
-	moving map[int32]struct{}
+	// moving holds the watch descriptors of the subtrees in moves, with the cookie of their move, whose events are
+	// dropped until the move is paired or has expired: until then, they still have their old paths in the tree, and
+	// their events come from outside the tree unless the move is paired. A watch belongs to one move at most: the
+	// subtree of a directory moved away later, found by path, can still contain it.
+	moving map[int32]uint32
 	// removed holds the watch descriptors the watcher removed, with the time of their removal: their late events are
 	// dropped for inotifyRemovedTimeout, and don't trigger a rescan like the events of an unknown watch.
 	removed map[int32]time.Time
@@ -235,7 +237,7 @@ func (w *inotifyNativeWatcher) init(fd int) {
 	w.paths = map[int32]string{}
 	w.wds = map[string]int32{}
 	w.moves = map[uint32]inotifyPendingMove{}
-	w.moving = map[int32]struct{}{}
+	w.moving = map[int32]uint32{}
 	w.removed = map[int32]time.Time{}
 	w.unwatched = map[string]struct{}{}
 	w.rescanBackoff = inotifyRescanMinInterval
@@ -351,11 +353,15 @@ func (w *inotifyNativeWatcher) handle(ctx context.Context, e inotifyEvent) bool 
 		w.scan(path, watcher.ActionCreate, isDir)
 	case e.mask&unix.IN_MOVED_FROM != 0:
 		if isDir {
-			m := inotifyPendingMove{from: path, wds: w.subtree(path), at: time.Now()}
-			w.moves[e.cookie] = m
-			for _, wd := range m.wds {
-				w.moving[wd] = struct{}{}
+			m := inotifyPendingMove{from: path, at: time.Now()}
+			for _, wd := range w.subtree(path) {
+				// a watch of an earlier move left the tree with it: its path is out of date
+				if _, ok := w.moving[wd]; !ok {
+					m.wds = append(m.wds, wd)
+					w.moving[wd] = e.cookie
+				}
 			}
+			w.moves[e.cookie] = m
 		}
 		w.scan(path, watcher.ActionMoveFrom, isDir)
 	case e.mask&unix.IN_MOVED_TO != 0:
@@ -366,12 +372,14 @@ func (w *inotifyNativeWatcher) handle(ctx context.Context, e inotifyEvent) bool 
 					// trash of a space has no IN_MOVED_TO, as the trash isn't watched, and leaves by the move timeout.
 					w.dropMove(e.cookie, m)
 				} else {
+					w.moveWatches(e.cookie, m, path)
 					w.endMove(e.cookie, m)
 				}
 			}
-			// a directory moved in from outside the tree is new. For one moved within the tree, the walk updates the
-			// paths of its watches: the kernel returns the existing watch descriptor of a watched directory, see
-			// addWatch. It also watches directories that were never watched, e.g. at the limit of watches.
+			// a directory moved in from outside the tree is new. For one moved within the tree, moveWatches has moved
+			// the paths of its watches already, and the walk finds them again: the kernel returns the existing watch
+			// descriptor of a watched directory, see addWatch. It also watches directories that were never watched,
+			// e.g. at the limit of watches.
 			w.watchNewTree(ctx, path)
 		}
 		w.scan(path, watcher.ActionMove, isDir)
@@ -515,20 +523,47 @@ func isSubtreeOf(path, dir string) bool {
 	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
-// endMove ends the pending move with cookie: its events are no longer held back.
+// endMove ends the pending move with cookie: its events are no longer dropped.
 func (w *inotifyNativeWatcher) endMove(cookie uint32, m inotifyPendingMove) {
 	delete(w.moves, cookie)
 	for _, wd := range m.wds {
-		delete(w.moving, wd)
+		if c, ok := w.moving[wd]; ok && c == cookie {
+			delete(w.moving, wd)
+		}
+	}
+}
+
+// moveWatches moves the paths of the watches of the pending move with cookie from m.from to to, where its IN_MOVED_TO
+// put the directory. The walk of to after it finds them again, see addWatch, but not those of directories that were
+// moved on meanwhile, whose IN_MOVED_FROM must find them by their new paths.
+func (w *inotifyNativeWatcher) moveWatches(cookie uint32, m inotifyPendingMove, to string) {
+	for _, wd := range m.wds {
+		old, ok := w.paths[wd]
+		if c, moving := w.moving[wd]; !ok || !moving || c != cookie || !isSubtreeOf(old, m.from) {
+			continue
+		}
+		p := to + strings.TrimPrefix(old, m.from)
+		if w.wds[old] == wd {
+			delete(w.wds, old)
+		}
+		w.paths[wd] = p
+		w.wds[p] = wd
 	}
 }
 
 // dropMove ends the pending move with cookie of a directory that left the watched tree, and removes the watches of
-// its subtree.
+// its subtree that are still moving: a walk may have found some of them in the tree again, see addWatch, e.g. after
+// the directory was moved out and back, which has an IN_MOVED_TO with a cookie of its own, at the same path too.
 func (w *inotifyNativeWatcher) dropMove(cookie uint32, m inotifyPendingMove) {
-	w.endMove(cookie, m)
+	var gone []int32
 	for _, wd := range m.wds {
-		if p, ok := w.paths[wd]; ok && isSubtreeOf(p, m.from) {
+		if c, ok := w.moving[wd]; ok && c == cookie {
+			gone = append(gone, wd)
+		}
+	}
+	w.endMove(cookie, m)
+	for _, wd := range gone {
+		if p, ok := w.paths[wd]; ok {
 			w.removeWatch(wd, p)
 		}
 	}
