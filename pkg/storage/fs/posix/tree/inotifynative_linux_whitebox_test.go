@@ -25,8 +25,13 @@ import (
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/ignore"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/lookup"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/options"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/watcher"
+	decomposedoptions "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/options"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/tree/propagator"
 )
 
 // nativeScan is a change the inotify-native watcher passed on.
@@ -97,9 +102,15 @@ func newTestInotifyNativeWatcher(rec *nativeRecorder) *inotifyNativeWatcher {
 		log:          &logger,
 		scanFunc:     rec.scan,
 		ignored:      func(string) bool { return false },
+		pruned:       func(string) bool { return false },
 		assimilate:   rec.assimilate,
 		addWatchFunc: unix.InotifyAddWatch,
 	}
+}
+
+// prunedByName is a pruned func that prunes every directory whose name starts with "pruned".
+func prunedByName(path string) bool {
+	return strings.HasPrefix(filepath.Base(path), "pruned")
 }
 
 // limitedAddWatch is an addWatchFunc that fails with ENOSPC, as at the limit of watches, for every directory whose
@@ -135,6 +146,7 @@ func TestInotifyNativeWatchLimitChild(t *testing.T) {
 		log:          &logger,
 		scanFunc:     rec.scan,
 		ignored:      func(string) bool { return false },
+		pruned:       func(string) bool { return false },
 		assimilate:   rec.assimilate,
 		addWatchFunc: unix.InotifyAddWatch,
 	}
@@ -188,9 +200,13 @@ var _ = Describe("inotify-native watcher", func() {
 		done chan struct{}
 	)
 
-	// start runs the watcher on root until the spec ends, and waits until it is watching
-	start := func() {
+	// start runs the watcher on root until the spec ends, and waits until it is watching. configure changes the
+	// watcher before it starts.
+	start := func(configure ...func(w *inotifyNativeWatcher)) {
 		w := newTestInotifyNativeWatcher(rec)
+		for _, c := range configure {
+			c(w)
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		ready := make(chan struct{})
 		done = make(chan struct{})
@@ -657,10 +673,48 @@ var _ = Describe("inotify-native watcher", func() {
 			w.expireMoves(time.Now().Add(2 * inotifyMoveTimeout))
 			Expect(w.moves).To(BeEmpty())
 			Expect(w.moving).To(BeEmpty())
-			// the kernel confirms the removal with IN_IGNORED
+			Expect(w.paths).To(HaveLen(1))
+			// the kernel confirms the removal with IN_IGNORED, and may queue an event that was underway after it
+			Expect(w.handle(ctx, inotifyEvent{wd: aWD, mask: unix.IN_IGNORED})).To(BeTrue())
+			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_IGNORED})).To(BeTrue())
+			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_CLOSE_WRITE, name: "late"})).To(BeTrue())
+			Consistently(rec.scanned(func(p string) bool { return strings.HasSuffix(p, "/late") })).
+				WithTimeout(200 * time.Millisecond).Should(BeFalse())
+			Expect(w.rescanDue).To(BeFalse())
+			Expect(w.paths).To(HaveLen(1))
+
+			By("only for a while")
+			w.expireRemoved(time.Now().Add(2 * inotifyRemovedTimeout))
+			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_CLOSE_WRITE, name: "later"})).To(BeTrue())
+			Expect(w.rescanDue).To(BeTrue())
+		})
+
+		It("removes the watches of a directory moved into a pruned directory, and drops their events", func() {
+			w.pruned = prunedByName
+			Expect(os.MkdirAll(filepath.Join(root, "a", "sub"), 0700)).To(Succeed())
+			Expect(w.watchTree(ctx, root)).To(BeTrue())
+			aWD, subWD := w.wds[filepath.Join(root, "a")], w.wds[filepath.Join(root, "a", "sub")]
+			Expect(os.Rename(filepath.Join(root, "a"), filepath.Join(root, "pruned-a"))).To(Succeed())
+
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 9, name: "a"})).To(BeTrue())
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_MOVED_TO | unix.IN_ISDIR, cookie: 9, name: "pruned-a"})).To(BeTrue())
+			Expect(w.moves).To(BeEmpty())
+			Expect(w.moving).To(BeEmpty())
+			Expect(w.paths).To(HaveLen(1))
+			// queued before the removal of the watch
+			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_CLOSE_WRITE, name: "f"})).To(BeTrue())
+			Consistently(rec.scanned(func(p string) bool { return strings.HasSuffix(p, "/f") })).
+				WithTimeout(200 * time.Millisecond).Should(BeFalse())
+			Expect(w.rescanDue).To(BeFalse())
+
+			By("from its IN_IGNORED on, however late that comes")
+			w.removed[subWD] = time.Now().Add(-2 * inotifyRemovedTimeout)
 			Expect(w.handle(ctx, inotifyEvent{wd: aWD, mask: unix.IN_IGNORED})).To(BeTrue())
 			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_IGNORED})).To(BeTrue())
 			Expect(w.paths).To(HaveLen(1))
+			w.expireRemoved(time.Now())
+			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_CLOSE_WRITE, name: "g"})).To(BeTrue())
+			Expect(w.rescanDue).To(BeFalse())
 		})
 
 		It("rescans after an event of an unknown watch", func() {
@@ -686,6 +740,112 @@ var _ = Describe("inotify-native watcher", func() {
 				Expect(w.handle(ctx, inotifyEvent{wd: aWD, mask: mask})).To(BeTrue())
 			}
 		})
+	})
+
+	Describe("pruned directories", func() {
+		// nothing in a pruned directory is reported; the spec waits for a file written after it in the tree
+		expectNothingBelow := func(dirs ...string) {
+			marker := filepath.Join(root, "marker")
+			writeFile(marker)
+			Eventually(rec.has(marker, watcher.ActionUpdate)).Should(BeTrue())
+			Consistently(rec.scanned(func(p string) bool {
+				// the probes of eventuallyWatched were reported before
+				return !strings.HasSuffix(p, "/probe") &&
+					slices.ContainsFunc(dirs, func(dir string) bool { return strings.HasPrefix(p, dir+"/") })
+			})).WithTimeout(500 * time.Millisecond).Should(BeFalse())
+		}
+
+		It("watches neither a pruned directory nor anything below it, at the start and when it is created", func() {
+			old := filepath.Join(root, "pruned-old")
+			Expect(os.MkdirAll(filepath.Join(old, "sub"), 0700)).To(Succeed())
+			start(func(w *inotifyNativeWatcher) { w.pruned = prunedByName })
+			created := filepath.Join(root, "pruned-new")
+			Expect(os.MkdirAll(filepath.Join(created, "sub"), 0700)).To(Succeed())
+			Eventually(rec.has(created, watcher.ActionCreate)).Should(BeTrue())
+			for _, dir := range []string{old, filepath.Join(old, "sub"), created, filepath.Join(created, "sub")} {
+				writeFile(filepath.Join(dir, "f"))
+			}
+			expectNothingBelow(old, created)
+		})
+
+		It("stops watching a directory moved into a pruned directory", func() {
+			Expect(os.MkdirAll(filepath.Join(root, "a", "sub"), 0700)).To(Succeed())
+			Expect(os.Mkdir(filepath.Join(root, "pruned"), 0700)).To(Succeed())
+			start(func(w *inotifyNativeWatcher) { w.pruned = prunedByName })
+			eventuallyWatched(filepath.Join(root, "a", "sub"))
+			moved := filepath.Join(root, "pruned", "a")
+			Expect(os.Rename(filepath.Join(root, "a"), moved)).To(Succeed())
+			Eventually(rec.has(filepath.Join(root, "a"), watcher.ActionMoveFrom)).Should(BeTrue())
+			writeFile(filepath.Join(moved, "sub", "f"))
+			// after the move timeout, its watches are removed; until then, its events are dropped
+			time.Sleep(inotifyMoveTimeout + 1500*time.Millisecond)
+			writeFile(filepath.Join(moved, "sub", "g"))
+			expectNothingBelow(filepath.Join(root, "a"), moved)
+		})
+
+		It("stops watching a directory moved to the place of a pruned directory", func() {
+			Expect(os.MkdirAll(filepath.Join(root, "a", "sub"), 0700)).To(Succeed())
+			start(func(w *inotifyNativeWatcher) { w.pruned = prunedByName })
+			eventuallyWatched(filepath.Join(root, "a", "sub"))
+			moved := filepath.Join(root, "pruned-a")
+			Expect(os.Rename(filepath.Join(root, "a"), moved)).To(Succeed())
+			writeFile(filepath.Join(moved, "sub", "f"))
+			Eventually(rec.has(moved, watcher.ActionMove)).Should(BeTrue())
+			writeFile(filepath.Join(moved, "sub", "g"))
+			expectNothingBelow(filepath.Join(root, "a"), moved)
+		})
+
+		It("watches a directory moved out of a pruned directory into the tree", func() {
+			Expect(os.MkdirAll(filepath.Join(root, "pruned", "a", "sub"), 0700)).To(Succeed())
+			start(func(w *inotifyNativeWatcher) { w.pruned = prunedByName })
+			restored := filepath.Join(root, "restored")
+			Expect(os.Rename(filepath.Join(root, "pruned", "a"), restored)).To(Succeed())
+			Eventually(rec.has(restored, watcher.ActionMove)).Should(BeTrue())
+			eventuallyWatched(filepath.Join(restored, "sub"))
+		})
+
+		It("watches a pruned root", func() {
+			root = filepath.Join(root, "pruned-root")
+			Expect(os.Mkdir(root, 0700)).To(Succeed())
+			start(func(w *inotifyNativeWatcher) { w.pruned = prunedByName })
+			eventuallyWatched(root)
+		})
+	})
+
+	Describe("ignoredSubtrees", func() {
+		logger := zerolog.Nop()
+		ignorer := ignore.NewIgnorer(&options.Options{
+			Options: decomposedoptions.Options{
+				Root:                      "/storage",
+				PersonalSpacePathTemplate: "users/{{.User.Id.OpaqueId}}",
+				GeneralSpacePathTemplate:  "spaces/{{.Space.Id.OpaqueId}}",
+				UploadDirectory:           "/storage/uploads",
+			},
+		}, &logger)
+		pruned := ignoredSubtrees(ignorer)
+
+		DescribeTable("prunes only directories below which everything is ignored",
+			func(path string, want bool) {
+				Expect(pruned(path)).To(Equal(want))
+				if want {
+					for _, below := range []string{path, filepath.Join(path, "a"), filepath.Join(path, "a", "b")} {
+						Expect(ignorer.IsIgnored(below)).To(BeTrue(), below)
+					}
+				}
+			},
+			Entry("the indexes", filepath.Join("/storage", lookup.IndexesDir), true),
+			Entry("the changes", filepath.Join("/storage", propagator.ChangesDir), true),
+			Entry("the uploads", "/storage/uploads", true),
+			Entry("the trash of a space", filepath.Join("/storage/users/u1", lookup.TrashDir), true),
+			Entry("the metadata of a space", filepath.Join("/storage/spaces/s1", lookup.MetadataDir), true),
+			Entry("the temporary files of a space", filepath.Join("/storage/users/u1", blobstore.TMPDir), true),
+			Entry("a space being purged", filepath.Join("/storage/spaces", lookup.PurgeDirPrefix+"s1-x"), true),
+			Entry("not the root", "/storage", false),
+			Entry("not a directory above the spaces", "/storage/users", false),
+			Entry("not a space root", "/storage/users/u1", false),
+			Entry("not a directory in a space", "/storage/users/u1/docs", false),
+			Entry("not a trash directory deeper in a space", filepath.Join("/storage/users/u1/docs", lookup.TrashDir), false),
+		)
 	})
 
 	Describe("a rescan", func() {

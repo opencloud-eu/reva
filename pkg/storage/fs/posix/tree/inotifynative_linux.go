@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/ignore"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/options"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/watcher"
 )
@@ -42,6 +43,11 @@ const (
 	// inotifyRetryInterval is how often the watcher tries again to watch the directories it couldn't watch because
 	// the limit of inotify watches was reached.
 	inotifyRetryInterval = 1 * time.Minute
+	// inotifyRemovedTimeout is how long the watcher drops the events of a watch it removed: the kernel can queue an
+	// event that was underway after the IN_IGNORED of its watch. inotify_handle_inode_event reads the watch descriptor
+	// before it queues the event, and inotify_ignored_and_remove_idr queues IN_IGNORED before it invalidates the watch
+	// descriptor, see https://github.com/torvalds/linux/commit/c915d8f5918b, which only keeps an invalid one out.
+	inotifyRemovedTimeout = 2 * time.Second
 	// inotifyReadBufferSize is the size of the buffer for reading events, room for at least one event with the
 	// longest name, see inotify(7).
 	inotifyReadBufferSize = 64 * 1024
@@ -63,6 +69,9 @@ type inotifyNativeWatcher struct {
 	scanFunc   func(path string, action watcher.EventAction, isDir bool) error
 	ignored    func(path string) bool
 	assimilate func(root string) error
+	// pruned reports whether everything at and below a path is ignored, see ignoredSubtrees: the watcher doesn't
+	// watch such a directory, nor any directory below it.
+	pruned func(path string) bool
 	// addWatchFunc is unix.InotifyAddWatch; specs replace it to reach the limit of watches
 	addWatchFunc func(fd int, path string, mask uint32) (int, error)
 
@@ -78,6 +87,9 @@ type inotifyNativeWatcher struct {
 	// moving holds the watch descriptors of the subtrees in moves, whose events are held back until the move is
 	// paired or has expired: until then, they still have their paths in the tree.
 	moving map[int32]struct{}
+	// removed holds the watch descriptors the watcher removed, with the time of their removal: their late events are
+	// dropped for inotifyRemovedTimeout, and don't trigger a rescan like the events of an unknown watch.
+	removed map[int32]time.Time
 	// unwatched holds the directories that could not be watched because of the limit of inotify watches, to retry.
 	unwatched map[string]struct{}
 	nextRetry time.Time
@@ -116,6 +128,7 @@ func newInotifyNativeWatcher(tree *Tree, o *options.Options, log *zerolog.Logger
 		log:      log,
 		scanFunc: tree.Scan,
 		ignored:  tree.Ignorer.IsIgnored,
+		pruned:   ignoredSubtrees(tree.Ignorer),
 		assimilate: func(root string) error {
 			return tree.WarmupIDCache(root, true, false)
 		},
@@ -190,6 +203,7 @@ func (w *inotifyNativeWatcher) Watch(ctx context.Context, root string, watching 
 			}
 		case now := <-ticker.C:
 			w.expireMoves(now)
+			w.expireRemoved(now)
 			w.retryUnwatched(ctx, now)
 			w.rescanIfDue(ctx, now)
 		case <-stats:
@@ -205,6 +219,7 @@ func (w *inotifyNativeWatcher) init(fd int) {
 	w.wds = map[string]int32{}
 	w.moves = map[uint32]inotifyPendingMove{}
 	w.moving = map[int32]struct{}{}
+	w.removed = map[int32]time.Time{}
 	w.unwatched = map[string]struct{}{}
 	w.rescanBackoff = inotifyRescanMinInterval
 }
@@ -270,11 +285,18 @@ func (w *inotifyNativeWatcher) handle(ctx context.Context, e inotifyEvent) bool 
 		// the watch is gone: the directory was removed, unmounted, or the watch was removed by the watcher
 		if known {
 			w.forget(e.wd, dir)
+		} else if _, ok := w.removed[e.wd]; ok {
+			// a watch the watcher removed: the late events come after this in the queue, so its timeout starts now,
+			// however long the events before took
+			w.removed[e.wd] = time.Now()
 		}
 		if e.wd == w.rootWD {
 			w.log.Error().Str("path", dir).Msg("the root of the tree is no longer watched, the watcher stops")
 			return false
 		}
+		return true
+	}
+	if _, ok := w.removed[e.wd]; !known && ok {
 		return true
 	}
 	if !known {
@@ -320,7 +342,13 @@ func (w *inotifyNativeWatcher) handle(ctx context.Context, e inotifyEvent) bool 
 	case e.mask&unix.IN_MOVED_TO != 0:
 		if isDir {
 			if m, ok := w.moves[e.cookie]; ok {
-				w.endMove(e.cookie, m)
+				if w.pruned(path) {
+					// e.g. a space root renamed for purging: it left the watched tree. A directory moved into the
+					// trash of a space has no IN_MOVED_TO, as the trash isn't watched, and leaves by the move timeout.
+					w.dropMove(e.cookie, m)
+				} else {
+					w.endMove(e.cookie, m)
+				}
 			}
 			// a directory moved in from outside the tree is new. For one moved within the tree, the walk updates the
 			// paths of its watches: the kernel returns the existing watch descriptor of a watched directory, see
@@ -350,10 +378,11 @@ func (w *inotifyNativeWatcher) scan(path string, action watcher.EventAction, isD
 	}()
 }
 
-// watchTree watches dir and every directory below it. It watches each directory before reading it, so that every
-// directory created in it meanwhile is either read or reported by an event. It returns whether it could watch dir.
+// watchTree watches dir and every directory below it, except for the pruned ones. It watches each directory before
+// reading it, so that every directory created in it meanwhile is either read or reported by an event. It returns
+// whether it watches dir: not if it can't, or if dir is pruned.
 func (w *inotifyNativeWatcher) watchTree(ctx context.Context, dir string) bool {
-	if ctx.Err() != nil || !w.addWatch(dir) {
+	if ctx.Err() != nil || (dir != w.root && w.pruned(dir)) || !w.addWatch(dir) {
 		return false
 	}
 	// on an error, ReadDir returns the entries it read before
@@ -437,6 +466,7 @@ func (w *inotifyNativeWatcher) reportFailures(msg string) {
 // forget removes the watch descriptor wd of dir from the maps.
 func (w *inotifyNativeWatcher) forget(wd int32, dir string) {
 	delete(w.paths, wd)
+	delete(w.moving, wd)
 	if w.wds[dir] == wd {
 		delete(w.wds, dir)
 	}
@@ -466,27 +496,53 @@ func (w *inotifyNativeWatcher) endMove(cookie uint32, m inotifyPendingMove) {
 	}
 }
 
-// expireMoves removes the watches of the directories that were moved away more than inotifyMoveTimeout ago without
-// an IN_MOVED_TO: they left the tree. Their IN_IGNORED removes them from the maps.
-func (w *inotifyNativeWatcher) expireMoves(now time.Time) {
-	for cookie, m := range w.moves {
-		if now.Sub(m.at) < inotifyMoveTimeout {
-			continue
-		}
-		w.endMove(cookie, m)
-		for _, wd := range m.wds {
-			if p, ok := w.paths[wd]; ok && isSubtreeOf(p, m.from) {
-				w.removeWatch(wd, p)
-			}
+// dropMove ends the pending move with cookie of a directory that left the watched tree, and removes the watches of
+// its subtree.
+func (w *inotifyNativeWatcher) dropMove(cookie uint32, m inotifyPendingMove) {
+	w.endMove(cookie, m)
+	for _, wd := range m.wds {
+		if p, ok := w.paths[wd]; ok && isSubtreeOf(p, m.from) {
+			w.removeWatch(wd, p)
 		}
 	}
 }
 
-// removeWatch removes the watch wd of dir.
+// expireMoves drops the moves of the directories that were moved away more than inotifyMoveTimeout ago without an
+// IN_MOVED_TO: they left the tree.
+func (w *inotifyNativeWatcher) expireMoves(now time.Time) {
+	for cookie, m := range w.moves {
+		if now.Sub(m.at) >= inotifyMoveTimeout {
+			w.dropMove(cookie, m)
+		}
+	}
+}
+
+// ignoredSubtrees returns a function that reports whether everything at and below path is ignored, see
+// Ignorer.IsIgnored: the internal directories of the storage and of its spaces, e.g. the trash, the metadata and the
+// uploads, and the spaces that are being purged. The space roots and the directories above them are ignored too, but
+// not what is below them.
+func ignoredSubtrees(i *ignore.Ignorer) func(path string) bool {
+	return func(path string) bool {
+		return i.IsChanges(path) || i.IsIndex(path) || i.IsUpload(path) || i.IsTrash(path) || i.IsMetadata(path) ||
+			i.IsTemporary(path) || i.IsPurging(path)
+	}
+}
+
+// removeWatch removes the watch wd of dir. Its events from now on are dropped, also the ones already queued, see
+// removed.
 func (w *inotifyNativeWatcher) removeWatch(wd int32, dir string) {
-	if _, err := unix.InotifyRmWatch(w.fd, uint32(wd)); err != nil {
-		// EINVAL: the watch is gone already, and its IN_IGNORED was lost or is still queued
-		w.forget(wd, dir)
+	// EINVAL: the watch is gone already, and its IN_IGNORED is still queued
+	_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
+	w.forget(wd, dir)
+	w.removed[wd] = time.Now()
+}
+
+// expireRemoved forgets the watches removed more than inotifyRemovedTimeout ago.
+func (w *inotifyNativeWatcher) expireRemoved(now time.Time) {
+	for wd, at := range w.removed {
+		if now.Sub(at) >= inotifyRemovedTimeout {
+			delete(w.removed, wd)
+		}
 	}
 }
 
