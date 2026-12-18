@@ -20,21 +20,16 @@ package gateway
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
-	"net/url"
-	"strings"
 
 	providerpb "github.com/cs3org/go-cs3apis/cs3/app/provider/v1beta1"
 	registry "github.com/cs3org/go-cs3apis/cs3/app/registry/v1beta1"
 	providerv1beta1 "github.com/cs3org/go-cs3apis/cs3/auth/provider/v1beta1"
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
-	ocmprovider "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	storageprovider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/auth/scope"
 	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
@@ -43,10 +38,6 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/token"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/pkg/errors"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/metadata"
 )
 
 func (s *svc) OpenInApp(ctx context.Context, req *gateway.OpenInAppRequest) (*providerpb.OpenInAppResponse, error) {
@@ -66,19 +57,9 @@ func (s *svc) OpenInApp(ctx context.Context, req *gateway.OpenInAppRequest) (*pr
 
 	fileInfo := statRes.Info
 
-	// The file is a share
+	// The file is a share: resolve the reference. A peer's app provider is
+	// never called, the resource must be reachable through a local mount.
 	if fileInfo.Type == storageprovider.ResourceType_RESOURCE_TYPE_REFERENCE {
-		uri, err := url.Parse(fileInfo.Target)
-		if err != nil {
-			return &providerpb.OpenInAppResponse{
-				Status: status.NewInternal(ctx, "gateway: error parsing target uri: "+fileInfo.Target),
-			}, nil
-		}
-		if uri.Scheme == "webdav" {
-			insecure, skipVerify := getGRPCConfig(req.Opaque)
-			return s.openFederatedShares(ctx, fileInfo.Target, req.ViewMode, req.App, insecure, skipVerify, "")
-		}
-
 		res, err := s.Stat(ctx, &storageprovider.StatRequest{
 			Ref: req.Ref,
 		})
@@ -97,59 +78,14 @@ func (s *svc) OpenInApp(ctx context.Context, req *gateway.OpenInAppRequest) (*pr
 	return s.openLocalResources(ctx, fileInfo, req.ViewMode, req.App, req.Opaque)
 }
 
-func (s *svc) openFederatedShares(ctx context.Context, targetURL string, vm gateway.OpenInAppRequest_ViewMode, app string,
-	insecure, skipVerify bool, nameQueries ...string) (*providerpb.OpenInAppResponse, error) {
-	log := appctx.GetLogger(ctx)
-	targetURL, err := appendNameQuery(targetURL, nameQueries...)
-	if err != nil {
-		return nil, err
-	}
-	ep, err := s.extractEndpointInfo(ctx, targetURL)
-	if err != nil {
-		return nil, err
-	}
-
-	ref := &storageprovider.Reference{Path: ep.filePath}
-	appProviderReq := &gateway.OpenInAppRequest{
-		Ref:      ref,
-		ViewMode: vm,
-		App:      app,
-	}
-
-	meshProvider, err := s.GetInfoByDomain(ctx, &ocmprovider.GetInfoByDomainRequest{
-		Domain: ep.endpoint,
-	})
-	if err != nil {
-		return nil, errors.Wrap(err, "gateway: error calling GetInfoByDomain")
-	}
-	var gatewayEP string
-	for _, s := range meshProvider.ProviderInfo.Services {
-		if strings.ToLower(s.Endpoint.Type.Name) == "gateway" {
-			gatewayEP = s.Endpoint.Path
-		}
-	}
-	log.Debug().Msgf("Forwarding OpenInApp request to: %s", gatewayEP)
-
-	conn, err := getConn(gatewayEP, insecure, skipVerify)
-	if err != nil {
-		log.Err(err).Msg("error connecting to remote reva")
-		return nil, errors.Wrap(err, "gateway: error connecting to remote reva")
-	}
-
-	gatewayClient := gateway.NewGatewayAPIClient(conn)
-	remoteCtx := ctxpkg.ContextSetToken(context.Background(), ep.token)
-	remoteCtx = metadata.AppendToOutgoingContext(remoteCtx, ctxpkg.TokenHeader, ep.token)
-
-	res, err := gatewayClient.OpenInApp(remoteCtx, appProviderReq)
-	if err != nil {
-		log.Err(err).Msg("error returned by remote OpenInApp call")
-		return nil, errors.Wrap(err, "gateway: error calling OpenInApp")
-	}
-	return res, nil
-}
-
 func (s *svc) openLocalResources(ctx context.Context, ri *storageprovider.ResourceInfo,
 	vm gateway.OpenInAppRequest_ViewMode, app string, opaque *typespb.Opaque) (*providerpb.OpenInAppResponse, error) {
+
+	if ri.GetType() == storageprovider.ResourceType_RESOURCE_TYPE_REFERENCE {
+		return &providerpb.OpenInAppResponse{
+			Status: status.NewInvalid(ctx, "gateway: can't open an unresolved reference"),
+		}, nil
+	}
 
 	accessToken, ok := ctxpkg.ContextGetToken(ctx)
 	if !ok || accessToken == "" {
@@ -317,25 +253,4 @@ func (s *svc) findAppProvider(ctx context.Context, ri *storageprovider.ResourceI
 	// provider for the given "app" parameters sent by the user
 	return nil, errtypes.InternalError(fmt.Sprintf("gateway: user requested app %q and we provided %d applications", app, len(res.Providers)))
 
-}
-
-func getGRPCConfig(opaque *typespb.Opaque) (bool, bool) {
-	if opaque == nil {
-		return false, false
-	}
-	_, insecure := opaque.Map["insecure"]
-	_, skipVerify := opaque.Map["skip-verify"]
-	return insecure, skipVerify
-}
-
-func getConn(host string, ins, skipverify bool) (*grpc.ClientConn, error) {
-	if ins {
-		return grpc.NewClient(host, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	}
-
-	// TODO(labkode): if in the future we want client-side certificate validation,
-	// we need to load the client cert here
-	tlsconf := &tls.Config{InsecureSkipVerify: skipverify}
-	creds := credentials.NewTLS(tlsconf)
-	return grpc.NewClient(host, grpc.WithTransportCredentials(creds))
 }
