@@ -244,6 +244,17 @@ func (h *DavHandler) Handler(s *svc) http.Handler {
 				return
 			}
 
+			// A legacy request has no share id in the URL, the id was added to the
+			// source above. The destination of a MOVE or COPY goes into the same share.
+			if dst := r.Header.Get(net.HeaderDestination); ok && dst != "" && (r.Method == MethodMove || r.Method == MethodCopy) {
+				routed, inside := ocmLegacyDestination(base, ocmshare, dst)
+				if !inside {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				r.Header.Set(net.HeaderDestination, routed)
+			}
+
 			ctx = ctxpkg.ContextSetToken(ctx, authRes.Token)
 			ctx = ctxpkg.ContextSetUser(ctx, authRes.User)
 			ctx = metadata.AppendToOutgoingContext(ctx, ctxpkg.TokenHeader, authRes.Token)
