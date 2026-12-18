@@ -193,8 +193,9 @@ func (h *sharesHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		response["recipientDisplayName"] = userRes.User.DisplayName
 	}
 
-	_ = json.NewEncoder(w).Encode(response)
+	// the status goes first: writing the body would send an implicit 200
 	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(response)
 }
 
 func getLocalUserID(user string) (id, provider string, err error) {
