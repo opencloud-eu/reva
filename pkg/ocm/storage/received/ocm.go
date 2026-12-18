@@ -144,6 +144,28 @@ func shareInfoFromReference(ref *provider.Reference) (*ocmpb.ShareId, string) {
 
 }
 
+// fileShareName returns the name a single-file share exposes in its path, if the remote-provided name is usable.
+func fileShareName(share *ocmpb.ReceivedShare) (string, bool) {
+	name := share.GetName()
+	if share.GetResourceType() != provider.ResourceType_RESOURCE_TYPE_FILE || name == "" || name == "." || name == ".." || strings.Contains(name, "/") { //nolint:staticcheck // see convertStatToResourceInfo
+		return "", false
+	}
+	return name, true
+}
+
+// resolveRelPath maps rel onto the remote resource; a single-file share only contains its root and its own name.
+// The uri of a file share is the file itself, so both are requested at the uri.
+func resolveRelPath(share *ocmpb.ReceivedShare, rel string) (string, error) {
+	if share.GetResourceType() != provider.ResourceType_RESOURCE_TYPE_FILE { //nolint:staticcheck // see convertStatToResourceInfo
+		return rel, nil
+	}
+	p := filepath.Clean("/" + rel)
+	if name, ok := fileShareName(share); p == "/" || ok && p == "/"+name {
+		return "/", nil
+	}
+	return "", errtypes.NotFound(rel)
+}
+
 func (d *driver) getWebDAVFromShare(ctx context.Context, forUser *userpb.UserId, shareID *ocmpb.ShareId) (*ocmpb.ReceivedShare, string, string, error) {
 	// TODO: we may want to cache the share
 	req := &ocmpb.GetReceivedOCMShareRequest{
@@ -196,6 +218,9 @@ func (d *driver) webdavClient(ctx context.Context, forUser *userpb.UserId, ref *
 	if err != nil {
 		return nil, nil, "", err
 	}
+	if rel, err = resolveRelPath(share, rel); err != nil {
+		return nil, nil, "", err
+	}
 
 	endpoint, err = url.PathUnescape(endpoint)
 	if err != nil {
@@ -214,6 +239,15 @@ func (d *driver) webdavClient(ctx context.Context, forUser *userpb.UserId, ref *
 	return c, share, rel, nil
 }
 
+// ownerRefusal keeps a 403 from the owner's instance a permission error. The
+// raw WebDAV error is no errtype, so the caller would get an internal error.
+func ownerRefusal(err error, msg string) error {
+	if gowebdav.IsErrCode(err, http.StatusForbidden) {
+		return errtypes.PermissionDenied(msg)
+	}
+	return err
+}
+
 func (d *driver) CreateDir(ctx context.Context, ref *provider.Reference) (*storage.CreateDirResult, error) {
 	client, _, rel, err := d.webdavClient(ctx, nil, ref)
 	if err != nil {
@@ -226,23 +260,23 @@ func (d *driver) CreateDir(ctx context.Context, ref *provider.Reference) (*stora
 }
 
 func (d *driver) Delete(ctx context.Context, ref *provider.Reference) (*storage.DeleteResult, error) {
-	client, _, rel, err := d.serviceWebdavClient(ctx, ref)
+	client, _, rel, err := d.writeClient(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
 	if err := client.RemoveAll(rel); err != nil {
-		return nil, err
+		return nil, ownerRefusal(err, "remote OCM delete denied")
 	}
 	return &storage.DeleteResult{}, nil
 }
 
 func (d *driver) TouchFile(ctx context.Context, ref *provider.Reference, markprocessing bool, mtime string) (*storage.TouchFileResult, error) {
-	client, share, rel, err := d.serviceWebdavClient(ctx, ref)
+	client, share, rel, err := d.writeClient(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
 	if err := client.Write(rel, []byte{}, 0); err != nil {
-		return nil, err
+		return nil, ownerRefusal(err, "remote OCM upload denied")
 	}
 	// report the node like a stat would, so the upload coordinator does not have to stat
 	// the new file on the remote instance
@@ -254,11 +288,14 @@ func (d *driver) TouchFile(ctx context.Context, ref *provider.Reference, markpro
 }
 
 func (d *driver) Move(ctx context.Context, oldRef, newRef *provider.Reference) (*storage.MoveResult, error) {
-	client, _, relOld, err := d.webdavClient(ctx, nil, oldRef)
+	client, share, relOld, err := d.webdavClient(ctx, nil, oldRef)
 	if err != nil {
 		return nil, err
 	}
 	_, relNew := shareInfoFromReference(newRef)
+	if relNew, err = resolveRelPath(share, relNew); err != nil {
+		return nil, err
+	}
 
 	return nil, client.Rename(relOld, relNew, false)
 }
@@ -282,6 +319,10 @@ func resourceID(share *ocmpb.ReceivedShare, p string) *provider.ResourceId {
 // gowebdav only keeps the base name, so "/a/b.txt" would come back as "/b.txt".
 func convertStatToResourceInfo(f fs.FileInfo, share *ocmpb.ReceivedShare, p string) (*provider.ResourceInfo, error) {
 	p = filepath.Join("/", p)
+	if n, ok := fileShareName(share); ok && p == "/" {
+		// the file of a file share is requested at the uri, its id stays the one built from its name
+		p = "/" + n
+	}
 	t := provider.ResourceType_RESOURCE_TYPE_FILE
 	if f.IsDir() {
 		t = provider.ResourceType_RESOURCE_TYPE_CONTAINER
@@ -308,7 +349,7 @@ func convertStatToResourceInfo(f fs.FileInfo, share *ocmpb.ReceivedShare, p stri
 	ri := provider.ResourceInfo{
 		Type:     t,
 		Id:       id,
-		MimeType: mime.Detect(f.IsDir(), f.Name()),
+		MimeType: mime.Detect(f.IsDir(), name),
 		Path:     name,
 		Name:     name,
 		Size:     uint64(f.Size()),

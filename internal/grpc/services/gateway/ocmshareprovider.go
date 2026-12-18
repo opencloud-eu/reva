@@ -290,11 +290,9 @@ func (s *svc) UpdateReceivedOCMShare(ctx context.Context, req *ocm.UpdateReceive
 	}
 	if getShareRes.Status.Code != rpc.Code_CODE_OK {
 		log.Error().Msg("gateway: error calling GetReceivedOCMShare")
+		// keep the status of the read, so a share that is not there stays not found
 		return &ocm.UpdateReceivedOCMShareResponse{
-			Status: &rpc.Status{
-				Code:    rpc.Code_CODE_INTERNAL,
-				Message: "gateway: error calling GetReceivedOCMShare",
-			},
+			Status: getShareRes.Status,
 		}, nil
 	}
 	share := getShareRes.Share
