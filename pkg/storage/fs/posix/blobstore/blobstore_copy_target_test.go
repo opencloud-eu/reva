@@ -10,6 +10,7 @@ import (
 
 	posixblobstore "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
 	posixhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
+	"github.com/rs/zerolog"
 )
 
 var _ = Describe("Blobstore with a copy target", func() {
@@ -23,7 +24,8 @@ var _ = Describe("Blobstore with a copy target", func() {
 		env, err = posixhelpers.NewTestEnv(map[string]interface{}{})
 		Expect(err).ToNot(HaveOccurred())
 
-		bs, err = posixblobstore.New(env.Root)
+		logger := zerolog.New(GinkgoWriter)
+		bs, err = posixblobstore.New(env.Root, &logger)
 		Expect(err).ToNot(HaveOccurred())
 	})
 

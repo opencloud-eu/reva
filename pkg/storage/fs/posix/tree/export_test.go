@@ -3,7 +3,13 @@
 
 package tree
 
-import "github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/usermapper"
+import (
+	"os"
+
+	"github.com/rs/zerolog"
+
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/usermapper"
+)
 
 // AssimilateForTest assimilates the given path like the watcher would after a change, for tests only.
 //
@@ -23,9 +29,8 @@ func (t *Tree) SetUserMapperForTest(um usermapper.Mapper) {
 	t.userMapper = um
 }
 
-// SetXattrSetForTest replaces the function with which the restore of a revision sets the xattrs it
-// keeps on the new file, for tests only: e.g. to fail setting an ACL, which needs a file system
-// that refuses it otherwise.
-func (t *Tree) SetXattrSetForTest(set func(path, name string, value []byte) error) {
-	t.xattrSet = set
+// SetKeepFileAttributesForTest replaces blobstore.KeepFileAttributes in the restore of a revision,
+// for tests only: e.g. to fail keeping an ACL, which needs a file system that refuses it otherwise.
+func (t *Tree) SetKeepFileAttributesForTest(keep func(target string, temp *os.File, log *zerolog.Logger) error) {
+	t.keepAttributesFunc = keep
 }
