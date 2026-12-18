@@ -70,7 +70,9 @@ func (s *service) updateAttestedShare(ctx context.Context, claims *notification.
 	}
 	if claims.Permissions != nil {
 		for _, permission := range *claims.Permissions {
-			if permission != "read" && permission != "write" {
+			switch permission {
+			case "read", "write", "create", "update":
+			default:
 				return status.NewUnimplemented(ctx, nil, "notification permission is not supported")
 			}
 		}
@@ -85,7 +87,10 @@ func (s *service) updateAttestedShare(ctx context.Context, claims *notification.
 	}
 	err := repo.UpdateReceivedShareByRemote(ctx, ref, func(received *ocm.ReceivedShare) ([]*ocm.Protocol, error) {
 		folder := received.GetResourceType() == provider.ResourceType_RESOURCE_TYPE_CONTAINER //nolint:staticcheck // CS3 compatibility field
-		perms := notificationPermissions(*claims.Permissions, folder)
+		perms, err := notificationPermissions(*claims.Permissions, folder)
+		if err != nil {
+			return nil, err
+		}
 		return updateWebDAVSnapshot(received.GetProtocols(), perms)
 	})
 	return remoteMutationStatus(ctx, err)
@@ -107,8 +112,9 @@ func updateWebDAVSnapshot(stored []*ocm.Protocol, permissions *ocm.SharePermissi
 	return nil, nil
 }
 
-func notificationPermissions(values []string, folder bool) *ocm.SharePermissions {
+func notificationPermissions(values []string, folder bool) (*ocm.SharePermissions, error) {
 	p := &provider.ResourcePermissions{}
+	var write, create, update bool
 	for _, permission := range values {
 		switch permission {
 		case "read":
@@ -119,14 +125,24 @@ func notificationPermissions(values []string, folder bool) *ocm.SharePermissions
 			p.ListRecycle = true
 			p.Stat = true
 		case "write":
-			p.InitiateFileUpload = true
-			p.RestoreRecycleItem = true
-			p.Move = folder
-			p.CreateContainer = folder
-			p.Delete = folder
+			write = true
+		case "create":
+			create = true
+		case "update":
+			update = true
 		}
 	}
-	return &ocm.SharePermissions{Permissions: p}
+	// A folder upload can both create and overwrite files. A file grant has
+	// no child resources to create.
+	if (!folder && create) || (folder && !write && create != update) {
+		return nil, errtypes.NotSupported("notification create and update rights are not representable")
+	}
+	p.InitiateFileUpload = write || update
+	p.RestoreRecycleItem = write
+	p.CreateContainer = folder && (write || create)
+	p.Move = folder && write
+	p.Delete = folder && write
+	return &ocm.SharePermissions{Permissions: p}, nil
 }
 
 func (s *service) deleteAttestedShare(ctx context.Context, claims *notification.Claims) *rpc.Status {
