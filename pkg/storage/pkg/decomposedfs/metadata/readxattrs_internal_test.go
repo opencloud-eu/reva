@@ -51,5 +51,6 @@ var _ = Describe("readXattrs", func() {
 			get(map[string]string{"user.a": "1"}, map[string]error{"user.gone": xattr.ENOATTR}))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(attribs).To(HaveKeyWithValue("user.a", []byte("1")))
+		Expect(attribs).ToNot(HaveKey("user.gone"))
 	})
 })
