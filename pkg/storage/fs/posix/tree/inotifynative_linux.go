@@ -105,6 +105,10 @@ type inotifyNativeWatcher struct {
 	firstFailure string
 	// seen holds the watch descriptors found by a rescan, to remove the ones of directories that are gone.
 	seen map[int32]struct{}
+	// kept counts the directories whose watches a rescan kept without renewing them, see keepInRescan, and firstKept
+	// names the first of them.
+	kept      int
+	firstKept string
 
 	rescanDue bool
 	// rescanReason is the reason of the first lost events since the last rescan, see inotifyNativeMetrics.rescans
@@ -420,6 +424,8 @@ func (w *inotifyNativeWatcher) watchTree(ctx context.Context, dir string) bool {
 	// on an error, ReadDir returns the entries it read before
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		// e.g. not readable since the watch was added: the walk doesn't reach what is below it
+		w.keepInRescan(dir)
 		w.log.Debug().Err(err).Str("path", dir).Msg("could not read a watched directory")
 	}
 	for _, e := range entries {
@@ -477,14 +483,40 @@ func (w *inotifyNativeWatcher) addWatch(dir string) bool {
 			w.firstFailure = dir
 		}
 		w.failures++
-	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR), errors.Is(err, unix.EACCES):
-		// gone again, replaced by a file or a symlink, or not readable: nothing to watch, also not in a retry
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+		// gone again, or replaced by a file or a symlink: nothing to watch, also not in a retry
 		delete(w.unwatched, dir)
 		w.log.Debug().Err(err).Str("path", dir).Msg("not watching a directory")
+	case errors.Is(err, unix.EACCES):
+		// not readable: nothing to watch, also not in a retry
+		delete(w.unwatched, dir)
+		w.keepInRescan(dir)
+		w.log.Debug().Err(err).Str("path", dir).Msg("not watching a directory")
 	default:
+		w.keepInRescan(dir)
 		w.log.Warn().Err(err).Str("path", dir).Msg("could not watch a directory")
 	}
 	return false
+}
+
+// keepInRescan keeps the watches of dir and below it in a rescan whose walk couldn't renew the watch of dir or couldn't
+// read dir, e.g. as dir isn't readable for a while: the watch still works, dir is still there, and the walk doesn't
+// reach what is below it. The rescan logs the directories it kept.
+func (w *inotifyNativeWatcher) keepInRescan(dir string) {
+	if w.seen == nil {
+		return
+	}
+	wds := w.subtree(dir)
+	if len(wds) == 0 {
+		return
+	}
+	for _, wd := range wds {
+		w.seen[wd] = struct{}{}
+	}
+	if w.kept == 0 {
+		w.firstKept = dir
+	}
+	w.kept++
 }
 
 // reportFailures logs the directories the last walk could not watch, if any, with msg.
@@ -570,8 +602,12 @@ func (w *inotifyNativeWatcher) dropMove(cookie uint32, m inotifyPendingMove) {
 }
 
 // expireMoves drops the moves of the directories that were moved away more than inotifyMoveTimeout ago without an
-// IN_MOVED_TO: they left the tree.
+// IN_MOVED_TO: they left the tree. Not while a rescan is due: the IN_MOVED_TO may have been lost, and the walk of the
+// rescan finds the directories that are still in the tree, see addWatch.
 func (w *inotifyNativeWatcher) expireMoves(now time.Time) {
+	if w.rescanDue {
+		return
+	}
 	for cookie, m := range w.moves {
 		if now.Sub(m.at) >= inotifyMoveTimeout {
 			w.dropMove(cookie, m)
@@ -668,6 +704,8 @@ func (w *inotifyNativeWatcher) rescanIfDue(ctx context.Context, now time.Time) {
 	if ctx.Err() != nil {
 		// stopped during the walk: what it hasn't seen isn't gone
 		w.seen = nil
+		w.kept = 0
+		w.firstKept = ""
 		return
 	}
 	for wd, p := range w.paths {
@@ -676,6 +714,13 @@ func (w *inotifyNativeWatcher) rescanIfDue(ctx context.Context, now time.Time) {
 		}
 	}
 	w.seen = nil
+	if w.kept > 0 {
+		// not a new rescan: a directory that stays unreadable would make one every inotifyRescanMaxInterval
+		w.log.Warn().Int("directories", w.kept).Str("first", w.firstKept).
+			Msg("could not renew the watches of directories in a rescan, kept them: directories created below them while events were lost are not watched")
+		w.kept = 0
+		w.firstKept = ""
+	}
 	w.reportFailures("could not watch directories in a rescan, changes in them are not picked up until they can be watched")
 	w.metrics.walkDuration.WithLabelValues("rescan").Observe(time.Since(start).Seconds())
 	w.log.Info().Int("watches", len(w.paths)).Dur("duration", time.Since(start)).Msg("rescanned the watches")

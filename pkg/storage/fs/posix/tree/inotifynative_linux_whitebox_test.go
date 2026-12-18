@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -817,6 +818,74 @@ var _ = Describe("inotify-native watcher", func() {
 			w.expireRemoved(time.Now())
 			Expect(w.handle(ctx, inotifyEvent{wd: subWD, mask: unix.IN_CLOSE_WRITE, name: "g"})).To(BeTrue())
 			Expect(w.rescanDue).To(BeFalse())
+		})
+
+		It("keeps a directory moved within the tree watched while a rescan is due, whose IN_MOVED_TO may be lost", func() {
+			Expect(os.MkdirAll(filepath.Join(root, "a", "sub"), 0700)).To(Succeed())
+			Expect(w.watchTree(ctx, root)).To(BeTrue())
+			aWD, subWD := w.wds[filepath.Join(root, "a")], w.wds[filepath.Join(root, "a", "sub")]
+			Expect(os.Rename(filepath.Join(root, "a"), filepath.Join(root, "b"))).To(Succeed())
+
+			// the IN_MOVED_TO was lost in the overflow
+			Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 30, name: "a"})).To(BeTrue())
+			Expect(w.handle(ctx, inotifyEvent{wd: -1, mask: unix.IN_Q_OVERFLOW})).To(BeTrue())
+			w.expireMoves(time.Now().Add(2 * inotifyMoveTimeout))
+			Expect(w.paths).To(HaveKey(aWD))
+			Expect(w.paths).To(HaveKey(subWD))
+
+			w.rescanIfDue(ctx, time.Now())
+			Expect(w.paths).To(HaveKeyWithValue(aWD, filepath.Join(root, "b")))
+			Expect(w.paths).To(HaveKeyWithValue(subWD, filepath.Join(root, "b", "sub")))
+			Expect(w.moving).To(BeEmpty())
+			w.expireMoves(time.Now().Add(2 * inotifyMoveTimeout))
+			Expect(w.moves).To(BeEmpty())
+			Expect(w.paths).To(HaveKey(subWD))
+		})
+
+		DescribeTable("keeps the watches a rescan can't renew, e.g. of a directory that isn't readable for a while, and the ones below them",
+			func(locked func(path string) bool, err error) {
+				Expect(os.MkdirAll(filepath.Join(root, "locked", "sub"), 0700)).To(Succeed())
+				Expect(os.MkdirAll(filepath.Join(root, "other"), 0700)).To(Succeed())
+				Expect(w.watchTree(ctx, root)).To(BeTrue())
+				before := maps.Clone(w.paths)
+				w.addWatchFunc = func(fd int, path string, mask uint32) (int, error) {
+					if locked(path) {
+						return -1, err
+					}
+					return unix.InotifyAddWatch(fd, path, mask)
+				}
+
+				w.requestRescan("overflow")
+				w.rescanIfDue(ctx, time.Now())
+				Expect(w.paths).To(Equal(before))
+				Expect(w.kept).To(BeZero())
+			},
+			Entry("a directory below the root", func(path string) bool { return filepath.Base(path) == "locked" }, unix.EACCES),
+			Entry("the root", func(path string) bool { return path == root }, unix.EACCES),
+			Entry("a directory below the root, with another error", func(path string) bool { return filepath.Base(path) == "locked" }, unix.EIO),
+		)
+
+		It("keeps the watches below a directory a rescan can watch but not read", func() {
+			if os.Geteuid() == 0 {
+				Skip("root reads every directory")
+			}
+			locked := filepath.Join(root, "locked")
+			Expect(os.MkdirAll(filepath.Join(locked, "sub"), 0700)).To(Succeed())
+			Expect(w.watchTree(ctx, root)).To(BeTrue())
+			before := maps.Clone(w.paths)
+			DeferCleanup(os.Chmod, locked, os.FileMode(0700))
+			w.addWatchFunc = func(fd int, path string, mask uint32) (int, error) {
+				wd, err := unix.InotifyAddWatch(fd, path, mask)
+				if path == locked {
+					// not readable between the watch and the read
+					Expect(os.Chmod(locked, 0)).To(Succeed())
+				}
+				return wd, err
+			}
+
+			w.requestRescan("overflow")
+			w.rescanIfDue(ctx, time.Now())
+			Expect(w.paths).To(Equal(before))
 		})
 
 		It("rescans after an event of an unknown watch", func() {
