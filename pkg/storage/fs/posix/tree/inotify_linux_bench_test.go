@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
@@ -66,6 +67,7 @@ func BenchmarkWatchStartup(b *testing.B) {
 						pruned:       func(string) bool { return false },
 						assimilate:   func(string) error { return nil },
 						addWatchFunc: unix.InotifyAddWatch,
+						metrics:      newInotifyNativeMetrics(promauto.With(nil)),
 					}
 				}, goHeap)
 			})

@@ -11,11 +11,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
@@ -74,6 +77,8 @@ type inotifyNativeWatcher struct {
 	pruned func(path string) bool
 	// addWatchFunc is unix.InotifyAddWatch; specs replace it to reach the limit of watches
 	addWatchFunc func(fd int, path string, mask uint32) (int, error)
+	// metrics is defaultInotifyNativeMetrics; specs use their own
+	metrics *inotifyNativeMetrics
 
 	fd     int
 	root   string
@@ -99,9 +104,16 @@ type inotifyNativeWatcher struct {
 	// seen holds the watch descriptors found by a rescan, to remove the ones of directories that are gone.
 	seen map[int32]struct{}
 
-	rescanDue     bool
+	rescanDue bool
+	// rescanReason is the reason of the first lost events since the last rescan, see inotifyNativeMetrics.rescans
+	rescanReason  string
 	nextRescan    time.Time
 	rescanBackoff time.Duration
+	// reportedWatches and reportedUnwatched are this watcher's shares of the gauges watches and unwatched of its
+	// metrics.
+	reportedWatches   int
+	reportedUnwatched int
+
 	// rescanning is closed when the last id cache warmup of a rescan is done.
 	rescanning chan struct{}
 }
@@ -133,6 +145,7 @@ func newInotifyNativeWatcher(tree *Tree, o *options.Options, log *zerolog.Logger
 			return tree.WarmupIDCache(root, true, false)
 		},
 		addWatchFunc: unix.InotifyAddWatch,
+		metrics:      defaultInotifyNativeMetrics,
 	}, nil
 }
 
@@ -147,6 +160,8 @@ func (w *inotifyNativeWatcher) Watch(ctx context.Context, root string, watching 
 	// as a non-blocking file, reads go through the runtime's poller, and Close ends a pending Read
 	f := os.NewFile(uintptr(fd), "inotify")
 	w.init(fd)
+	// also when it stops during the walk at startup
+	defer w.clearGauges()
 	root = filepath.Clean(root)
 	w.root = root
 
@@ -175,6 +190,7 @@ func (w *inotifyNativeWatcher) Watch(ctx context.Context, root string, watching 
 		return
 	}
 	w.rootWD = w.wds[root]
+	w.metrics.walkDuration.WithLabelValues("startup").Observe(time.Since(start).Seconds())
 	w.reportFailures("could not watch directories at startup, changes in them are not picked up until they can be watched")
 	w.log.Info().Str("path", root).Int("watches", len(w.paths)).Dur("duration", time.Since(start)).Msg("watching")
 	watching()
@@ -206,6 +222,7 @@ func (w *inotifyNativeWatcher) Watch(ctx context.Context, root string, watching 
 			w.expireRemoved(now)
 			w.retryUnwatched(ctx, now)
 			w.rescanIfDue(ctx, now)
+			w.updateGauges()
 		case <-stats:
 			w.logStats()
 		}
@@ -277,9 +294,11 @@ func parseInotifyEvents(b []byte) ([]inotifyEvent, error) {
 func (w *inotifyNativeWatcher) handle(ctx context.Context, e inotifyEvent) bool {
 	if e.mask&unix.IN_Q_OVERFLOW != 0 {
 		w.log.Warn().Msg("the inotify event queue overflowed, events were lost, the tree will be rescanned")
-		w.rescanDue = true
+		w.metrics.overflows.Inc()
+		w.requestRescan("overflow")
 		return true
 	}
+	w.metrics.countEvent(e.mask)
 	dir, known := w.paths[e.wd]
 	if e.mask&unix.IN_IGNORED != 0 {
 		// the watch is gone: the directory was removed, unmounted, or the watch was removed by the watcher
@@ -302,7 +321,7 @@ func (w *inotifyNativeWatcher) handle(ctx context.Context, e inotifyEvent) bool 
 	if !known {
 		w.log.Warn().Int32("wd", e.wd).Uint32("mask", e.mask).Str("name", e.name).
 			Msg("inotify event of an unknown watch, the tree will be rescanned")
-		w.rescanDue = true
+		w.requestRescan("unknown_watch")
 		return true
 	}
 	if e.mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF|unix.IN_UNMOUNT) != 0 {
@@ -382,7 +401,12 @@ func (w *inotifyNativeWatcher) scan(path string, action watcher.EventAction, isD
 // reading it, so that every directory created in it meanwhile is either read or reported by an event. It returns
 // whether it watches dir: not if it can't, or if dir is pruned.
 func (w *inotifyNativeWatcher) watchTree(ctx context.Context, dir string) bool {
-	if ctx.Err() != nil || (dir != w.root && w.pruned(dir)) || !w.addWatch(dir) {
+	if ctx.Err() != nil || (dir != w.root && w.pruned(dir)) {
+		return false
+	}
+	watched := w.addWatch(dir)
+	w.updateGauges()
+	if !watched {
 		return false
 	}
 	// on an error, ReadDir returns the entries it read before
@@ -596,7 +620,9 @@ func (w *inotifyNativeWatcher) rescanIfDue(ctx context.Context, now time.Time) {
 		// quiet for a while
 		w.rescanBackoff = inotifyRescanMinInterval
 	}
+	w.metrics.rescans.WithLabelValues(w.rescanReason).Inc()
 	w.rescanDue = false
+	w.rescanReason = ""
 	w.nextRescan = now.Add(w.rescanBackoff)
 	w.rescanBackoff = min(2*w.rescanBackoff, inotifyRescanMaxInterval)
 
@@ -616,6 +642,7 @@ func (w *inotifyNativeWatcher) rescanIfDue(ctx context.Context, now time.Time) {
 	}
 	w.seen = nil
 	w.reportFailures("could not watch directories in a rescan, changes in them are not picked up until they can be watched")
+	w.metrics.walkDuration.WithLabelValues("rescan").Observe(time.Since(start).Seconds())
 	w.log.Info().Int("watches", len(w.paths)).Dur("duration", time.Since(start)).Msg("rescanned the watches")
 
 	done := make(chan struct{})
@@ -628,10 +655,83 @@ func (w *inotifyNativeWatcher) rescanIfDue(ctx context.Context, now time.Time) {
 	}()
 }
 
+// requestRescan makes the next tick rescan the tree, as events were lost for reason, see
+// inotifyNativeMetrics.rescans.
+func (w *inotifyNativeWatcher) requestRescan(reason string) {
+	if !w.rescanDue {
+		w.rescanReason = reason
+	}
+	w.rescanDue = true
+}
+
+// updateGauges brings this watcher's shares of the gauges up to date. It runs for every directory of a walk, so that
+// the gauges also grow during a long walk at startup, and on every tick.
+func (w *inotifyNativeWatcher) updateGauges() {
+	w.metrics.watches.Add(float64(len(w.paths) - w.reportedWatches))
+	w.reportedWatches = len(w.paths)
+	w.metrics.unwatched.Add(float64(len(w.unwatched) - w.reportedUnwatched))
+	w.reportedUnwatched = len(w.unwatched)
+}
+
+// clearGauges removes this watcher's shares from the gauges, when it stops.
+func (w *inotifyNativeWatcher) clearGauges() {
+	w.metrics.watches.Sub(float64(w.reportedWatches))
+	w.metrics.unwatched.Sub(float64(w.reportedUnwatched))
+	w.reportedWatches, w.reportedUnwatched = 0, 0
+}
+
+// countEvent counts an event with mask in events, if it is of one of the types the watcher asks for.
+func (m *inotifyNativeMetrics) countEvent(mask uint32) {
+	var t string
+	switch {
+	case mask&unix.IN_CREATE != 0:
+		t = "create"
+	case mask&unix.IN_MOVED_FROM != 0:
+		t = "moved_from"
+	case mask&unix.IN_MOVED_TO != 0:
+		t = "moved_to"
+	case mask&unix.IN_CLOSE_WRITE != 0:
+		t = "close_write"
+	case mask&unix.IN_DELETE != 0:
+		t = "delete"
+	default:
+		return
+	}
+	m.events.WithLabelValues(t).Inc()
+}
+
+// inotifyWatchLimit returns the limit of inotify watches for the user of this process: the lower of
+// fs.inotify.max_user_watches, the limit of the initial user namespace, and user.max_inotify_watches, the one of the
+// user namespace of the process, e.g. of a container, which can only be lower. Watches of all processes of the user
+// count against it.
+func inotifyWatchLimit() (int, error) {
+	limit, err := readProcFile("sys/fs/inotify/max_user_watches")
+	if err != nil {
+		return 0, err
+	}
+	if ns, err := readProcFile("sys/user/max_inotify_watches"); err == nil && ns < limit {
+		limit = ns
+	}
+	return limit, nil
+}
+
+// inotifyMaxUserWatches is the limit of inotify watches, see inotifyWatchLimit, read when the metrics are collected.
+// It is linux-only, unlike the other metrics of the watcher in metrics.go.
+var inotifyMaxUserWatches = promauto.NewGaugeFunc(prometheus.GaugeOpts{
+	Name: "reva_inotify_max_user_watches",
+	Help: "The limit of inotify watches of the user of this process, shared by all its processes: the lower of fs.inotify.max_user_watches and user.max_inotify_watches of its user namespace",
+}, func() float64 {
+	limit, err := inotifyWatchLimit()
+	if err != nil {
+		return math.NaN()
+	}
+	return float64(limit)
+})
+
 // logStats logs the number of watches in use.
 func (w *inotifyNativeWatcher) logStats() {
 	ev := w.log.Info().Int("watches", len(w.paths)).Int("unwatched", len(w.unwatched))
-	if limit, err := readProcFile("sys/fs/inotify/max_user_watches"); err == nil {
+	if limit, err := inotifyWatchLimit(); err == nil {
 		ev = ev.Int("max_user_watches", limit)
 	}
 	ev.Msg("Inotify usage stats")

@@ -21,7 +21,10 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
@@ -105,6 +108,7 @@ func newTestInotifyNativeWatcher(rec *nativeRecorder) *inotifyNativeWatcher {
 		pruned:       func(string) bool { return false },
 		assimilate:   rec.assimilate,
 		addWatchFunc: unix.InotifyAddWatch,
+		metrics:      newInotifyNativeMetrics(promauto.With(nil)),
 	}
 }
 
@@ -149,6 +153,7 @@ func TestInotifyNativeWatchLimitChild(t *testing.T) {
 		pruned:       func(string) bool { return false },
 		assimilate:   rec.assimilate,
 		addWatchFunc: unix.InotifyAddWatch,
+		metrics:      newInotifyNativeMetrics(promauto.With(nil)),
 	}
 	before := testutil.ToFloat64(inotifyWatchFailures)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -177,6 +182,15 @@ func TestInotifyNativeWatchLimitChild(t *testing.T) {
 			t.Fatal("a file in the root was not reported")
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if limit, err := inotifyWatchLimit(); err != nil || limit != 5 {
+		t.Errorf("expected the limit of the user namespace, 5, got %d (%v)", limit, err)
+	}
+	if got := testutil.ToFloat64(w.metrics.watches); got != 5 {
+		t.Errorf("expected 5 watches in the gauge, got %v", got)
+	}
+	if got := testutil.ToFloat64(w.metrics.unwatched); got != 6 {
+		t.Errorf("expected 6 directories to retry in the gauge, got %v", got)
 	}
 	cancel()
 	<-done
@@ -900,9 +914,145 @@ var _ = Describe("inotify-native watcher", func() {
 			}).Should(Equal([]string{root}))
 
 			By("not again before the backoff has passed")
-			w.rescanDue = true
+			w.requestRescan("overflow")
 			w.rescanIfDue(context.Background(), time.Now())
 			Expect(w.rescanDue).To(BeTrue())
+		})
+	})
+
+	Describe("metrics", func() {
+		// run starts w on dir and returns a func that stops it
+		run := func(w *inotifyNativeWatcher, dir string) (stop func()) {
+			ctx, cancel := context.WithCancel(context.Background())
+			ready := make(chan struct{})
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				w.Watch(ctx, dir, sync.OnceFunc(func() { close(ready) }))
+			}()
+			Eventually(ready).WithTimeout(5 * time.Second).Should(BeClosed())
+			stop = sync.OnceFunc(func() {
+				cancel()
+				Eventually(stopped).WithTimeout(5 * time.Second).Should(BeClosed())
+			})
+			DeferCleanup(stop)
+			return stop
+		}
+
+		It("reports its watches and the startup walk, and removes its share when it stops", func() {
+			Expect(os.MkdirAll(filepath.Join(root, "a", "b"), 0700)).To(Succeed())
+			Expect(os.Mkdir(filepath.Join(root, "c"), 0700)).To(Succeed())
+			w := newTestInotifyNativeWatcher(rec)
+
+			stop := run(w, root)
+			Expect(testutil.ToFloat64(w.metrics.watches)).To(Equal(4.0))
+			Expect(histogramCount(w.metrics.walkDuration, "startup")).To(Equal(uint64(1)))
+
+			Expect(os.Remove(filepath.Join(root, "c"))).To(Succeed())
+			// on the next tick
+			Eventually(func() float64 { return testutil.ToFloat64(w.metrics.watches) }).WithTimeout(3 * time.Second).Should(Equal(3.0))
+
+			stop()
+			Expect(testutil.ToFloat64(w.metrics.watches)).To(BeZero())
+		})
+
+		It("adds up the shares of several watchers", func() {
+			other := GinkgoT().TempDir()
+			Expect(os.Mkdir(filepath.Join(root, "a"), 0700)).To(Succeed())
+			Expect(os.Mkdir(filepath.Join(other, "b"), 0700)).To(Succeed())
+			m := newInotifyNativeMetrics(promauto.With(nil))
+			w1, w2 := newTestInotifyNativeWatcher(rec), newTestInotifyNativeWatcher(rec)
+			w1.metrics, w2.metrics = m, m
+
+			stop1 := run(w1, root)
+			run(w2, other)
+			Expect(testutil.ToFloat64(m.watches)).To(Equal(4.0))
+			stop1()
+			Expect(testutil.ToFloat64(m.watches)).To(Equal(2.0))
+		})
+
+		It("reports the limit of watches", func() {
+			limit, err := inotifyWatchLimit()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(testutil.ToFloat64(inotifyMaxUserWatches)).To(Equal(float64(limit)))
+			fsLimit, err := readProcFile("sys/fs/inotify/max_user_watches")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(limit).To(BeNumerically("<=", fsLimit))
+		})
+
+		Describe("of a watcher driven by the spec", func() {
+			var w *inotifyNativeWatcher
+			ctx := context.Background()
+
+			BeforeEach(func() {
+				fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+				Expect(err).ToNot(HaveOccurred())
+				DeferCleanup(func() { _ = unix.Close(fd) })
+				w = newTestInotifyNativeWatcher(rec)
+				w.init(fd)
+				w.root = root
+			})
+
+			It("reports the directories waiting for a retry, also during the walk, until a retry watches them or finds them gone", func() {
+				Expect(os.MkdirAll(filepath.Join(root, "limited1"), 0700)).To(Succeed())
+				Expect(os.MkdirAll(filepath.Join(root, "limited2"), 0700)).To(Succeed())
+				w.addWatchFunc = limitedAddWatch
+				Expect(w.watchTree(ctx, root)).To(BeTrue())
+				Expect(testutil.ToFloat64(w.metrics.unwatched)).To(Equal(2.0))
+				Expect(testutil.ToFloat64(w.metrics.watches)).To(Equal(1.0))
+
+				// the limit is lifted: the retry watches limited2, and finds limited1 gone
+				Expect(os.Remove(filepath.Join(root, "limited1"))).To(Succeed())
+				w.addWatchFunc = unix.InotifyAddWatch
+				w.retryUnwatched(ctx, time.Now())
+				w.updateGauges()
+				Expect(testutil.ToFloat64(w.metrics.unwatched)).To(BeZero())
+				Expect(testutil.ToFloat64(w.metrics.watches)).To(Equal(2.0))
+
+				w.clearGauges()
+				Expect(testutil.ToFloat64(w.metrics.unwatched)).To(BeZero())
+				Expect(testutil.ToFloat64(w.metrics.watches)).To(BeZero())
+			})
+
+			It("counts the events by type", func() {
+				Expect(w.watchTree(ctx, root)).To(BeTrue())
+				w.rootWD = w.wds[root]
+				types := map[string]uint32{
+					"create":      unix.IN_CREATE,
+					"moved_from":  unix.IN_MOVED_FROM,
+					"moved_to":    unix.IN_MOVED_TO,
+					"close_write": unix.IN_CLOSE_WRITE,
+					"delete":      unix.IN_DELETE,
+				}
+				for _, mask := range types {
+					Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: mask, name: "f"})).To(BeTrue())
+				}
+				// not counted: the watch of a directory is gone
+				Expect(w.handle(ctx, inotifyEvent{wd: w.rootWD, mask: unix.IN_DELETE_SELF})).To(BeFalse())
+				for t := range types {
+					Expect(testutil.ToFloat64(w.metrics.events.WithLabelValues(t))).To(Equal(1.0), t)
+				}
+				Expect(testutil.CollectAndCount(w.metrics.events)).To(Equal(len(types)))
+			})
+
+			It("counts overflows, and rescans by the reason of the first lost events", func() {
+				Expect(w.watchTree(ctx, root)).To(BeTrue())
+				w.rootWD = w.wds[root]
+				Expect(w.handle(ctx, inotifyEvent{wd: -1, mask: unix.IN_Q_OVERFLOW})).To(BeTrue())
+				Expect(w.handle(ctx, inotifyEvent{wd: -1, mask: unix.IN_Q_OVERFLOW})).To(BeTrue())
+				Expect(w.handle(ctx, inotifyEvent{wd: 9999, mask: unix.IN_CREATE, name: "x"})).To(BeTrue())
+				Expect(testutil.ToFloat64(w.metrics.overflows)).To(Equal(2.0))
+				// one rescan covers them all
+				w.rescanIfDue(ctx, time.Now())
+				Expect(testutil.ToFloat64(w.metrics.rescans.WithLabelValues("overflow"))).To(Equal(1.0))
+				Expect(testutil.ToFloat64(w.metrics.rescans.WithLabelValues("unknown_watch"))).To(BeZero())
+				Expect(histogramCount(w.metrics.walkDuration, "rescan")).To(Equal(uint64(1)))
+
+				Eventually(w.rescanning).Should(BeClosed())
+				Expect(w.handle(ctx, inotifyEvent{wd: 9999, mask: unix.IN_CREATE, name: "x"})).To(BeTrue())
+				w.rescanIfDue(ctx, time.Now().Add(inotifyRescanMaxInterval+inotifyRescanMinInterval))
+				Expect(testutil.ToFloat64(w.metrics.rescans.WithLabelValues("unknown_watch"))).To(Equal(1.0))
+			})
 		})
 	})
 
@@ -938,3 +1088,10 @@ var _ = Describe("inotify-native watcher", func() {
 		})
 	})
 })
+
+// histogramCount returns the number of observations of the histogram of h with the label value.
+func histogramCount(h *prometheus.HistogramVec, label string) uint64 {
+	var m dto.Metric
+	Expect(h.WithLabelValues(label).(prometheus.Histogram).Write(&m)).To(Succeed())
+	return m.GetHistogram().GetSampleCount()
+}
