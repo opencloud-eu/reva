@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
@@ -20,6 +21,7 @@ import (
 	posixhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/mock"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -107,7 +109,8 @@ var _ = Describe("PrepareUpload on posix", func() {
 
 		// the test env mocks the blobstore; let it write through the real posix blobstore
 		BeforeEach(func() {
-			bs, err := posixblobstore.New(env.Root)
+			logger := zerolog.New(GinkgoWriter)
+			bs, err := posixblobstore.New(env.Root, &logger)
 			Expect(err).ToNot(HaveOccurred())
 			env.Blobstore.EXPECT().Upload(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(bs.Upload).Maybe()
 			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(bs.UploadFromReader).Maybe()
@@ -222,6 +225,30 @@ var _ = Describe("PrepareUpload on posix", func() {
 			id, err := n.ProcessingID(env.Ctx)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(id).To(Equal("session-new"))
+		})
+
+		// https://github.com/opencloud-eu/reva/issues/1153: the upload keeps the mode of the file
+		// it replaces, which here is the one created for it
+		It("gives the uploaded file the mode of the upload sessions' files", func() {
+			DeferCleanup(syscall.Umask, syscall.Umask(0o022))
+			logger := zerolog.New(GinkgoWriter)
+			bs, err := posixblobstore.New(env.Root, &logger)
+			Expect(err).ToNot(HaveOccurred())
+			env.Blobstore.EXPECT().Upload(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(bs.Upload).Maybe()
+
+			content := []byte("new content")
+			info.Size = int64(len(content))
+			_, err = env.Fs.PrepareUpload(env.Ctx, createRef, "session-new", info)
+			Expect(err).ToNot(HaveOccurred())
+			staged := filepath.Join(env.Root, "staged-session-new")
+			Expect(os.WriteFile(staged, content, 0664)).To(Succeed())
+			Expect(env.Fs.CommitUpload(env.Ctx, createRef, "session-new", storage.UploadSource{Path: staged, Length: info.Size})).To(Succeed())
+
+			n := byName()
+			Expect(os.ReadFile(n.InternalPath())).To(Equal(content))
+			fi, err := os.Stat(n.InternalPath())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fi.Mode().Perm()).To(Equal(os.FileMode(0644)))
 		})
 
 		It("leaves a file that took the name meanwhile alone", func() {

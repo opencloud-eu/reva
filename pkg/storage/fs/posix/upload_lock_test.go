@@ -50,7 +50,8 @@ func newUploadLockEnv(t *testing.T) *posixhelpers.TestEnv {
 	env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything).Return(
 		&provider.ResourcePermissions{Stat: true, ListContainer: true, CreateContainer: true,
 			InitiateFileUpload: true, InitiateFileDownload: true, Delete: true, Move: true, GetPath: true, AddGrant: true}, nil)
-	bs, err := blobstore.New(env.Root)
+	bsLog := zerolog.New(zerolog.NewTestWriter(t))
+	bs, err := blobstore.New(env.Root, &bsLog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +187,8 @@ func TestUploadScanStress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bs, err := blobstore.New(env.Root)
+	bsLog := zerolog.New(zerolog.NewTestWriter(t))
+	bs, err := blobstore.New(env.Root, &bsLog)
 	if err != nil {
 		t.Fatal(err)
 	}
