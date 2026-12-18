@@ -72,15 +72,15 @@ func TestSignedInviteReplayStoresOneContact(t *testing.T) {
 		_, _ = w.Write(jwks)
 	})
 
-	owner := &userpb.UserId{OpaqueId: "inviter", Idp: "local.example"}
+	const receiverAuthority = "receiver.example:8443"
+	const receiver = "https://" + receiverAuthority
+	owner := &userpb.UserId{OpaqueId: "inviter", Idp: receiver}
 	g := &inviteReplayGateway{owner: owner}
 	gatewayID := "passthrough:///signed-invite-replay"
 	pool.GetSelector("GatewaySelector", gatewayID, func(grpc.ClientConnInterface) gateway.GatewayAPIClient { return g })
 	t.Cleanup(func() { pool.RemoveSelector("GatewaySelector" + gatewayID) })
 	log := zerolog.Nop()
 	require.NoError(t, sharedconf.Decode(map[string]any{"jwt_secret": "test-invite-replay-secret"}))
-	const receiverAuthority = "receiver.example:8443"
-	const receiver = "https://" + receiverAuthority
 	manager, err := New(map[string]any{
 		"driver": "json", "gatewaysvc": gatewayID, "provider_domain": receiverAuthority,
 		"drivers": map[string]any{"json": map[string]any{"file": filepath.Join(t.TempDir(), "invites.json")}},
@@ -96,7 +96,7 @@ func TestSignedInviteReplayStoresOneContact(t *testing.T) {
 	}, &log)
 	require.NoError(t, err)
 	body, err := json.Marshal(map[string]string{
-		"token": token.GetToken(), "recipientProvider": authority, "userID": "recipient@peer.example", "name": "Recipient",
+		"token": token.GetToken(), "recipientProvider": authority, "userID": "recipient@peer-directory@https://" + authority, "name": "Recipient",
 	})
 	require.NoError(t, err)
 	request := httptest.NewRequest(http.MethodPost, receiver+"/ocm/invite-accepted", bytes.NewReader(body))
@@ -117,13 +117,14 @@ func TestSignedInviteReplayStoresOneContact(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, contacts, 1)
 	require.Equal(t, authority, contacts[0].GetId().GetIdp())
+	require.Equal(t, "recipient@peer-directory@https://"+authority, contacts[0].GetId().GetOpaqueId())
 	require.EqualValues(t, 2, discoveries.Load())
 	require.EqualValues(t, 2, keyFetches.Load())
 
 	removal, err := json.Marshal(map[string]any{
 		"notificationType": "CONTACT_REMOVED", "senderDomain": authority, "shareType": "user",
 		"notification": map[string]any{"user": map[string]string{
-			"userId": "recipient@peer.example@" + authority, "targetUserId": "inviter@local.example@" + receiverAuthority,
+			"userId": "recipient@peer-directory@" + authority, "targetUserId": "inviter@" + receiverAuthority + "@" + receiverAuthority,
 		}},
 	})
 	require.NoError(t, err)

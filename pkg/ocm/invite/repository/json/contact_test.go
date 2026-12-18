@@ -164,7 +164,7 @@ func TestFailedRemovalCanBeRetried(t *testing.T) {
 	model, unlock, err := mgr.loadLocked(ctx)
 	require.NoError(t, err)
 	model.File = t.TempDir() // a directory cannot be replaced by the data file
-	receipt, err := model.deleteRemoteUser(owner, actor)
+	receipt, err := model.deleteRemoteUser(owner, actor, invite.ContactRemovalOptions{})
 	unlock()
 	require.Error(t, err)
 	require.Nil(t, receipt)
