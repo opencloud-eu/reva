@@ -1243,7 +1243,9 @@ func (t *Tree) handleUnseenDelete(path string) bool {
 
 	t.log.Info().Str("path", path).Str("spaceID", spaceID).Str("nodeID", id).Msg("handling an item deleted while unwatched")
 	if err := t.HandleFileDelete(path, true); err != nil {
+		// it may have failed before it forgot the items below path: those are handled on their own then
 		t.log.Error().Err(err).Str("path", path).Msg("could not handle an item deleted while unwatched")
+		return false
 	}
 	return true
 }
