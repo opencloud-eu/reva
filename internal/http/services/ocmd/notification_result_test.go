@@ -172,6 +172,58 @@ func TestSignedContactNotificationResult(t *testing.T) {
 	testSignedResults(t, h, body, "contact")
 }
 
+func TestSignedNotificationControls(t *testing.T) {
+	h := &notifHandler{signatures: &inboundSignatures{endpoint: notificationEndpoint}}
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{
+			name: "collection request",
+			body: `{"notificationType":"REQUEST_SHARE","senderDomain":"sender.example","shareType":"user",
+				"resourceType":"collection","collectionId":"group","notification":{"collection":{
+				"owner":"owner@receiver.example","shareWith":"a@sender.example","permissions":["read"]}}}`,
+			want: http.StatusNotImplemented,
+		},
+		{
+			name: "collection decline with share ID",
+			body: `{"notificationType":"SHARE_DECLINED","senderDomain":"sender.example",
+				"resourceType":"collection","collectionId":"group","providerId":"remote-id",
+				"notification":{"collection":{"shareWith":"owner@receiver.example"},"file":{"providerId":"remote-id"}}}`,
+			want: http.StatusNotImplemented,
+		},
+		{
+			name: "collection decline with nonlocal recipient",
+			body: `{"notificationType":"SHARE_DECLINED","senderDomain":"sender.example",
+				"resourceType":"collection","collectionId":"group",
+				"notification":{"collection":{"shareWith":"owner@other.example"}}}`,
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "unsupported event",
+			body: `{"notificationType":"SHARE_ACCEPTED","senderDomain":"sender.example",
+				"resourceType":"file","notification":{"file":{"providerId":"remote-id"}}}`,
+			want: http.StatusNotImplemented,
+		},
+		{
+			name: "unknown collection event",
+			body: `{"notificationType":"FUTURE_EVENT","senderDomain":"sender.example",
+				"resourceType":"collection","notification":{"example":{"count":3}}}`,
+			want: http.StatusCreated,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, n := verifiedNotificationRequest(t, tc.body)
+			g := &notificationResultGateway{}
+			w := httptest.NewRecorder()
+			h.dispatchVerifiedNotification(w, r, g, n)
+			require.Empty(t, g.calls)
+			require.Equal(t, tc.want, w.Code)
+		})
+	}
+}
+
 func TestInvalidNotificationSignature(t *testing.T) {
 	const body = `{"notificationType":"SHARE_UNSHARED","senderDomain":"sender.example",
 		"resourceType":"file","notification":{"file":{"providerId":"remote-id"}}}`

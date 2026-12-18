@@ -325,6 +325,14 @@ func (h *notifHandler) dispatchVerifiedNotification(
 ) {
 	claims := n.claims
 	switch {
+	case n.known && claims.ResourceType == "collection":
+		if !n.envelope.matchesCollectionAuthorities(claims, h.signatures.endpoint) {
+			renderErrorBadRequest(w, r, http.StatusBadRequest, errInvalidNotification.Error())
+			return
+		}
+		// A collection decline reports request intent and never selects a
+		// share, including when notification.file carries a providerId.
+		w.WriteHeader(http.StatusNotImplemented)
 	case claims.Type == ocmnotification.ContactRemoved:
 		h.removeNotifiedContact(w, r, gatewayClient, n.envelope, n.body, claims.SenderDomain)
 	case claims.Type == ocmnotification.PermissionChange || claims.Type == ocmnotification.Unshare:
