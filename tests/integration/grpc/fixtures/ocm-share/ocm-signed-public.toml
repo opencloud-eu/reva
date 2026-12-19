@@ -1,0 +1,28 @@
+[log]
+mode = "json"
+
+[shared]
+gatewaysvc = "{{issuer_address}}"
+jwt_secret = "{{issuer_id}}"
+
+[grpc]
+address = "{{grpc_address}}"
+
+[grpc.services.publicstorageprovider]
+mount_id = "{{id}}"
+gateway_addr = "{{issuer_address}}"
+machine_auth_api_key = "signed-fixture-machine-key"
+
+# OCDAV and wellknown both serve the root prefix, so the issuer runs
+# the WebDAV endpoint on its separate public-storage daemon.
+[http]
+address = "{{grpc_address+1}}"
+certfile = "{{tls.crt}}"
+keyfile = "{{tls.key}}"
+
+[http.middlewares.auth]
+token_strategy = "bearer"
+
+[http.services.ocdav]
+ocm_namespace = "/public"
+url_signing_shared_secret = "{{issuer_id}}"
