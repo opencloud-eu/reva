@@ -20,6 +20,7 @@ package ocmd
 
 import (
 	"context"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/notification/peer"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -163,7 +164,7 @@ func TestIsPublicIP(t *testing.T) {
 			if ip == nil {
 				t.Fatalf("could not parse %q", tt.ip)
 			}
-			if got := isPublicIP(ip); got != tt.want {
+			if got := peer.IsPublicIP(ip); got != tt.want {
 				t.Errorf("isPublicIP(%s) = %v, want %v", tt.ip, got, tt.want)
 			}
 		})
