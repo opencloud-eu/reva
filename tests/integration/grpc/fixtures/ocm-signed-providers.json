@@ -1,0 +1,28 @@
+[
+  {
+    "name": "signed-a",
+    "domain": "{{signed-a+1_address}}",
+    "services": [
+      {
+        "host": "{{signed-a+1_address}}",
+        "endpoint": {
+          "type": {"name": "OCM"},
+          "path": "https://{{signed-a+1_address}}/directory-only"
+        }
+      }
+    ]
+  },
+  {
+    "name": "signed-b",
+    "domain": "{{signed-b+1_address}}",
+    "services": [
+      {
+        "host": "{{signed-b+1_address}}",
+        "endpoint": {
+          "type": {"name": "OCM"},
+          "path": "https://{{signed-b+1_address}}/directory-only"
+        }
+      }
+    ]
+  }
+]
