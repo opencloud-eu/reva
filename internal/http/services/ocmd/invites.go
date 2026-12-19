@@ -92,6 +92,7 @@ func (h *invitesHandler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if signatureErr != nil {
+		logSignatureRefusal(ctx, "invite-accepted", true, signatureErr)
 		reqres.WriteError(w, r, reqres.APIErrorUntrustedService, "invalid HTTP signature", nil)
 		return
 	}
@@ -128,6 +129,9 @@ func (h *invitesHandler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, err = h.signatures.verify(ctx, signature, body, req.RecipientProvider, gatewayClient)
+	if err != nil {
+		logSignatureRefusal(ctx, "invite-accepted", false, err)
+	}
 	if errors.Is(err, errSenderDiscovery) {
 		reqres.WriteError(w, r, reqres.APIErrorUntrustedService, errSenderDiscovery.Error(), nil)
 		return

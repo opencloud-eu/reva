@@ -24,7 +24,39 @@ import (
 
 const maxOCMRequestBytes = 1 << 20
 
-var errSenderDiscovery = errors.New("could not discover the OCM sender")
+var (
+	errSenderDiscovery = errors.New("could not discover the OCM sender")
+	errSenderKeys      = errors.New("could not fetch the OCM sender keys")
+)
+
+// Fixed reasons for logging a refused signature. They never carry request
+// content or remote errors.
+const (
+	reasonSignatureMissing   = "signature missing"
+	reasonSignatureMalformed = "signature malformed or not current"
+	reasonSenderDiscovery    = "sender discovery failed"
+	reasonSenderKeys         = "sender keys unavailable"
+	reasonSignatureInvalid   = "signature does not verify"
+)
+
+// logSignatureRefusal records one fixed reason for refusing a request on the
+// given route. parsing is true when err comes from reading the signature
+// headers and false when it comes from verification. A nil err after
+// verification means that the request was not signed.
+func logSignatureRefusal(ctx context.Context, route string, parsing bool, err error) {
+	reason := reasonSignatureInvalid
+	switch {
+	case err == nil, errors.Is(err, httpsig.ErrUnsigned):
+		reason = reasonSignatureMissing
+	case errors.Is(err, errSenderDiscovery):
+		reason = reasonSenderDiscovery
+	case errors.Is(err, errSenderKeys):
+		reason = reasonSenderKeys
+	case parsing:
+		reason = reasonSignatureMalformed
+	}
+	appctx.GetLogger(ctx).Warn().Str("route", route).Str("reason", reason).Msg("OCM signature refused")
+}
 
 func ingressRPCError(operation string, code fmt.Stringer) error {
 	return fmt.Errorf("%s failed with code %s", operation, code)
@@ -147,18 +179,25 @@ func (s *inboundSignatures) verify(ctx context.Context, signature *httpsig.Reque
 		}
 		return false, nil
 	}
+	var keysFailed bool
 	keys := func(refresh bool) func() ([]byte, error) {
 		return func() ([]byte, error) {
+			fetch := s.client.FetchJWKS
 			if refresh {
-				return s.client.RefreshJWKS(ctx, discovery, directory)
+				fetch = s.client.RefreshJWKS
 			}
-			return s.client.FetchJWKS(ctx, discovery, directory)
+			keys, err := fetch(ctx, discovery, directory)
+			keysFailed = err != nil
+			return keys, err
 		}
 	}
 	err = signature.Verify(body, s.endpoint, keys(false))
 	if errors.Is(err, httpsig.ErrUnknownKey) {
 		// The sender may have rotated its keys since they were fetched. Look once more.
 		err = signature.Verify(body, s.endpoint, keys(true))
+	}
+	if err != nil && keysFailed {
+		return false, errSenderKeys
 	}
 	return err == nil, err
 }

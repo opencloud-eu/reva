@@ -1,0 +1,105 @@
+// Copyright 2026 OpenCloud GmbH <mail@opencloud.eu>
+// SPDX-License-Identifier: Apache-2.0
+
+package ocminvitemanager
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
+	rpcpb "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/invite"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/notification"
+	"github.com/opencloud-eu/reva/v3/pkg/ocm/providerdomain"
+	ocmuser "github.com/opencloud-eu/reva/v3/pkg/ocm/user"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
+	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
+)
+
+func (s *service) deleteNotifiedContact(ctx context.Context, claims *notification.ContactClaims) *rpcpb.Status {
+	local, err := providerdomain.CanonicalOCMHost(s.conf.ProviderDomain)
+	if err != nil || local != claims.TargetDomain {
+		return status.NewPermissionDenied(ctx, nil, "contact target is not local")
+	}
+	identities, canResolve := s.repo.(invite.ContactIdentityRepository)
+	remover, canRemove := s.repo.(invite.ExactContactRepository)
+	if !canResolve || !canRemove {
+		return status.NewUnimplemented(ctx, nil, "contact repository cannot remove an exact pair")
+	}
+
+	actor := claims.Actor()
+	owner, err := s.resolveNotifiedOwner(ctx, identities, claims, actor)
+	if errors.Is(err, invite.ErrContactIdentityConflict) {
+		return status.NewPermissionDenied(ctx, nil, "contact owner cannot be verified")
+	}
+	if err != nil {
+		return status.NewInternal(ctx, "error resolving contact owner")
+	}
+	if owner == nil {
+		return status.NewOK(ctx)
+	}
+
+	_, err = remover.DeleteRemoteUserWithReceipt(ctx, owner, actor)
+	if errors.Is(err, invite.ErrContactIdentityConflict) {
+		return status.NewPermissionDenied(ctx, nil, "contact owner cannot be verified")
+	}
+	if err != nil {
+		return status.NewInternal(ctx, "error removing contact pair")
+	}
+	return status.NewOK(ctx)
+}
+
+func (s *service) resolveNotifiedOwner(ctx context.Context, identities invite.ContactIdentityRepository, claims *notification.ContactClaims, actor *userpb.UserId) (*userpb.UserId, error) {
+	candidates := []string{claims.TargetID}
+	// OpenCloud also sends FormatOCMUser(owner) as the opaque wire ID. A
+	// prefix is only a lookup candidate. The resolved IdP must match the suffix.
+	if last := strings.LastIndexByte(claims.TargetID, '@'); last > 0 && last < len(claims.TargetID)-1 {
+		candidates = append(candidates, claims.TargetID[:last])
+	}
+	var match *userpb.UserId
+	for _, id := range candidates {
+		owner, err := identities.GetContactIdentity(ctx, &userpb.UserId{OpaqueId: id, Idp: claims.TargetDomain}, actor)
+		if errors.Is(err, invite.ErrContactOwnerUnbound) {
+			owner, err = s.resolveHistoricalOwner(ctx, id)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if owner == nil {
+			continue
+		}
+		if owner.GetOpaqueId() != id || (sharedconf.MultiTenantEnabled() && owner.GetTenantId() == "") ||
+			(claims.TargetID != owner.GetOpaqueId() && claims.TargetID != ocmuser.FormatOCMUser(owner)) ||
+			match != nil {
+			return nil, invite.ErrContactIdentityConflict
+		}
+		match = owner
+	}
+	return match, nil
+}
+
+func (s *service) resolveHistoricalOwner(ctx context.Context, id string) (*userpb.UserId, error) {
+	// The wire address cannot establish the tenant of an unbound row.
+	if sharedconf.MultiTenantEnabled() || s.gatewaySelector == nil {
+		return nil, invite.ErrContactIdentityConflict
+	}
+	gw, err := s.gatewaySelector.Next()
+	if err != nil {
+		return nil, err
+	}
+	res, err := gw.GetUserByClaim(ctx, &userpb.GetUserByClaimRequest{
+		Claim: "userid", Value: id, SkipFetchingUserGroups: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	owner := res.GetUser().GetId()
+	if res.GetStatus() == nil || res.GetStatus().GetCode() != rpcpb.Code_CODE_OK ||
+		owner.GetType() != userpb.UserType_USER_TYPE_PRIMARY || owner.GetOpaqueId() != id ||
+		strings.TrimSpace(owner.GetIdp()) == "" {
+		return nil, invite.ErrContactIdentityConflict
+	}
+	return owner, nil
+}

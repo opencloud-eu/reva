@@ -60,8 +60,9 @@ func TestUnknownSenderKeyDoesNotRefetchPerRequest(t *testing.T) {
 	require.Equal(t, http.StatusOK, code)
 	require.EqualValues(t, 1, keyFetches.Load())
 	for range 4 {
-		code, _ := send(unknown)
+		code, logs := send(unknown)
 		require.Equal(t, http.StatusUnauthorized, code)
+		requireRefusalLine(t, logs, "shares", "signature does not verify")
 	}
 	require.EqualValues(t, 1, keyFetches.Load())
 	code, _ = send(signer)

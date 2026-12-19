@@ -7,6 +7,7 @@ package invite
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -39,6 +40,7 @@ type RemoteUserRemoval struct {
 var (
 	ErrIncompletePair          = errtypes.BadRequest("contact pair is not fully identified")
 	ErrContactIdentityConflict = errtypes.PermissionDenied("ambiguous or mismatched contact identity")
+	ErrAmbiguousContactRemoval = fmt.Errorf("multiple matches: %w", ErrContactIdentityConflict)
 	ErrContactOwnerUnbound     = errors.New("historical contact has no owner binding")
 )
 
@@ -90,6 +92,10 @@ func ContactIndex(users []*userpb.User, remote *userpb.UserId, allowMissingProvi
 			}
 		}
 		if index >= 0 {
+			// Only removal needs to distinguish multiple matches from an owner conflict.
+			if allowMissingProvider {
+				return -1, ErrAmbiguousContactRemoval
+			}
 			return -1, ErrContactIdentityConflict
 		}
 		index = i
