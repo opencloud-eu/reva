@@ -136,6 +136,25 @@ func TestAddRemoteUser(t *testing.T) {
 	assert.Equal(t, remoteUser, storedUser)
 }
 
+func TestIdentityProviderAuthorities(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		left, right string
+		equal       bool
+	}{
+		{name: "IPv4 authority", left: "127.0.0.1:19000", right: "127.0.0.1:19000", equal: true},
+		{name: "DNS names keep their ports", left: "peer.example:19000", right: "peer.example:19001"},
+		{name: "URLs keep their ports", left: "https://peer.example:19000/ocm", right: "https://peer.example:19001/ocm"},
+		{name: "URL and authority match", left: "https://PEER.example:19000/ocm", right: "peer.example:19000", equal: true},
+		{name: "bare name and existing URL match", left: "peer.example", right: "https://PEER.example/ocm", equal: true},
+		{name: "IPv6 authority", left: "[::1]:19000", right: "https://[::1]:19000/ocm", equal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.equal, idpsEqual(tc.left, tc.right))
+		})
+	}
+}
+
 func TestGetRemoteUser_NotFound(t *testing.T) {
 	mgr := setupTestManager(t)
 	ctx := context.Background()
