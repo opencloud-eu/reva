@@ -31,9 +31,12 @@ import (
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
+	"github.com/gofrs/flock"
+	renameio "github.com/google/renameio/v2"
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	"google.golang.org/genproto/protobuf/field_mask"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/share"
@@ -53,19 +56,72 @@ func New(m map[string]interface{}) (share.Repository, error) {
 		return nil, err
 	}
 
-	// load or create file
+	dir, _ := splitFile(c.File)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	file, err := resolveShareFile(c.File)
+	if err != nil {
+		return nil, errors.Wrap(err, "error resolving the share file")
+	}
+	c.File = file
+	mgr := &mgr{c: &c}
+	unlock, err := mgr.lock(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	model, err := loadOrCreate(c.File)
 	if err != nil {
 		err = errors.Wrap(err, "error loading the file containing the shares")
 		return nil, err
 	}
 
-	mgr := &mgr{
-		c:     &c,
-		model: model,
-	}
+	mgr.model = model
 
 	return mgr, nil
+}
+
+// splitFile keeps the folder as written. Cleaning it would drop "link/..", which
+// is the parent of the folder the link points to.
+func splitFile(file string) (dir, name string) {
+	dir, name = filepath.Split(file)
+	if dir == "" {
+		dir = "."
+	}
+	return dir, name
+}
+
+// Resolve the target before taking the sidecar lock or replacing the JSON file.
+// The last component may be absent, including behind a configured symlink.
+func resolveShareFile(file string) (string, error) {
+	for range 40 {
+		parent, name := splitFile(file)
+		dir, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return "", err
+		}
+		file = filepath.Join(dir, name)
+		info, err := os.Lstat(file)
+		if os.IsNotExist(err) {
+			return file, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return file, nil
+		}
+		target, err := os.Readlink(file)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = dir + string(filepath.Separator) + target
+		}
+		file = target
+	}
+	return "", errors.New("too many symlinks in share file path")
 }
 
 func loadOrCreate(file string) (*shareModel, error) {
@@ -106,12 +162,16 @@ func loadOrCreate(file string) (*shareModel, error) {
 type shareModel struct {
 	Shares         map[string]*ocm.Share         `json:"shares"`          // share_id -> share
 	ReceivedShares map[string]*ocm.ReceivedShare `json:"received_shares"` // share_id -> share
+	// Pending marks outgoing shares with an unresolved update. Entries are kept
+	// as they are, as one that cannot be read still has to block its share.
+	Pending map[string]json.RawMessage `json:"pending,omitempty"` // share_id -> pendingState
 }
 
 func (s *shareModel) UnmarshalJSON(d []byte) error {
 	m := struct {
 		Shares         map[string]json.RawMessage `json:"shares"`
 		ReceivedShares map[string]json.RawMessage `json:"received_shares"`
+		Pending        map[string]json.RawMessage `json:"pending"`
 	}{}
 
 	if err := json.Unmarshal(d, &m); err != nil {
@@ -139,6 +199,7 @@ func (s *shareModel) UnmarshalJSON(d []byte) error {
 	*s = shareModel{
 		Shares:         share,
 		ReceivedShares: received,
+		Pending:        m.Pending,
 	}
 
 	return nil
@@ -163,10 +224,14 @@ func (s *shareModel) MarshalJSON() ([]byte, error) {
 		received[k] = d
 	}
 
-	return json.Marshal(map[string]any{
+	model := map[string]any{
 		"shares":          shares,
 		"received_shares": received,
-	})
+	}
+	if len(s.Pending) > 0 {
+		model["pending"] = s.Pending
+	}
+	return json.Marshal(model)
 }
 
 type config struct {
@@ -180,23 +245,39 @@ func (c *config) ApplyDefaults() {
 }
 
 type mgr struct {
-	c          *config
-	sync.Mutex // concurrent access to the file
-	model      *shareModel
+	c     *config
+	mu    sync.Mutex
+	model *shareModel
+}
+
+// Lock the sidecar for the entire read/modify/write sequence, including when
+// different OCM services have opened the same JSON repository.
+func (m *mgr) lock(ctx context.Context) (func(), error) {
+	file := flock.New(m.c.File + ".lock")
+	locked, err := file.TryLockContext(ctx, 10*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	if !locked {
+		return nil, ctx.Err()
+	}
+	m.mu.Lock()
+	return func() {
+		m.mu.Unlock()
+		_ = file.Close()
+	}, nil
 }
 
 func (m *mgr) save() error {
-	f, err := os.OpenFile(m.c.File, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	encoded, err := json.Marshal(m.model)
 	if err != nil {
-		return errors.Wrap(err, "error opening file "+m.c.File)
+		return err
 	}
-	defer f.Close()
-
-	if err := json.NewEncoder(f).Encode(m.model); err != nil {
-		return errors.Wrap(err, "error encoding to json")
+	info, err := os.Stat(m.c.File)
+	if err != nil {
+		return err
 	}
-
-	return f.Sync()
+	return renameio.WriteFile(m.c.File, append(encoded, '\n'), info.Mode().Perm(), renameio.WithTempDir(filepath.Dir(m.c.File)))
 }
 
 func (m *mgr) load() error {
@@ -225,8 +306,11 @@ func genID() string {
 }
 
 func (m *mgr) StoreShare(ctx context.Context, ocmshare *ocm.Share) (*ocm.Share, error) {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -279,13 +363,13 @@ func cloneReceivedShare(s *ocm.ReceivedShare) (*ocm.ReceivedShare, error) {
 }
 
 func (m *mgr) GetShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) (*ocm.Share, error) {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
-	var (
-		s   *ocm.Share
-		err error
-	)
+	var s *ocm.Share
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -315,9 +399,13 @@ func (m *mgr) GetShare(ctx context.Context, user *userpb.User, ref *ocm.ShareRef
 }
 
 func (m *mgr) getByToken(ctx context.Context, token string) (*ocm.Share, error) {
-	for _, share := range m.model.Shares {
-		if share.Token == token {
-			return share, nil
+	for id, s := range m.model.Shares {
+		if s.Token == token {
+			// A token gives access, so it must not resolve to rights that may be outdated.
+			if m.interrupted(id) {
+				return nil, &share.InterruptedUpdateError{ShareID: id}
+			}
+			return s, nil
 		}
 	}
 	return nil, errtypes.NotFound("share with the given token not found")
@@ -327,7 +415,7 @@ func (m *mgr) getByID(ctx context.Context, id *ocm.ShareId) (*ocm.Share, error) 
 	if share, ok := m.model.Shares[id.OpaqueId]; ok {
 		return share, nil
 	}
-	return nil, errtypes.NotFound(id.String())
+	return nil, share.ErrShareNotFound
 }
 
 func (m *mgr) getByKey(ctx context.Context, key *ocm.ShareKey) (*ocm.Share, error) {
@@ -341,22 +429,19 @@ func (m *mgr) getByKey(ctx context.Context, key *ocm.ShareKey) (*ocm.Share, erro
 }
 
 func (m *mgr) DeleteShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) error {
-	m.Lock()
-	defer m.Unlock()
-
-	if err := m.load(); err != nil {
+	id, grant, unlock, err := m.lockGrant(ctx, user, ref)
+	if errors.Is(err, share.ErrShareNotFound) {
+		return errtypes.NotFound(ref.String())
+	}
+	if err != nil {
 		return err
 	}
+	defer unlock()
+	defer dropGrant(grant)
 
-	for id, share := range m.model.Shares {
-		if sharesEqual(ref, share) {
-			if utils.UserEqual(user.Id, share.Owner) || utils.UserEqual(user.Id, share.Creator) {
-				delete(m.model.Shares, id)
-				return m.save()
-			}
-		}
-	}
-	return errtypes.NotFound(ref.String())
+	delete(m.model.Shares, id)
+	delete(m.model.Pending, id)
+	return m.save()
 }
 
 func sharesEqual(ref *ocm.ShareReference, s *ocm.Share) bool {
@@ -390,95 +475,106 @@ func receivedShareEqual(ref *ocm.ShareReference, s *ocm.ReceivedShare) bool {
 
 // UpdateShare updates the share with the given fields.
 func (m *mgr) UpdateShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference, fields ...*ocm.UpdateOCMShareRequest_UpdateField) (*ocm.Share, error) {
-	m.Lock()
-	defer m.Unlock()
-	if err := m.load(); err != nil {
+	id, grant, unlock, err := m.lockGrant(ctx, user, ref)
+	if err != nil {
 		return nil, err
 	}
-	for _, s := range m.model.Shares {
-		if sharesEqual(ref, s) {
-			if utils.UserEqual(user.Id, s.Owner) || utils.UserEqual(user.Id, s.Creator) {
+	defer unlock()
+	defer dropGrant(grant)
 
-				for _, f := range fields {
-					if exp := f.GetExpiration(); exp != nil {
-						s.Expiration = exp
-					}
-					if am := f.GetAccessMethods(); am != nil {
-						var (
-							webdavOptions *ocm.WebDAVAccessMethod
-							webappOptions *ocm.WebappAccessMethod
-							// TODO: *AccessMethod_GenericOptions
+	s := proto.CloneOf(m.model.Shares[id])
+	applyShareFields(s, fields)
 
-							newWebdavOptions *ocm.WebDAVAccessMethod
-							newWebappOptions *ocm.WebappAccessMethod
-							// TODO: *AccessMethod_GenericOptions
-						)
+	s.Mtime, err = nextShareMtime(s.GetMtime())
+	if err != nil {
+		return nil, err
+	}
+	clone, err := cloneShare(s)
+	if err != nil {
+		return nil, err
+	}
+	m.model.Shares[id] = clone
 
-						for _, sm := range s.GetAccessMethods() {
-							webdavOptions = sm.GetWebdavOptions()
-							webappOptions = sm.GetWebappOptions()
-						}
-
-						newWebdavOptions = am.GetWebdavOptions()
-						newWebappOptions = am.GetWebappOptions()
-
-						newAccesMethods := []*ocm.AccessMethod{}
-
-						if newWebdavOptions != nil {
-							newAccesMethods = append(newAccesMethods, &ocm.AccessMethod{
-								Term: &ocm.AccessMethod_WebdavOptions{
-									WebdavOptions: newWebdavOptions,
-								},
-							})
-						} else if webdavOptions != nil {
-							newAccesMethods = append(newAccesMethods, &ocm.AccessMethod{
-								Term: &ocm.AccessMethod_WebdavOptions{
-									WebdavOptions: webdavOptions,
-								},
-							})
-						}
-
-						if newWebappOptions != nil {
-							newAccesMethods = append(newAccesMethods, &ocm.AccessMethod{
-								Term: &ocm.AccessMethod_WebappOptions{
-									WebappOptions: newWebappOptions,
-								},
-							})
-						} else if webappOptions != nil {
-							newAccesMethods = append(newAccesMethods, &ocm.AccessMethod{
-								Term: &ocm.AccessMethod_WebappOptions{
-									WebappOptions: webappOptions,
-								},
-							})
-						}
-
-						s.AccessMethods = newAccesMethods
-					}
-				}
-
-				clone, err := cloneShare(s)
-				if err != nil {
-					return nil, err
-				}
-				m.model.Shares[s.Id.OpaqueId] = clone
-
-				if err := m.save(); err != nil {
-					return nil, errors.Wrap(err, "error saving share")
-				}
-
-				return clone, nil
-			}
-		}
+	if err := m.save(); err != nil {
+		return nil, errors.Wrap(err, "error saving share")
 	}
 
-	return nil, errtypes.NotFound(ref.String())
+	return clone, nil
+}
+
+func applyShareFields(s *ocm.Share, fields []*ocm.UpdateOCMShareRequest_UpdateField) {
+	for _, f := range fields {
+		if exp := f.GetExpiration(); exp != nil {
+			s.Expiration = exp
+		}
+		if am := f.GetAccessMethods(); am != nil {
+			var (
+				webdavOptions *ocm.WebDAVAccessMethod
+				webappOptions *ocm.WebappAccessMethod
+				// TODO: *AccessMethod_GenericOptions
+
+				newWebdavOptions *ocm.WebDAVAccessMethod
+				newWebappOptions *ocm.WebappAccessMethod
+				// TODO: *AccessMethod_GenericOptions
+			)
+
+			// Each method holds one kind of options. Keep what the earlier
+			// methods set instead of overwriting it with a nil.
+			for _, sm := range s.GetAccessMethods() {
+				if o := sm.GetWebdavOptions(); o != nil {
+					webdavOptions = o
+				}
+				if o := sm.GetWebappOptions(); o != nil {
+					webappOptions = o
+				}
+			}
+
+			newWebdavOptions = am.GetWebdavOptions()
+			newWebappOptions = am.GetWebappOptions()
+
+			newAccesMethods := []*ocm.AccessMethod{}
+
+			if newWebdavOptions != nil {
+				newAccesMethods = append(newAccesMethods, &ocm.AccessMethod{
+					Term: &ocm.AccessMethod_WebdavOptions{
+						WebdavOptions: newWebdavOptions,
+					},
+				})
+			} else if webdavOptions != nil {
+				newAccesMethods = append(newAccesMethods, &ocm.AccessMethod{
+					Term: &ocm.AccessMethod_WebdavOptions{
+						WebdavOptions: webdavOptions,
+					},
+				})
+			}
+
+			if newWebappOptions != nil {
+				newAccesMethods = append(newAccesMethods, &ocm.AccessMethod{
+					Term: &ocm.AccessMethod_WebappOptions{
+						WebappOptions: newWebappOptions,
+					},
+				})
+			} else if webappOptions != nil {
+				newAccesMethods = append(newAccesMethods, &ocm.AccessMethod{
+					Term: &ocm.AccessMethod_WebappOptions{
+						WebappOptions: webappOptions,
+					},
+				})
+			}
+
+			s.AccessMethods = newAccesMethods
+		}
+	}
 }
 
 func (m *mgr) ListShares(ctx context.Context, user *userpb.User, filters []*ocm.ListOCMSharesRequest_Filter) ([]*ocm.Share, error) {
 	var ss []*ocm.Share
 
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -506,8 +602,11 @@ func (m *mgr) ListShares(ctx context.Context, user *userpb.User, filters []*ocm.
 }
 
 func (m *mgr) StoreReceivedShare(ctx context.Context, share *ocm.ReceivedShare) (*ocm.ReceivedShare, error) {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -540,8 +639,11 @@ func (m *mgr) StoreReceivedShare(ctx context.Context, share *ocm.ReceivedShare) 
 
 func (m *mgr) ListReceivedShares(ctx context.Context, user *userpb.User) ([]*ocm.ReceivedShare, error) {
 	var rss []*ocm.ReceivedShare
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
@@ -561,13 +663,20 @@ func (m *mgr) ListReceivedShares(ctx context.Context, user *userpb.User) ([]*ocm
 }
 
 func (m *mgr) GetReceivedShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) (*ocm.ReceivedShare, error) {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return nil, err
 	}
 
+	return m.getReceivedShare(user, ref)
+}
+
+func (m *mgr) getReceivedShare(user *userpb.User, ref *ocm.ShareReference) (*ocm.ReceivedShare, error) {
 	for _, share := range m.model.ReceivedShares {
 		if receivedShareEqual(ref, share) {
 			if share.Grantee.Type == provider.GranteeType_GRANTEE_TYPE_USER && utils.UserEqual(user.Id, share.Grantee.GetUserId()) {
@@ -579,8 +688,11 @@ func (m *mgr) GetReceivedShare(ctx context.Context, user *userpb.User, ref *ocm.
 }
 
 func (m *mgr) DeleteReceivedShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) error {
-	m.Lock()
-	defer m.Unlock()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if err := m.load(); err != nil {
 		return err
@@ -595,36 +707,58 @@ func (m *mgr) DeleteReceivedShare(ctx context.Context, user *userpb.User, ref *o
 	return errtypes.NotFound(ref.String())
 }
 
-func (m *mgr) UpdateReceivedShare(ctx context.Context, user *userpb.User, share *ocm.ReceivedShare, fieldMask *field_mask.FieldMask) (*ocm.ReceivedShare, error) {
-	rs, err := m.GetReceivedShare(ctx, user, &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: share.Id}})
+var _ share.ReceivedVersionedRepository = (*mgr)(nil)
+
+func (m *mgr) UpdateReceivedShare(ctx context.Context, user *userpb.User, requested *ocm.ReceivedShare, fieldMask *field_mask.FieldMask) (*ocm.ReceivedShare, error) {
+	_, written, err := m.updateReceivedShare(ctx, user, requested, fieldMask, false)
+	return written, err
+}
+
+func (m *mgr) UpdateReceivedShareWithPrevious(ctx context.Context, user *userpb.User, requested *ocm.ReceivedShare, fieldMask *field_mask.FieldMask) (*ocm.ReceivedShare, *ocm.ReceivedShare, error) {
+	return m.updateReceivedShare(ctx, user, requested, fieldMask, true)
+}
+
+func (m *mgr) updateReceivedShare(ctx context.Context, user *userpb.User, requested *ocm.ReceivedShare, fieldMask *field_mask.FieldMask, requireExactRecipient bool) (*ocm.ReceivedShare, *ocm.ReceivedShare, error) {
+	unlock, err := m.lock(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	m.Lock()
-	defer m.Unlock()
-
+	defer unlock()
 	if err := m.load(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	for _, mask := range fieldMask.Paths {
+	ref := &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: requested.GetId()}}
+	previous, err := m.getReceivedShare(user, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	if requireExactRecipient && !proto.Equal(user.GetId(), previous.GetGrantee().GetUserId()) {
+		return nil, nil, share.ErrShareNotFound
+	}
+
+	candidate := proto.CloneOf(previous)
+	for _, mask := range fieldMask.GetPaths() {
 		switch mask {
 		case "state":
-			rs.State = share.State
-			m.model.ReceivedShares[rs.Id.OpaqueId].State = share.State
+			candidate.State = requested.GetState()
 		case "protocols":
-			m.model.ReceivedShares[rs.Id.OpaqueId].Protocols = share.Protocols
-		// TODO case "mount_point":
+			candidate.Protocols = requested.GetProtocols()
 		default:
-			return nil, errtypes.NotSupported("updating " + mask + " is not supported")
+			return nil, nil, errtypes.NotSupported("updating " + mask + " is not supported")
 		}
 	}
-	m.model.ReceivedShares[rs.Id.OpaqueId].Mtime = &typespb.Timestamp{Seconds: uint64(time.Now().Second())}
-
+	if proto.Equal(previous, candidate) {
+		return previous, candidate, nil
+	}
+	candidate.Mtime, err = nextShareMtime(previous.GetMtime())
+	if err != nil {
+		return nil, nil, err
+	}
+	m.model.ReceivedShares[candidate.GetId().GetOpaqueId()] = candidate
 	if err := m.save(); err != nil {
-		return nil, errors.Wrap(err, "error saving model")
+		return nil, nil, errors.Wrap(err, "error saving model")
 	}
 
-	return rs, nil
+	return previous, candidate, nil
 }
