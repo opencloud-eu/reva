@@ -27,8 +27,10 @@ import (
 	invitepb "github.com/cs3org/go-cs3apis/cs3/ocm/invite/v1beta1"
 	ocmprovider "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
 	rpcv1beta1 "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
+	"github.com/opencloud-eu/reva/v3/internal/ocmnotify"
 	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/events"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/client"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/invite"
@@ -62,6 +64,8 @@ type config struct {
 	GatewaySVC          string                            `mapstructure:"gatewaysvc"       validate:"required"`
 	ProviderDomain      string                            `mapstructure:"provider_domain"  validate:"required" docs:"The same domain registered in the provider authorizer"`
 
+	Events ocmnotify.EventOptions `mapstructure:"events"`
+
 	tokenExpiration time.Duration
 }
 
@@ -72,6 +76,7 @@ type service struct {
 	gatewaySelector *pool.Selector[gateway.GatewayAPIClient]
 	contactAttester *notification.ContactAttester
 	contactNotifier *contactNotifier
+	eventStream     events.Stream
 }
 
 func (c *config) ApplyDefaults() {
@@ -131,6 +136,10 @@ func New(m map[string]interface{}, ss *grpc.Server, _ *zerolog.Logger) (rgrpc.Se
 	if err != nil {
 		return nil, err
 	}
+	eventStream, err := c.Events.OpenStream("ocminvitemanager-handler")
+	if err != nil {
+		return nil, err
+	}
 	contactAttester, _ := notification.NewContactAttester(sharedconf.GetJWTSecret(""))
 	service := &service{
 		conf: &c,
@@ -142,6 +151,7 @@ func New(m map[string]interface{}, ss *grpc.Server, _ *zerolog.Logger) (rgrpc.Se
 		gatewaySelector: gatewaySelector,
 		contactAttester: contactAttester,
 		contactNotifier: contactNotifier,
+		eventStream:     eventStream,
 	}
 	return service, nil
 }
