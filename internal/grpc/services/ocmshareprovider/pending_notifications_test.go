@@ -22,7 +22,6 @@ import (
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	user "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
-	invite "github.com/cs3org/go-cs3apis/cs3/ocm/invite/v1beta1"
 	directory "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
@@ -323,10 +322,6 @@ type pendingLogin struct {
 
 func (g pendingLogin) GetOCMShareByToken(ctx context.Context, req *ocm.GetOCMShareByTokenRequest, _ ...grpc.CallOption) (*ocm.GetOCMShareByTokenResponse, error) {
 	return g.s.GetOCMShareByToken(ctx, req)
-}
-
-func (g pendingLogin) GetAcceptedUser(_ context.Context, req *invite.GetAcceptedUserRequest, _ ...grpc.CallOption) (*invite.GetAcceptedUserResponse, error) {
-	return &invite.GetAcceptedUserResponse{Status: &rpc.Status{Code: rpc.Code_CODE_OK}, RemoteUser: &user.User{Id: req.GetRemoteUserId()}}, nil
 }
 
 // pendingRole logs in with the real ocmshares manager and returns the issued

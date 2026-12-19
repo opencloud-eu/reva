@@ -77,8 +77,13 @@ func (s *svc) CreateOCMShare(ctx context.Context, req *ocm.CreateOCMShareRequest
 
 	// add a grant to the storage provider so the share can efficiently be listed
 	// the grant does not grant any permissions. access is granted by the OCM link token
-	// that is used by the public storage provider to impersonate the resource owner
-	status, err := s.addGrant(ctx, req.ResourceId, req.Grantee, req.AccessMethods[0].GetWebdavOptions().Permissions, req.Expiration, nil)
+	// that is used by the public storage provider to impersonate the resource owner.
+	// Only the WebDAV method carries rights for the grant, wherever the share lists it.
+	perms := ocmshare.WebdavPermissions(req.AccessMethods)
+	if perms == nil {
+		return res, nil
+	}
+	status, err := s.addGrant(ctx, req.ResourceId, req.Grantee, perms, req.Expiration, nil)
 	switch {
 	case err != nil:
 		appctx.GetLogger(ctx).Debug().Interface("status", status).Interface("req", req).Msg(err.Error())
@@ -143,8 +148,12 @@ func (s *svc) RemoveOCMShare(ctx context.Context, req *ocm.RemoveOCMShareRequest
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ocmStorageTimeout)
 	defer cancel()
 
-	// remove the grant from the storage provider
-	status, err := s.removeGrant(ctx, share.GetResourceId(), share.GetGrantee(), share.GetAccessMethods()[0].GetWebdavOptions().GetPermissions(), nil)
+	// remove the grant from the storage provider. A share without WebDAV rights never stored one.
+	perms := ocmshare.WebdavPermissions(share.GetAccessMethods())
+	if perms == nil {
+		return res, nil
+	}
+	status, err := s.removeGrant(ctx, share.GetResourceId(), share.GetGrantee(), perms, nil)
 	if err != nil || status.GetCode() != rpc.Code_CODE_OK {
 		logOCMStorageGrant(ctx, share.GetId(), err, status, "the OCM share was removed, but its storage grant could not be removed. Remove the grant from the storage.")
 	}
@@ -183,7 +192,7 @@ func (s *svc) settleUnknownOCMRemoval(ctx context.Context, c ocm.OcmAPIClient, s
 		logOCMStorageGrant(ctx, share.GetId(), err, res.GetStatus(), "the outcome of removing the OCM share is unknown, so its storage grant was kept. Delete the share again.")
 		return
 	}
-	st, err := s.removeGrant(ctx, share.GetResourceId(), share.GetGrantee(), webdavPermissions(share.GetAccessMethods()), nil)
+	st, err := s.removeGrant(ctx, share.GetResourceId(), share.GetGrantee(), ocmshare.WebdavPermissions(share.GetAccessMethods()), nil)
 	if err != nil || st.GetCode() != rpc.Code_CODE_OK {
 		logOCMStorageGrant(ctx, share.GetId(), err, st, "the OCM share was removed, but its storage grant could not be removed. Remove the grant from the storage.")
 		return
@@ -380,7 +389,7 @@ func (s *svc) settleOCMGrant(ctx context.Context, c ocm.OcmAPIClient, written *o
 
 func (s *svc) updateOCMGrant(ctx context.Context, share *ocm.Share, creator *userpb.UserId) (*rpc.Status, error) {
 	// only webdav access methods carry permissions for the storage grant
-	perms := webdavPermissions(share.GetAccessMethods())
+	perms := ocmshare.WebdavPermissions(share.GetAccessMethods())
 	if perms == nil {
 		return status.NewOK(ctx), nil
 	}
@@ -404,16 +413,6 @@ func logOCMStorageGrant(ctx context.Context, id *ocm.ShareId, err error, st *rpc
 		event.Str("code", st.GetCode().String())
 	}
 	event.Msg(msg)
-}
-
-// webdavPermissions returns the permissions of the first webdav access method.
-func webdavPermissions(ams []*ocm.AccessMethod) *provider.ResourcePermissions {
-	for _, am := range ams {
-		if perms := am.GetWebdavOptions().GetPermissions(); perms != nil {
-			return perms
-		}
-	}
-	return nil
 }
 
 func (s *svc) ListReceivedOCMShares(ctx context.Context, req *ocm.ListReceivedOCMSharesRequest) (*ocm.ListReceivedOCMSharesResponse, error) {

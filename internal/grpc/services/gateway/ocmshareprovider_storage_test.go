@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	appprovider "github.com/cs3org/go-cs3apis/cs3/app/provider/v1beta1"
 	gatewayv1beta1 "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	user "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	directory "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
@@ -386,6 +387,56 @@ func TestOCMUpdateReportsFailedStorageGrant(t *testing.T) {
 			requireOCMCode(t, rpc.Code_CODE_OK, res, err)
 			require.EqualValues(t, 2, f.posts.Load())
 			f.requireGrant(t, false, 2)
+		})
+	}
+}
+
+func ocmWebapp(editor bool) *ocm.AccessMethod {
+	mode := appprovider.ViewMode_VIEW_MODE_VIEW_ONLY
+	if editor {
+		mode = appprovider.ViewMode_VIEW_MODE_READ_WRITE
+	}
+	return &ocm.AccessMethod{Term: &ocm.AccessMethod_WebappOptions{WebappOptions: &ocm.WebappAccessMethod{ViewMode: mode}}}
+}
+
+func ocmWebdav(editor bool) *ocm.AccessMethod {
+	return &ocm.AccessMethod{Term: &ocm.AccessMethod_WebdavOptions{WebdavOptions: &ocm.WebDAVAccessMethod{Permissions: ocmRights(editor)}}}
+}
+
+// The storage grant takes its rights from the WebDAV method, wherever the
+// share lists it. A share without a WebDAV method stores no grant at all.
+func TestOCMStorageGrantFollowsTheWebdavMethod(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		methods []*ocm.AccessMethod
+		grant   bool
+		editor  bool
+	}{
+		{"WebDAV only", []*ocm.AccessMethod{ocmWebdav(false)}, true, false},
+		{"WebDAV then Webapp", []*ocm.AccessMethod{ocmWebdav(false), ocmWebapp(true)}, true, false},
+		{"Webapp then WebDAV", []*ocm.AccessMethod{ocmWebapp(true), ocmWebdav(false)}, true, false},
+		{"Webapp editor then WebDAV editor", []*ocm.AccessMethod{ocmWebapp(false), ocmWebdav(true)}, true, true},
+		{"Webapp only", []*ocm.AccessMethod{ocmWebapp(true)}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOCMStorageFixture(t)
+			s, _ := f.gateway(t)
+			grantee := &provider.Grantee{Type: provider.GranteeType_GRANTEE_TYPE_USER, Id: &provider.Grantee_UserId{
+				UserId: &user.UserId{Idp: "peer.example", OpaqueId: "recipient", Type: user.UserType_USER_TYPE_FEDERATED},
+			}}
+			created, err := s.CreateOCMShare(f.ctx, &ocm.CreateOCMShareRequest{
+				ResourceId: f.resource, Grantee: grantee, Expiration: ocmExpiry(1),
+				AccessMethods: tc.methods, RecipientMeshProvider: f.peerInfo(),
+			})
+			requireOCMCode(t, rpc.Code_CODE_OK, created, err)
+			if !tc.grant {
+				require.Nil(t, f.grant(t), "a share without WebDAV rights must not store a grant")
+			} else {
+				f.requireGrant(t, tc.editor, 1)
+			}
+			removed, err := s.RemoveOCMShare(f.ctx, &ocm.RemoveOCMShareRequest{Ref: ocmByID(created.GetShare())})
+			requireOCMCode(t, rpc.Code_CODE_OK, removed, err)
+			require.Nil(t, f.grant(t), "removing the share removes its grant")
 		})
 	}
 }

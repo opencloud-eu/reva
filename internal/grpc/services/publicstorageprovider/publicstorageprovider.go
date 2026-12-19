@@ -37,6 +37,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	ocmshare "github.com/opencloud-eu/reva/v3/pkg/ocm/share"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
@@ -977,13 +978,14 @@ func (s *service) resolveToken(ctx context.Context, share interface{}) (*provide
 		case gsr.Status.Code != rpc.Code_CODE_OK:
 			return nil, nil, errtypes.NewErrtypeFromStatus(gsr.Status)
 		}
-		accessMethods := gsr.GetShare().GetAccessMethods()
-		if len(accessMethods) == 0 {
+		// Access through this service is WebDAV access: only the WebDAV method grants rights.
+		davPerms := ocmshare.WebdavPermissions(gsr.GetShare().GetAccessMethods())
+		if davPerms == nil {
 			return nil, nil, errtypes.PermissionDenied("failed to get access to the requested resource")
 		}
 		resolvedShare = gsr.GetShare()
 		resourceID = gsr.GetShare().GetResourceId()
-		perms = accessMethods[0].GetWebdavOptions().Permissions
+		perms = davPerms
 	}
 
 	sRes, err := gatewayClient.Stat(ctx, &provider.StatRequest{

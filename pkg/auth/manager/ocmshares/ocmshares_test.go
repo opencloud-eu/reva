@@ -4,17 +4,20 @@
 package ocmshares_test
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
 	memr "github.com/go-micro/plugins/v4/registry/memory"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	mreg "go-micro.dev/v4/registry"
 	"google.golang.org/grpc"
 
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/auth/manager/ocmshares"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/registry"
@@ -61,4 +64,25 @@ func TestAuthenticateFollowsGatewayToNewAddress(t *testing.T) {
 	_, _, err = mgr.Authenticate(ctx, "share-id", "secret")
 	require.ErrorAs(t, err, new(errtypes.NotFound))
 	newGateway.AssertExpectations(t)
+}
+
+func TestAuthenticateOmitsLegacyShareSecretFromLog(t *testing.T) {
+	const gatewayID = "passthrough:///ocm-legacy-log"
+	client := &cs3mocks.GatewayAPIClient{}
+	client.On("GetOCMShareByToken", mock.Anything, mock.Anything).
+		Return(&ocm.GetOCMShareByTokenResponse{Status: status.NewNotFound(t.Context(), "no such share")}, nil)
+	pool.GetSelector("GatewaySelector", gatewayID, func(grpc.ClientConnInterface) gateway.GatewayAPIClient {
+		return client
+	}, pool.WithRegistry(nil))
+	t.Cleanup(func() { pool.RemoveSelector("GatewaySelector" + gatewayID) })
+	mgr, err := ocmshares.New(map[string]any{"gatewaysvc": gatewayID}, nil)
+	require.NoError(t, err)
+
+	var logs bytes.Buffer
+	log := zerolog.New(&logs)
+	const marker = "legacy-share-marker"
+	_, _, err = mgr.Authenticate(appctx.WithLogger(t.Context(), &log), marker, marker)
+	require.ErrorAs(t, err, new(errtypes.NotFound))
+	require.Contains(t, logs.String(), "ocm share not found")
+	require.NotContains(t, logs.String(), marker)
 }
