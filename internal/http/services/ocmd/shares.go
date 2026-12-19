@@ -139,6 +139,15 @@ func (h *sharesHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		reqres.WriteError(w, r, reqres.APIErrorInvalidParameter, "invalid OCM owner provider", nil)
 		return
 	}
+	// Decode the rights for this resource type once the addresses are known, so a
+	// set that a file or a folder cannot hold is refused before anything else.
+	o := &types.Opaque{}
+	utils.AppendPlainToOpaque(o, "resourceType", req.ResourceType)
+	protocols, err := getProtocols(req.Protocols, o)
+	if err != nil {
+		reqres.WriteError(w, r, reqres.APIErrorInvalidParameter, "invalid OCM share permissions", nil)
+		return
+	}
 	signature, err := h.signatures.inspect(r)
 	if err != nil {
 		logSignatureRefusal(ctx, "shares", true, err)
@@ -173,7 +182,11 @@ func (h *sharesHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if code := providerAllowedResp.GetStatus().GetCode(); code != rpc.Code_CODE_OK {
-		reqres.WriteError(w, r, reqres.APIErrorUnauthenticated, "provider not authorized", ingressRPCError("IsProviderAllowed", code))
+		if providerRefused(code) {
+			reqres.WriteError(w, r, reqres.APIErrorUntrustedService, "provider not authorized", ingressRPCError("IsProviderAllowed", code))
+			return
+		}
+		reqres.WriteError(w, r, reqres.APIErrorServerError, "error verifying provider authorization", ingressRPCError("IsProviderAllowed", code))
 		return
 	}
 	_, err = h.signatures.verify(ctx, signature, body, sender.Idp, gatewayClient)
@@ -201,9 +214,6 @@ func (h *sharesHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	o := &types.Opaque{}
-	utils.AppendPlainToOpaque(o, "resourceType", req.ResourceType)
-
 	createShareReq := &ocmcore.CreateOCMCoreShareRequest{
 		Description:  req.Description,
 		Name:         req.Name,
@@ -213,7 +223,7 @@ func (h *sharesHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		ShareWith:    userRes.User.Id,
 		ResourceType: getResourceTypeFromOCMRequest(req.ResourceType),
 		ShareType:    getOCMShareType(req.ShareType),
-		Protocols:    getProtocols(req.Protocols, o),
+		Protocols:    protocols,
 	}
 
 	if req.Expiration != 0 {
@@ -325,10 +335,19 @@ func getOCMShareType(t string) ocm.ShareType {
 	return ocm.ShareType_SHARE_TYPE_GROUP
 }
 
-func getProtocols(p Protocols, o *types.Opaque) []*ocm.Protocol {
+func getProtocols(p Protocols, o *types.Opaque) ([]*ocm.Protocol, error) {
 	prot := make([]*ocm.Protocol, 0, len(p))
 	for _, data := range p {
-		prot = append(prot, data.ToOCMProtocol(o))
+		converted, err := data.ToOCMProtocol(o)
+		if err != nil {
+			return nil, err
+		}
+		prot = append(prot, converted)
 	}
-	return prot
+	return prot, nil
+}
+
+// providerRefused tells a provider that policy refuses from a check that could not decide.
+func providerRefused(code rpc.Code) bool {
+	return code == rpc.Code_CODE_NOT_FOUND || code == rpc.Code_CODE_PERMISSION_DENIED
 }

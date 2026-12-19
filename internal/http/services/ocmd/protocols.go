@@ -26,7 +26,6 @@ import (
 	"strings"
 
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
-	providerv1beta1 "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typesv1beta1 "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	ocmshare "github.com/opencloud-eu/reva/v3/pkg/ocm/share"
 	utils "github.com/opencloud-eu/reva/v3/pkg/utils"
@@ -38,8 +37,9 @@ type Protocols []Protocol
 // Protocol represents the way of access the resource
 // in the OCM share.
 type Protocol interface {
-	// ToOCMProtocol convert the protocol to a ocm Protocol struct
-	ToOCMProtocol(*typesv1beta1.Opaque) *ocm.Protocol
+	// ToOCMProtocol convert the protocol to a ocm Protocol struct. It fails
+	// for rights that the resource cannot hold.
+	ToOCMProtocol(*typesv1beta1.Opaque) (*ocm.Protocol, error)
 }
 
 // protocols supported by the OCM API
@@ -82,32 +82,19 @@ func (w *WebDAV) UnmarshalJSON(data []byte) error {
 }
 
 // ToOCMProtocol convert the protocol to a ocm Protocol struct.
-func (w *WebDAV) ToOCMProtocol(o *typesv1beta1.Opaque) *ocm.Protocol {
-	resourceType := utils.ReadPlainFromOpaque(o, "resourceType")
-	perms := &ocm.SharePermissions{
-		Permissions: &providerv1beta1.ResourcePermissions{},
-	}
+func (w *WebDAV) ToOCMProtocol(o *typesv1beta1.Opaque) (*ocm.Protocol, error) {
+	// The sender's "share" right is not granted to the recipient, as before.
+	names := make([]string, 0, len(w.Permissions))
 	for _, p := range w.Permissions {
-		switch p {
-		case "read":
-			perms.Permissions.GetPath = true
-			perms.Permissions.GetQuota = true
-			perms.Permissions.InitiateFileDownload = true
-			perms.Permissions.ListContainer = true
-			perms.Permissions.ListRecycle = true
-			perms.Permissions.Stat = true
-		case "write":
-			perms.Permissions.InitiateFileUpload = true
-			perms.Permissions.RestoreRecycleItem = true
-			if resourceType == "folder" {
-				perms.Permissions.Move = true
-				perms.Permissions.CreateContainer = true
-				perms.Permissions.Delete = true
-			}
+		if p != "share" {
+			names = append(names, p)
 		}
 	}
-
-	return ocmshare.NewWebDAVProtocol(w.URI, w.SharedSecret, perms)
+	perms, err := ocmshare.WebDAVPermissions(names, utils.ReadPlainFromOpaque(o, "resourceType") == "folder")
+	if err != nil {
+		return nil, err
+	}
+	return ocmshare.NewWebDAVProtocol(w.URI, w.SharedSecret, perms), nil
 }
 
 // Webapp contains the parameters for the Webapp protocol.
@@ -117,8 +104,8 @@ type Webapp struct {
 }
 
 // ToOCMProtocol convert the protocol to a ocm Protocol struct.
-func (w *Webapp) ToOCMProtocol(_ *typesv1beta1.Opaque) *ocm.Protocol {
-	return ocmshare.NewWebappProtocol(w.URITemplate, utils.GetAppViewMode(w.ViewMode))
+func (w *Webapp) ToOCMProtocol(_ *typesv1beta1.Opaque) (*ocm.Protocol, error) {
+	return ocmshare.NewWebappProtocol(w.URITemplate, utils.GetAppViewMode(w.ViewMode)), nil
 }
 
 var protocolImpl = map[string]reflect.Type{

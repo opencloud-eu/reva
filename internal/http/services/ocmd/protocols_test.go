@@ -260,7 +260,10 @@ func TestWebDAVToOCMProtocol(t *testing.T) {
 				o = utils.AppendPlainToOpaque(nil, "resourceType", tt.resourceType)
 			}
 			w := &WebDAV{SharedSecret: "secret", URI: "http://example.org", Permissions: tt.permissions}
-			p := w.ToOCMProtocol(o)
+			p, err := w.ToOCMProtocol(o)
+			if err != nil {
+				t.Fatal(err)
+			}
 			got := p.GetWebdavOptions().GetPermissions().GetPermissions()
 			if !proto.Equal(got, tt.expected) {
 				t.Fatalf("permissions do not match. got=%+v expected=%+v", got, tt.expected)

@@ -98,6 +98,31 @@ type discoveryMetadata struct {
 	Capabilities []string `json:"capabilities"`
 	Criteria     []string `json:"criteria"`
 	JWKSURI      string   `json:"jwksUri"`
+	// ResourceTypes stays raw: protocol values are strings for some providers
+	// and objects for others, and only one flag is read from it.
+	ResourceTypes json.RawMessage `json:"resourceTypes"`
+}
+
+// FileGranularPermissions reports whether the peer advertises
+// "granular-permissions": true under the WebDAV receiver of its file resource
+// type. Any other shape, including a malformed list, reads as not advertised.
+func (d discoveryMetadata) FileGranularPermissions() bool {
+	var types []struct {
+		Name      string                     `json:"name"`
+		Protocols map[string]json.RawMessage `json:"protocols"`
+	}
+	if json.Unmarshal(d.ResourceTypes, &types) != nil {
+		return false
+	}
+	for _, t := range types {
+		var receiver struct {
+			Granular bool `json:"granular-permissions"`
+		}
+		if t.Name == "file" && json.Unmarshal(t.Protocols["webdav-receive"], &receiver) == nil && receiver.Granular {
+			return true
+		}
+	}
+	return false
 }
 
 // Discover returns enabled HTTPS metadata fetched directly from the peer's

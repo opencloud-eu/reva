@@ -40,6 +40,7 @@ import (
 type inboundGateway struct {
 	gateway.GatewayAPIClient
 	denied, fail   bool
+	status         rpc.Code // overrides the provider check result when set
 	authorizations atomic.Int32
 	domain, ip     string
 	recipientReads int
@@ -58,6 +59,9 @@ func (g *inboundGateway) IsProviderAllowed(_ context.Context, req *provider.IsPr
 	}
 	if g.denied {
 		code = rpc.Code_CODE_PERMISSION_DENIED
+	}
+	if g.status != rpc.Code_CODE_INVALID {
+		code = g.status
 	}
 	return &provider.IsProviderAllowedResponse{Status: &rpc.Status{Code: code, Message: "redact-gateway-status"}}, nil
 }
@@ -282,7 +286,7 @@ func TestInboundSignaturePolicy(t *testing.T) {
 				{name: "invalid sender port", badAuthority: true, want: 400},
 				{name: "oversized exact body", oversized: true, want: 413},
 				{name: "short body", shortBody: true, want: 400},
-				{name: "provider denied before discovery", headers: "signed", denied: true, want: unauthenticated, authorization: 1},
+				{name: "provider denied before discovery", headers: "signed", denied: true, want: http.StatusForbidden, authorization: 1},
 				{name: "gateway failure before discovery", headers: "signed", gatewayError: true, want: 500, authorization: 1},
 				{name: "permissive unsigned discovery failure", reason: "sender discovery failed", discoveryFails: true, want: discoveryFailure, authorization: 1, discovery: 1},
 				{name: "signed keys unavailable", reason: "sender keys unavailable", headers: "signed", keysFail: true, want: unauthenticated, authorization: 1, discovery: 1, keys: 1},

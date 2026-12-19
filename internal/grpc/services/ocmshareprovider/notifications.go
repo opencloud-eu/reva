@@ -17,7 +17,6 @@ import (
 	ocm "github.com/cs3org/go-cs3apis/cs3/sharing/ocm/v1beta1"
 	storage "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
-	"github.com/opencloud-eu/reva/v3/internal/http/services/ocmd"
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/client"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
@@ -42,6 +41,9 @@ type outboundNotification struct {
 	endpoint     *url.URL
 	standard     bool
 	resourceType string
+	// fileUpdate is set when the peer says it grants a file's update right
+	// without delete, so that the right can go on the wire as "update".
+	fileUpdate bool
 }
 
 func newNotificationSender(c *config, log *zerolog.Logger) (*notificationSender, error) {
@@ -131,6 +133,7 @@ func (s *notificationSender) prepare(ctx context.Context, g gateway.GatewayAPICl
 			return nil, errors.New("OCM notification requires a file or folder")
 		}
 		notice.resourceType = resourceType
+		notice.fileUpdate = resourceType == "file" && discovery.FileGranularPermissions()
 		return notice, nil
 	}
 
@@ -162,6 +165,19 @@ func (s *notificationSender) prepare(ctx context.Context, g gateway.GatewayAPICl
 		return nil, errors.New("OCM peer has no authorized HTTPS legacy notification endpoint")
 	}
 	return &outboundNotification{peer: domain, endpoint: endpoint}, nil
+}
+
+// fileUpdate names the upload right of a file "update" instead of "write", for
+// a peer that says it grants it without delete. Peers that do not say so keep
+// "write". The owner enforces the share's rights either way.
+func fileUpdate(permissions []string) []string {
+	named := slices.Clone(permissions)
+	for i, p := range named {
+		if p == "write" {
+			named[i] = "update"
+		}
+	}
+	return named
 }
 
 func webDAVPermissions(permissions *storage.ResourcePermissions) []string {
@@ -198,9 +214,8 @@ func standardWebDAVPermissions(native *storage.ResourcePermissions, resourceType
 		comparable.ListFileVersions = false
 		comparable.RestoreFileVersion = false
 	}
-	opaque := utils.AppendPlainToOpaque(&typespb.Opaque{}, "resourceType", resourceType)
-	expected := (&ocmd.WebDAV{Permissions: permissions}).ToOCMProtocol(opaque).GetWebdavOptions().GetPermissions().GetPermissions()
-	if !proto.Equal(expected, comparable) {
+	decoded, err := share.WebDAVPermissions(permissions, resourceType == "folder")
+	if err != nil || !proto.Equal(decoded.GetPermissions(), comparable) {
 		return nil, errUnrepresentablePermissions
 	}
 	return permissions, nil
@@ -310,6 +325,10 @@ func (s *service) updateLockedWithNotification(ctx context.Context, user *userpb
 		permissions, err = permissionSnapshot(current, candidate, notice.resourceType)
 		if err != nil {
 			return &ocm.UpdateOCMShareResponse{Status: status.NewInvalidArg(ctx, err.Error())}, nil
+		}
+		if notice.fileUpdate && permissions != nil {
+			named := fileUpdate(*permissions)
+			permissions = &named
 		}
 	}
 	if notice.standard && permissions == nil {

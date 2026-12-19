@@ -95,7 +95,7 @@ func TestCommittedGrantEventsReachExactRecipient(t *testing.T) {
 	s := &service{repo: repo, attester: attester, log: &log, eventStream: stream, gatewaySelector: selector}
 	creator := &userpb.UserId{Idp: "issuer.example", OpaqueId: "original-sender"}
 	owner := &userpb.UserId{Idp: "owner.example", OpaqueId: "resource-owner"}
-	read, err := notificationPermissions([]string{"read"}, true)
+	read, err := share.WebDAVPermissions([]string{"read"}, true)
 	require.NoError(t, err)
 	store := func(providerID string, grantee *provider.Grantee) *ocm.ReceivedShare {
 		t.Helper()

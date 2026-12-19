@@ -38,6 +38,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/httpsig"
 	ocmnotification "github.com/opencloud-eu/reva/v3/pkg/ocm/notification"
+	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
 	"github.com/opencloud-eu/reva/v3/pkg/sharedconf"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
@@ -234,9 +235,13 @@ func (h *notifHandler) handleShareChangePermission(ctx context.Context, req *not
 	utils.AppendPlainToOpaque(o, "grantee", req.Notification.Grantee)
 	utils.AppendPlainToOpaque(o, "resourceType", req.ResourceType)
 
+	protocols, err := getProtocols(req.Notification.Protocols, o)
+	if err != nil {
+		return status.NewInvalidArg(ctx, "invalid OCM share permissions"), nil
+	}
 	res, err := gatewayClient.UpdateOCMCoreShare(ctx, &ocmcore.UpdateOCMCoreShareRequest{
 		OcmShareId: req.ProviderId,
-		Protocols:  getProtocols(req.Notification.Protocols, o),
+		Protocols:  protocols,
 		Opaque:     o,
 	})
 	if err != nil {
@@ -294,8 +299,12 @@ func (h *notifHandler) standardNotification(w http.ResponseWriter, r *http.Reque
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	if allowed.GetStatus().GetCode() != rpc.Code_CODE_OK {
-		w.WriteHeader(http.StatusForbidden)
+	if code := allowed.GetStatus().GetCode(); code != rpc.Code_CODE_OK {
+		if providerRefused(code) {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 		return
 	}
 	verified, err := h.signatures.verify(ctx, signature, body, claims.SenderDomain, gatewayClient)

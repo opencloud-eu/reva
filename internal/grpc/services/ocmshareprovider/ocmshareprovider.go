@@ -194,9 +194,13 @@ func (s *service) webdavURL(_ context.Context, share *ocm.Share) string {
 	return p
 }
 
-func (s *service) getWebdavProtocol(ctx context.Context, share *ocm.Share, m *ocm.AccessMethod_WebdavOptions) *ocmd.WebDAV {
+func (s *service) getWebdavProtocol(ctx context.Context, share *ocm.Share, m *ocm.AccessMethod_WebdavOptions, namesFileUpdate bool) *ocmd.WebDAV {
+	permissions := webDAVPermissions(m.WebdavOptions.GetPermissions())
+	if namesFileUpdate {
+		permissions = fileUpdate(permissions)
+	}
 	return &ocmd.WebDAV{
-		Permissions:  webDAVPermissions(m.WebdavOptions.GetPermissions()),
+		Permissions:  permissions,
 		URI:          s.webdavURL(ctx, share),
 		SharedSecret: share.Token,
 	}
@@ -212,13 +216,13 @@ func (s *service) getWebappProtocol(share *ocm.Share) *ocmd.Webapp {
 	}
 }
 
-func (s *service) getProtocols(ctx context.Context, share *ocm.Share) ocmd.Protocols {
+func (s *service) getProtocols(ctx context.Context, share *ocm.Share, namesFileUpdate bool) ocmd.Protocols {
 	var p ocmd.Protocols
 	for _, m := range share.AccessMethods {
 		var newProtocol ocmd.Protocol
 		switch t := m.Term.(type) {
 		case *ocm.AccessMethod_WebdavOptions:
-			newProtocol = s.getWebdavProtocol(ctx, share, t)
+			newProtocol = s.getWebdavProtocol(ctx, share, t, namesFileUpdate)
 		case *ocm.AccessMethod_WebappOptions:
 			newProtocol = s.getWebappProtocol(share)
 		}
@@ -227,6 +231,23 @@ func (s *service) getProtocols(ctx context.Context, share *ocm.Share) ocmd.Proto
 		}
 	}
 	return p
+}
+
+// peerGrantsFileUpdate tells whether the recipient's discovery says it grants a
+// file's update right without delete. Without a discovery client, or when the
+// lookup fails, the answer is no and the share keeps the coarse "write".
+func (s *service) peerGrantsFileUpdate(ctx context.Context, grantee *userpb.UserId) bool {
+	if s.notifications == nil {
+		return false
+	}
+	domain, err := providerdomain.CanonicalOCMHost(grantee.GetIdp())
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.notifications.timeout)
+	defer cancel()
+	discovery, err := s.notifications.peers.Discover(ctx, domain)
+	return err == nil && discovery.FileGranularPermissions()
 }
 
 func (s *service) CreateOCMShare(ctx context.Context, req *ocm.CreateOCMShareRequest) (*ocm.CreateOCMShareResponse, error) {
@@ -327,7 +348,7 @@ func (s *service) CreateOCMShare(ctx context.Context, req *ocm.CreateOCMShareReq
 		SenderDisplayName: user.DisplayName,
 		ShareType:         "user",
 		ResourceType:      getResourceType(info),
-		Protocols:         s.getProtocols(ctx, ocmshare),
+		Protocols:         s.getProtocols(ctx, ocmshare, getResourceType(info) == "file" && s.peerGrantsFileUpdate(ctx, req.GetGrantee().GetUserId())),
 	}
 
 	if req.Expiration != nil {
@@ -675,7 +696,7 @@ func (s *service) notify(ctx context.Context, notificationType string, share *oc
 func (s *service) legacyNotification(ctx context.Context, notificationType string, share *ocm.Share) *client.NotificationRequest {
 	notification := &client.Notification{Grantee: share.GetGrantee().GetUserId().GetOpaqueId()}
 	if notificationType == client.SHARE_CHANGE_PERMISSION {
-		notification.Protocols = s.getProtocols(ctx, share)
+		notification.Protocols = s.getProtocols(ctx, share, false)
 	}
 
 	return &client.NotificationRequest{

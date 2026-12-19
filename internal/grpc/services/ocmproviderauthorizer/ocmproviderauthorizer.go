@@ -23,6 +23,7 @@ import (
 
 	ocmprovider "github.com/cs3org/go-cs3apis/cs3/ocm/provider/v1beta1"
 	"github.com/go-viper/mapstructure/v2"
+	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/provider"
 	"github.com/opencloud-eu/reva/v3/pkg/ocm/provider/authorizer/registry"
@@ -122,6 +123,20 @@ func (s *service) GetInfoByDomain(ctx context.Context, req *ocmprovider.GetInfoB
 func (s *service) IsProviderAllowed(ctx context.Context, req *ocmprovider.IsProviderAllowedRequest) (*ocmprovider.IsProviderAllowedResponse, error) {
 	err := s.pa.IsProviderAllowed(ctx, req.Provider)
 	if err != nil {
+		// Keep a refusal by policy apart from a check that could not be made.
+		// The text stays fixed so that no backend detail reaches the caller.
+		var notFound errtypes.IsNotFound
+		var denied errtypes.IsPermissionDenied
+		log := appctx.GetLogger(ctx)
+		switch {
+		case errors.As(err, &notFound):
+			log.Debug().Err(err).Str("domain", req.GetProvider().GetDomain()).Msg("provider not allowed")
+			return &ocmprovider.IsProviderAllowedResponse{Status: status.NewNotFound(ctx, "provider not allowed")}, nil
+		case errors.As(err, &denied):
+			log.Debug().Err(err).Str("domain", req.GetProvider().GetDomain()).Msg("provider not allowed")
+			return &ocmprovider.IsProviderAllowedResponse{Status: status.NewPermissionDenied(ctx, nil, "provider not allowed")}, nil
+		}
+		log.Error().Err(err).Str("domain", req.GetProvider().GetDomain()).Msg("error verifying mesh provider")
 		return &ocmprovider.IsProviderAllowedResponse{
 			Status: status.NewInternal(ctx, "error verifying mesh provider"),
 		}, nil

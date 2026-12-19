@@ -125,7 +125,11 @@ func (h *invitesHandler) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if code := providerAllowedResp.GetStatus().GetCode(); code != rpc.Code_CODE_OK {
-		reqres.WriteError(w, r, reqres.APIErrorUntrustedService, "provider not trusted", ingressRPCError("IsProviderAllowed", code))
+		if providerRefused(code) {
+			reqres.WriteError(w, r, reqres.APIErrorUntrustedService, "provider not trusted", ingressRPCError("IsProviderAllowed", code))
+			return
+		}
+		reqres.WriteError(w, r, reqres.APIErrorServerError, "error verifying provider authorization", ingressRPCError("IsProviderAllowed", code))
 		return
 	}
 	_, err = h.signatures.verify(ctx, signature, body, req.RecipientProvider, gatewayClient)

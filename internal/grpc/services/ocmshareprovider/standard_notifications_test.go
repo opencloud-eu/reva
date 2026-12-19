@@ -419,7 +419,7 @@ func TestSignedNotificationTLSRoundTrip(t *testing.T) {
 					Grantee:      &storage.Grantee{Type: storage.GranteeType_GRANTEE_TYPE_USER, Id: &storage.Grantee_UserId{UserId: remoteOwner.GetId()}},
 					ResourceType: kind,
 					ShareType:    ocm.ShareType_SHARE_TYPE_USER, //nolint:staticcheck // Matches the received user share used by legacy and standard notifications.
-					Protocols:    []*ocm.Protocol{(&ocmd.WebDAV{Permissions: []string{"read"}}).ToOCMProtocol(nil)},
+					Protocols:    []*ocm.Protocol{readOnlyProtocol(t)},
 				})
 				require.NoError(t, err)
 				return &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: item.GetId()}}
@@ -858,7 +858,8 @@ func TestStandardWebDAVPermissionProjection(t *testing.T) {
 	fileEditor := conversions.NewFileEditorRole().CS3ResourcePermissions()
 	uploader := conversions.NewUploaderRole().CS3ResourcePermissions()
 	opaque := utils.AppendPlainToOpaque(&types.Opaque{}, "resourceType", "file")
-	decoded := (&ocmd.WebDAV{Permissions: []string{"read", "write"}}).ToOCMProtocol(opaque)
+	decoded, err := (&ocmd.WebDAV{Permissions: []string{"read", "write"}}).ToOCMProtocol(opaque)
+	require.NoError(t, err)
 	require.True(t, proto.Equal(fileEditor, decoded.GetWebdavOptions().GetPermissions().GetPermissions()))
 	withExtraRight := func(p *storage.ResourcePermissions, add func(*storage.ResourcePermissions)) *storage.ResourcePermissions {
 		result := proto.CloneOf(p)
@@ -966,4 +967,11 @@ func TestSignedNotificationExpirationOnlyKeepsExistingRights(t *testing.T) {
 	require.True(t, proto.Equal(updated, read()), "neither the expiry nor the permissions may change")
 	require.Zero(t, posts.Load())
 	require.Equal(t, 1, statCalls)
+}
+
+func readOnlyProtocol(t *testing.T) *ocm.Protocol {
+	t.Helper()
+	protocol, err := (&ocmd.WebDAV{Permissions: []string{"read"}}).ToOCMProtocol(nil)
+	require.NoError(t, err)
+	return protocol
 }

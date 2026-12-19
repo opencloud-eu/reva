@@ -40,6 +40,7 @@ import (
 type notificationGateway struct {
 	gateway.GatewayAPIClient
 	allowed       bool
+	status        rpc.Code // overrides the provider check result when set
 	mutation      func(*ocmcore.UpdateOCMCoreShareRequest)
 	delete        func(*ocmcore.DeleteOCMCoreShareRequest)
 	removeContact func(*invitepb.DeleteAcceptedUserRequest)
@@ -49,6 +50,9 @@ func (g *notificationGateway) IsProviderAllowed(context.Context, *provider.IsPro
 	code := rpc.Code_CODE_PERMISSION_DENIED
 	if g.allowed {
 		code = rpc.Code_CODE_OK
+	}
+	if g.status != rpc.Code_CODE_INVALID {
+		code = g.status
 	}
 	return &provider.IsProviderAllowedResponse{Status: &rpc.Status{Code: code}}, nil
 }
