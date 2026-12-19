@@ -1,0 +1,16 @@
+[log]
+mode = "json"
+
+[shared]
+gatewaysvc = "{{issuer_address}}"
+jwt_secret = "{{issuer_id}}"
+
+[grpc]
+address = "{{grpc_address}}"
+
+[grpc.services.authprovider]
+auth_manager = "machine"
+
+[grpc.services.authprovider.auth_managers.machine]
+api_key = "signed-fixture-machine-key"
+gateway_addr = "{{issuer_address}}"
