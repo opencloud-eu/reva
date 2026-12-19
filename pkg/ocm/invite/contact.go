@@ -24,6 +24,23 @@ type ExactContactRepository interface {
 	DeleteRemoteUserWithReceipt(context.Context, *userpb.UserId, *userpb.UserId) (*RemoteUserRemoval, error)
 }
 
+// VerifiedContactRepository checks a historical owner while the selected pair is locked.
+type VerifiedContactRepository interface {
+	DeleteVerifiedRemoteUser(context.Context, *userpb.UserId, *userpb.UserId, ContactRemovalOptions) (*RemoteUserRemoval, error)
+}
+
+// ContactRemovalOptions selects the additional checks for authenticated removal.
+type ContactRemovalOptions struct {
+	// ResolveLocalOwner may fill missing fields of a local caller. Like
+	// CheckUnboundOwner it runs under the driver lock and must not reenter it.
+	ResolveLocalOwner func() (*userpb.UserId, error)
+	// CheckUnboundOwner runs before removing a selected row without an owner binding.
+	// The check must not call the repository while its lock is held.
+	CheckUnboundOwner func() error
+	// MatchActorAlias allows a historical redundant provider suffix for a verified actor.
+	MatchActorAlias bool
+}
+
 // ContactIdentityRepository resolves a public contact pair to its stored local owner.
 // A nil result and nil error means the pair is absent.
 type ContactIdentityRepository interface {
@@ -71,14 +88,34 @@ func ContactProvider(raw string) (string, error) {
 	return providerdomain.CanonicalOCMHost(u.Host)
 }
 
-// ContactIndex selects a single public actor. Only a local unlink may use an
-// omitted provider to select a uniquely named legacy contact.
+// ContactAlias matches an opaque ID plus one redundant qualifier for the
+// same authority. Only the qualifier is interpreted as a host.
+func ContactAlias(qualified, opaque, authority string) bool {
+	suffix, ok := strings.CutPrefix(qualified, opaque+"@")
+	if !ok {
+		return false
+	}
+	if host, ok := strings.CutPrefix(suffix, "https://"); ok {
+		suffix = host
+	} else {
+		suffix = strings.TrimPrefix(suffix, "http://")
+	}
+	host, err := providerdomain.CanonicalOCMHost(suffix)
+	return err == nil && host == authority
+}
+
+// ContactIndex selects a single public actor by its exact stored opaque ID.
 func ContactIndex(users []*userpb.User, remote *userpb.UserId, allowMissingProvider bool) (int, error) {
+	return contactIndex(users, remote, allowMissingProvider, false)
+}
+
+func contactIndex(users []*userpb.User, remote *userpb.UserId, allowMissingProvider, matchActorAlias bool) (int, error) {
 	want, providerErr := ContactProvider(remote.GetIdp())
 	index := -1
 	for i, user := range users {
 		id := user.GetId()
-		if id.GetOpaqueId() != remote.GetOpaqueId() {
+		if id.GetOpaqueId() != remote.GetOpaqueId() &&
+			!(matchActorAlias && providerErr == nil && ContactAlias(id.GetOpaqueId(), remote.GetOpaqueId(), want)) {
 			continue
 		}
 		if remote.GetIdp() == "" {
@@ -120,6 +157,14 @@ func ContactOwnerKey(local string, remote *userpb.UserId) string {
 func sameContactOwner(a, b *userpb.UserId) bool {
 	return a.GetOpaqueId() == b.GetOpaqueId() && a.GetIdp() == b.GetIdp() &&
 		a.GetTenantId() == b.GetTenantId() && a.GetType() == b.GetType()
+}
+
+// MatchesInviteIssuer permits a directory to fill only fields omitted by the issuer.
+func MatchesInviteIssuer(issued, owner *userpb.UserId) bool {
+	return owner.GetOpaqueId() != "" && owner.GetOpaqueId() == issued.GetOpaqueId() &&
+		(issued.GetIdp() == "" || owner.GetIdp() == issued.GetIdp()) &&
+		(issued.GetTenantId() == "" || owner.GetTenantId() == issued.GetTenantId()) &&
+		(issued.GetType() == 0 || owner.GetType() == issued.GetType())
 }
 
 func (owners ContactOwners) bucketOwner(local string, users []*userpb.User) (*userpb.UserId, error) {
@@ -166,6 +211,43 @@ func (owners ContactOwners) CheckAdmission(local, remote *userpb.UserId, users [
 	return ErrUserAlreadyAccepted
 }
 
+// SelectRemoval authorizes one pair while the driver holds its write lock.
+func (owners ContactOwners) SelectRemoval(local, remote *userpb.UserId, users []*userpb.User, options ContactRemovalOptions) (int, error) {
+	owner, err := owners.bucketOwner(local.GetOpaqueId(), users)
+	if err != nil {
+		return -1, err
+	}
+	// ForwardInvite stores the login ID as supplied. AcceptInvite can store
+	// a fuller directory ID. Only a compatible local login may resolve it.
+	needsLookup := owner != nil && !sameContactOwner(owner, local)
+	if needsLookup && (options.MatchActorAlias || options.ResolveLocalOwner == nil || !MatchesInviteIssuer(local, owner)) {
+		return -1, ErrContactIdentityConflict
+	}
+	index, err := contactIndex(users, remote, !options.MatchActorAlias, options.MatchActorAlias)
+	if err != nil || index < 0 {
+		return index, err
+	}
+	bound := owners[ContactOwnerKey(local.GetOpaqueId(), users[index].GetId())]
+	if needsLookup {
+		if bound == nil {
+			return -1, ErrContactIdentityConflict
+		}
+		resolved, err := options.ResolveLocalOwner()
+		if err != nil {
+			return -1, err
+		}
+		if !sameContactOwner(bound, resolved) {
+			return -1, ErrContactIdentityConflict
+		}
+	}
+	if options.CheckUnboundOwner != nil && bound == nil {
+		if err := options.CheckUnboundOwner(); err != nil {
+			return -1, err
+		}
+	}
+	return index, nil
+}
+
 // Resolve looks up a provider-qualified pair and returns only its own binding.
 // A legacy row requires the caller to resolve the local owner independently.
 func (owners ContactOwners) Resolve(local, remote *userpb.UserId, users []*userpb.User) (*userpb.UserId, error) {
@@ -175,7 +257,7 @@ func (owners ContactOwners) Resolve(local, remote *userpb.UserId, users []*userp
 	if _, err := providerdomain.CanonicalOCMHost(remote.GetIdp()); err != nil {
 		return nil, ErrIncompletePair
 	}
-	index, err := ContactIndex(users, remote, false)
+	index, err := contactIndex(users, remote, false, true)
 	if err != nil || index < 0 {
 		return nil, err
 	}
