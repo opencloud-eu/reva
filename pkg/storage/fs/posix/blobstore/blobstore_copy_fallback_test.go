@@ -15,6 +15,7 @@ import (
 	posixblobstore "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
 	posixhelpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
 	"github.com/opencloud-eu/reva/v3/tests/helpers"
+	"github.com/rs/zerolog"
 )
 
 var _ = Describe("Blobstore with copy fallback", func() {
@@ -28,7 +29,8 @@ var _ = Describe("Blobstore with copy fallback", func() {
 		env, err = posixhelpers.NewTestEnv(map[string]interface{}{})
 		Expect(err).ToNot(HaveOccurred())
 
-		bs, err = posixblobstore.New(env.Root)
+		logger := zerolog.New(GinkgoWriter)
+		bs, err = posixblobstore.New(env.Root, &logger)
 		Expect(err).ToNot(HaveOccurred())
 
 		// force the copy-based upload path, as if the upload area and the
