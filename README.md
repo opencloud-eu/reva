@@ -26,7 +26,7 @@ The `main` branch of this repository gets no more changes. Everything on it up t
 
 ## Moving a pull request
 
-A pull request that is open here has to be opened again in opencloud-eu/opencloud. The script [`move-pull-request.sh`](move-pull-request.sh) carries its commits over. They keep their authors, dates and messages.
+A pull request that is open against `main` here has to be opened again in opencloud-eu/opencloud. Pull requests against a `stable-*` branch are not affected, they stay here and get merged here. The script [`move-pull-request.sh`](move-pull-request.sh) carries its commits over. They keep their authors, dates and messages.
 
 ```sh
 curl -fsSLo /tmp/move-pull-request.sh https://raw.githubusercontent.com/opencloud-eu/reva/main/move-pull-request.sh
@@ -38,6 +38,7 @@ bash /tmp/move-pull-request.sh 1234    # the number of the pull request here
 The script rebases the commits on the last version of `main` that had the code, the tag `v3.2.0`, gives them the import path that Reva has in OpenCloud and commits them below `reva/`. A `#123` in a commit message becomes `opencloud-eu/reva#123`, so that it doesn't point to an issue of OpenCloud. Write it that way in the description of the new pull request too, a `Fixes #123` there would close an issue of OpenCloud. If something doesn't work, it leaves your branch as it was.
 
 - If the commits conflict with that version, the script says where. Rebase the branch on `v3.2.0` here, push it, and run the script again. Don't rebase it on `main` or update it from `main`, which has no code any more.
+- Merge commits are not carried over. If one has changes of its own, such as a resolved conflict, they would get lost, so the script stops and says how to make one commit of the branch that keeps them.
 - With `-r <your clone of reva>` it downloads less. With `-r` it also takes the name of a branch in that clone, for a change that has no pull request yet.
 
 Some files have no counterpart in OpenCloud. The script leaves them out and lists them, and that part of the change is made by hand:

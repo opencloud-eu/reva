@@ -2,8 +2,8 @@
 # Copyright 2026 OpenCloud GmbH <mail@opencloud.eu>
 # SPDX-License-Identifier: Apache-2.0
 #
-# Moves a pull request of opencloud-eu/reva to opencloud-eu/opencloud, which
-# has reva in its directory reva/ now.
+# Moves a pull request against main of opencloud-eu/reva to
+# opencloud-eu/opencloud, which has reva in its directory reva/ now.
 #
 #   move-pull-request.sh [-r <reva clone>] <number of the pull request>
 #   move-pull-request.sh [-r <reva clone>] <branch>
@@ -13,6 +13,9 @@
 # and with the import path that reva has in opencloud. They keep their authors,
 # dates and messages. Then it lists what it could not carry over, for you to do
 # by hand. If something goes wrong, it leaves your branch as it was.
+#
+# Merge commits are not carried over. If one has changes of its own, such as a
+# resolved conflict, the script stops and says what to do.
 #
 # A number is read from GitHub, so push what you want to move. A branch is read
 # from your clone of reva, for a change that has no pull request yet.
@@ -34,7 +37,7 @@ new_module=github.com/opencloud-eu/opencloud/reva
 last=957c8533918048914254e91b97db66bd709172f9
 
 usage() {
-	sed -n '5,25s/^# \{0,1\}//p' "$0" >&2
+	sed -n '5,28s/^# \{0,1\}//p' "$0" >&2
 	exit 1
 }
 
@@ -141,6 +144,96 @@ if [ "$(rgit rev-list --count main..moved)" -eq 0 ]; then
 	exit 0
 fi
 
+# The rebase below leaves the merge commits out. Most of them only bring main
+# into the branch, and nothing is lost with them. One that was changed by hand,
+# to resolve a conflict or to repair what the merge broke, has changes that are
+# in no other commit, and they would be missing in opencloud without a word.
+# So merge the parents of each one again and compare.
+
+# merges_alone <merge commit> <parent> <parent>: merging the parents again
+# gives what the merge commit has.
+merges_alone() {
+	local alone=1
+	rgit checkout -q --detach "$2"
+	if rgit merge -q --no-commit --no-ff "$3" > /dev/null 2>&1 &&
+		[ "$(rgit write-tree)" = "$(rgit rev-parse "$1^{tree}")" ]; then
+		alone=0
+	fi
+	rgit reset -q --hard
+	rgit clean -q -fdx
+	return $alone
+}
+
+# only_took_main <merge commit> <parent> <other parent>: the other parent is
+# main after the code moved away, and all that the merge commit has and the
+# parent doesn't is in main. Such a merge conflicts in every file that the
+# branch changes, because main deleted it, and keeping the file is no change.
+only_took_main() {
+	local path
+	if [ "$3" = "$last" ] || ! rgit merge-base --is-ancestor "$last" "$3" ||
+		! rgit merge-base --is-ancestor "$3" main; then
+		return 1
+	fi
+	while IFS= read -r -d '' path; do
+		if ! rgit cat-file -e "$3:$path" 2> /dev/null; then
+			return 1
+		fi
+	done < <(rgit diff --name-only -z --no-renames --diff-filter=d "$2" "$1")
+}
+
+# Whether the branch was updated from main after the code moved away. Then a
+# plain "git rebase v3.2.0" in the clone of the contributor is no way out: it
+# would take the commit that removed the code along.
+updated=
+base=$(rgit merge-base main moved || true)
+if [ -n "$base" ] && [ "$base" != "$last" ] && rgit merge-base --is-ancestor "$last" "$base"; then
+	updated=1
+fi
+# how_to_rebase prints the commands that put such a branch on the code again.
+how_to_rebase() {
+	echo "  git fetch $reva_url main"
+	echo "  git rebase --onto ${last:0:10} FETCH_HEAD"
+}
+
+: > "$tmp/merges"
+for merge in $(rgit rev-list --merges main..moved); do
+	read -r -a parents <<< "$(rgit rev-list --parents -n 1 "$merge")"
+	if [ ${#parents[@]} -eq 3 ] && {
+		merges_alone "${parents[@]}" ||
+			only_took_main "$merge" "${parents[1]}" "${parents[2]}" ||
+			only_took_main "$merge" "${parents[2]}" "${parents[1]}"
+	}; then
+		continue
+	fi
+	rgit log -1 --format='  %h %s' "$merge" >> "$tmp/merges"
+done
+if [ -s "$tmp/merges" ]; then
+	{
+		echo "Some changes of $name are only in a merge commit, such as a"
+		echo "resolved conflict or a fix that was made while merging:"
+		cat "$tmp/merges"
+		echo "Only the other commits are carried over, so these changes would be missing"
+		echo "in opencloud. git show <commit> shows them."
+		if [ -n "$updated" ]; then
+			echo "The branch was also updated from main, which has no code any more. Take the"
+			echo "merge commits out in your clone of reva:"
+			how_to_rebase
+			echo "Make the changes again in a commit,"
+		else
+			echo "Make one commit of the branch in your clone of reva, which keeps everything"
+			echo "that is in it:"
+			echo "  git fetch $reva_url tag v3.2.0"
+			echo '  git reset --soft "$(git merge-base v3.2.0 HEAD)" && git commit'
+		fi
+		if [ -n "$number" ]; then
+			echo "push it with --force, then run this again."
+		else
+			echo "then run this again."
+		fi
+	} >&2
+	exit 1
+fi
+
 # Onto the last commit of main that had the code, which is what reva/ in
 # opencloud started from. main itself has no code any more. That also makes one
 # line of commits out of a branch that has merges, and drops the notice if the
@@ -151,8 +244,14 @@ if ! rgit rebase -q --force-rebase --onto "$last" main > "$tmp/rebase.log" 2>&1;
 		echo "The commits of $name don't fit on v3.2.0, the last version of reva's"
 		echo "main that had the code. Conflicts in:"
 		rgit diff --name-only --diff-filter=U | sed 's/^/  /'
-		echo "Rebase the branch on the tag v3.2.0 in your clone of reva (not on main, which"
-		echo "has no code any more) and resolve them there,"
+		if [ -n "$updated" ]; then
+			echo "The branch was updated from main, which has no code any more. Rebase it"
+			echo "this way in your clone of reva and resolve them there,"
+			how_to_rebase
+		else
+			echo "Rebase the branch on the tag v3.2.0 in your clone of reva (not on main, which"
+			echo "has no code any more) and resolve them there,"
+		fi
 		if [ -n "$number" ]; then
 			echo "push it, then run this again."
 		else
@@ -205,14 +304,16 @@ moved=0
 for commit in $(rgit rev-list --reverse --no-merges "$last"..moved); do
 	carry=()
 	try=()
-	while IFS= read -r path; do
+	# NUL-separated: with newlines between them, git quotes a name that has a
+	# tab, a newline, a quote or a backslash, and that is not the name any more
+	while IFS= read -r -d '' path; do
 		class=$(class_of "$path")
 		case $class in
 			carry) carry+=("$path") ;;
 			try) try+=("$path") ;;
-			*) echo "$path" >> "$tmp/left.$class" ;;
+			*) printf '%s\n' "$path" >> "$tmp/left.$class" ;;
 		esac
-	done < <(rgit diff --name-only --no-renames "$commit^" "$commit")
+	done < <(rgit diff --name-only -z --no-renames "$commit^" "$commit")
 
 	if [ ${#carry[@]} -gt 0 ]; then
 		: > "$tmp/patch"
@@ -240,7 +341,7 @@ for commit in $(rgit rev-list --reverse --no-merges "$last"..moved); do
 			if git apply --check --index --directory=reva "$tmp/patch" 2> /dev/null; then
 				git apply --index --whitespace=nowarn --directory=reva "$tmp/patch"
 			else
-				echo "$path" >> "$tmp/left.byhand"
+				printf '%s\n' "$path" >> "$tmp/left.byhand"
 			fi
 		done
 	fi
