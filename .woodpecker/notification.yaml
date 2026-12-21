@@ -8,10 +8,13 @@ variables:
 
 depends_on: [api-integration-test-on-decomposed, api-integration-test-on-decomposedS3, api-integration-test-on-posixfs, cs3api-validator-decomposed, test, test-benchmark, test-integration]
 runs_on: [ success, failure ]
+# only in opencloud-eu/reva: a copy of it, e.g. a private one, posts nothing to the Matrix channel
 when:
-  - event: [ push , manual ]
+  - repo: opencloud-eu/reva
+    event: [ push , manual ]
     branch: stable-2.40
-  - event: [ pull_request, cron ]
+  - repo: opencloud-eu/reva
+    event: [ pull_request, cron ]
 skip_clone: true
 
 steps:
