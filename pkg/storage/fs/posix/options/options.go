@@ -58,7 +58,8 @@ type Options struct {
 	// can't be kept on the new file, the restore aborts, and where the check at startup finds
 	// that ACLs can't be copied from one file to another, the service refuses to start.
 	// Without it, the restore of such a file writes into the file itself, as before, and the
-	// check only logs a warning. The rollback of an upload restores a version too.
+	// check only logs a warning. The rollback of an upload restores a version too. A new version
+	// uploaded of a file whose ACL can't be kept is only accessible to its owner, with or without it.
 	RequireAtomicRestore bool `mapstructure:"require_atomic_restore"`
 
 	ScanFS                   bool   `mapstructure:"scan_fs"`

@@ -9,36 +9,42 @@ import (
 	"syscall"
 
 	"github.com/pkg/errors"
-	"github.com/pkg/xattr"
+	"github.com/rs/zerolog"
 
-	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/sysxattr"
 )
+
+// keepFileAttributes is blobstore.KeepFileAttributes, other functions are only for tests
+type keepFileAttributes func(target string, temp *os.File, log *zerolog.Logger) error
 
 // checkACLs runs checkACLCopy on dir. With the option require_atomic_restore, a failure is
 // returned, so that the service refuses to start, rather than failing every restore and every
-// rollback of an upload. Without it, the restore writes into the file itself where it can't keep
-// its ACL, so a failure is only logged.
-func (t *Tree) checkACLs(dir string, set func(path, name string, value []byte) error) error {
-	err := t.checkACLCopy(dir, set)
+// rollback of an upload. Without it, a failure is only logged.
+func (t *Tree) checkACLs(dir string, set func(path, name string, value []byte) error, keep keepFileAttributes) error {
+	err := t.checkACLCopy(dir, set, keep)
 	if err == nil || t.options.RequireAtomicRestore {
 		return err
 	}
-	t.log.Warn().Err(err).Str("path", dir).Msg("the ACL check failed: restoring versions and rolling back uploads write into the files whose ACL can't be copied, which isn't atomic. With require_atomic_restore, they abort for those files, and the service refuses to start")
+	t.log.Warn().Err(err).Str("path", dir).Msg("the ACL check failed, starting anyway as require_atomic_restore isn't set")
 	return nil
 }
 
-// checkACLCopy checks that the ACL of a file can be copied to another file, as the restore of a
-// revision does when it replaces a file with a new one (see RestoreRevision). Where it can't keep
-// the ACL of the file, the restore aborts with the option require_atomic_restore, and so does the
-// rollback of an upload, whose node then stays marked as processing. Without the option, it
-// writes into the file itself instead.
+// aclCopyFailureConsequences says what happens to a file whose ACL can't be copied
+const aclCopyFailureConsequences = "restoring versions and rolling back uploads write into the files whose ACL can't be copied, which isn't atomic (with require_atomic_restore, they abort), and new versions uploaded of them are only accessible to their owner"
+
+// checkACLCopy checks that the ACL of a file can be copied to another file, as the upload of a new
+// version and the restore of a revision do when they replace a file with a new one: it copies it
+// with blobstore.KeepFileAttributes, as they do. When they can't keep the ACL of the file, the
+// restore writes into the file itself instead, which isn't atomic, or aborts with the option
+// require_atomic_restore, and so does the rollback of an upload, whose node then stays marked as
+// processing. The upload makes the new version accessible to its owner only.
 //
 // It only checks the dir, usually the root of the storage, not spaces on other mounts below it.
 // And it can't catch the failures that depend on the ACL of the file itself, e.g. entries for
 // users that an NFS server with ID mapping can't map anymore: for those, the restore aborts.
 //
-// set is xattr.Set, other functions are only for tests.
-func (t *Tree) checkACLCopy(dir string, set func(path, name string, value []byte) error) error {
+// set is xattr.Set, keep is blobstore.KeepFileAttributes, other functions are only for tests.
+func (t *Tree) checkACLCopy(dir string, set func(path, name string, value []byte) error, keep keepFileAttributes) error {
 	src, err := createACLCheckFile(dir, "posixfs-acl-check-src-")
 	if err != nil {
 		return err
@@ -52,31 +58,26 @@ func (t *Tree) checkACLCopy(dir string, set func(path, name string, value []byte
 
 	// A POSIX ACL with more than the minimal entries, which only mirror the mode: an entry for a
 	// named user (the service itself, as any user would do) and the mask that comes with it.
-	// ENOTSUP: no POSIX ACLs on this file system, so there are none for the restore to copy.
-	// Another error only says that this ACL can't be set, e.g. because the uid of the service
-	// isn't mapped in its user namespace, not that the ACLs of files can't be copied: the
-	// check can't tell then, and the restore aborts if they can't.
-	err = set(src, posixACLAccessAttr, posixACLForUser(uint32(os.Geteuid())))
+	// ENOTSUP: no POSIX ACLs on this file system, so there are none to copy. Another error only
+	// says that this ACL can't be set, e.g. because the uid of the service isn't mapped in its user
+	// namespace, not that the ACLs of files can't be copied: the check can't tell then. On an NFSv4
+	// mount, the file has the NFSv4 ACL the NFS client shows on a new file, which is copied as well:
+	// a named principal would need the server to map it, which depends on the setup rather than on
+	// the file system.
+	err = set(src, sysxattr.POSIXACLAccess, posixACLForUser(uint32(os.Geteuid())))
 	switch {
 	case errors.Is(err, syscall.ENOTSUP):
 	case err != nil:
-		t.log.Warn().Err(err).Str("path", dir).Msg("could not set a POSIX ACL on a test file, so it can't be checked whether ACLs can be copied")
-	default:
-		if err := copyACL(src, dst, posixACLAccessAttr, set); err != nil {
-			return aclCopyError(posixACLAccessAttr, err)
-		}
+		t.log.Warn().Err(err).Str("path", dir).Msg("could not set a POSIX ACL on a test file, so it can't be checked whether ACLs can be copied: " + aclCopyFailureConsequences)
 	}
 
-	// The NFSv4 ACL is copied as the NFS client shows it on a new file: a named principal would
-	// need the server to map it, which depends on the setup rather than on the file system.
-	for _, name := range []string{nfs4ACLAttr, nfs4DACLAttr} {
-		if _, err := xattr.Get(src, name); metadata.IsAttrUnset(err) || errors.Is(err, syscall.ENOTSUP) {
-			// not an NFS mount, or the server doesn't support this ACL
-			continue
-		}
-		if err := copyACL(src, dst, name, set); err != nil {
-			return aclCopyError(name, err)
-		}
+	f, err := os.OpenFile(dst, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return errors.Wrap(err, "could not open the file to check the ACLs")
+	}
+	defer func() { _ = f.Close() }()
+	if err := keep(src, f, t.log); err != nil {
+		return errors.Wrap(err, "could not copy the ACL, mode and xattrs of a file to another, as restores and uploads do: "+aclCopyFailureConsequences)
 	}
 	return nil
 }
@@ -97,20 +98,6 @@ func (t *Tree) removeACLCheckFile(path string) {
 	if err := os.Remove(path); err != nil {
 		t.log.Error().Err(err).Str("path", path).Msg("could not remove the file to check the ACLs")
 	}
-}
-
-// copyACL copies an ACL the way the restore does: the restore only needs the set to succeed, so
-// the copy isn't compared with the original, which a server may store in another form.
-func copyACL(src, dst, name string, set func(path, name string, value []byte) error) error {
-	value, err := xattr.Get(src, name)
-	if err != nil {
-		return err
-	}
-	return set(dst, name, value)
-}
-
-func aclCopyError(name string, err error) error {
-	return errors.Wrapf(err, "could not copy the ACL %s from one file to another, as restoring versions and rolling back uploads do to keep the ACL of a file", name)
 }
 
 // posixACLForUser returns a POSIX ACL, in the format of the system.posix_acl_access xattr

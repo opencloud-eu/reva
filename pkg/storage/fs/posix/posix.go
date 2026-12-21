@@ -198,7 +198,7 @@ func New(o *options.Options, stream events.Stream, cache, historyCache *idcache.
 		return nil, err
 	}
 
-	bs, err := blobstore.New(o.Root)
+	bs, err := blobstore.New(o.Root, log)
 	if err != nil {
 		return nil, err
 	}

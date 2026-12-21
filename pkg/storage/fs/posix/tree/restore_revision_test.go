@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,8 +17,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/pkg/xattr"
+	"github.com/rs/zerolog"
 
 	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/blobstore"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/sysxattr"
 	helpers "github.com/opencloud-eu/reva/v3/pkg/storage/fs/posix/testhelpers"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
@@ -98,6 +101,22 @@ var _ = Describe("Restoring revisions", func() {
 			Expect(fi.Mode() & (os.ModePerm | os.ModeSetgid)).To(Equal(0640 | os.ModeSetgid))
 		})
 
+		// The node metadata is written to the xattrs of the target, which needs write access to it.
+		It("refuses to restore a target the service may not write to, before replacing it", func() {
+			if os.Geteuid() == 0 {
+				Skip("root may write to any file")
+			}
+			n := createFile("file.txt", []byte("old content"))
+			rev := createRevision(n, "2020-01-01T00:00:00Z")
+			Expect(os.WriteFile(n.InternalPath(), []byte("new content"), 0600)).To(Succeed())
+			Expect(os.Chmod(n.InternalPath(), 0444)).To(Succeed())
+
+			Expect(renv.Tree.RestoreRevision(renv.Ctx, rev, n, time.Now())).To(MatchError(ContainSubstring("may not write")))
+
+			Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("new content")))
+			Expect(tmpDirEntries()).To(BeEmpty())
+		})
+
 		// The id cache can still map the node to its path after a symlink was renamed over it.
 		It("refuses to restore a target that was replaced by a symlink", func() {
 			n := createFile("file.txt", []byte("old content"))
@@ -161,14 +180,14 @@ var _ = Describe("Restoring revisions", func() {
 			n := createFile("file.txt", []byte("old content"))
 			rev := createRevision(n, "2020-01-01T00:00:00Z")
 			Expect(os.WriteFile(n.InternalPath(), []byte("new content"), 0600)).To(Succeed())
-			setACL(n.InternalPath(), "system.posix_acl_access")
+			setACL(n.InternalPath(), sysxattr.POSIXACLAccess)
 			before, err := os.Stat(n.InternalPath())
 			Expect(err).ToNot(HaveOccurred())
 
 			Expect(renv.Tree.RestoreRevision(renv.Ctx, rev, n, time.Now())).To(Succeed())
 
 			Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("old content")))
-			Expect(xattr.Get(n.InternalPath(), "system.posix_acl_access")).To(Equal(posixACL()))
+			Expect(xattr.Get(n.InternalPath(), sysxattr.POSIXACLAccess)).To(Equal(posixACL()))
 			after, err := os.Stat(n.InternalPath())
 			Expect(err).ToNot(HaveOccurred())
 			Expect(after.Mode()).To(Equal(before.Mode()))
@@ -180,7 +199,7 @@ var _ = Describe("Restoring revisions", func() {
 			Expect(os.WriteFile(n.InternalPath(), []byte("new content"), 0600)).To(Succeed())
 			tmpDir := filepath.Join(renv.Lookup.InternalSpaceRoot(renv.SpaceRootRes.SpaceId), blobstore.TMPDir)
 			Expect(os.MkdirAll(tmpDir, 0700)).To(Succeed())
-			setACL(tmpDir, "system.posix_acl_default")
+			setACL(tmpDir, sysxattr.POSIXACLDefault)
 			// group bits that would let the inherited entry of the user 12345 through
 			Expect(os.Chmod(n.InternalPath(), 0750)).To(Succeed())
 			before, err := os.Stat(n.InternalPath())
@@ -189,20 +208,20 @@ var _ = Describe("Restoring revisions", func() {
 			Expect(renv.Tree.RestoreRevision(renv.Ctx, rev, n, time.Now())).To(Succeed())
 
 			Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("old content")))
-			_, err = xattr.Get(n.InternalPath(), "system.posix_acl_access")
+			_, err = xattr.Get(n.InternalPath(), sysxattr.POSIXACLAccess)
 			Expect(metadata.IsAttrUnset(err)).To(BeTrue(), "unexpected ACL or error: %v", err)
 			after, err := os.Stat(n.InternalPath())
 			Expect(err).ToNot(HaveOccurred())
 			Expect(after.Mode()).To(Equal(before.Mode()))
 		})
 
-		// fails to set an ACL on the temp file of the restore, as e.g. an NFS server can refuse an
+		// fails to keep the ACL on the temp file of the restore, as e.g. an NFS server can refuse an
 		// ACL with an entry it can't map anymore
-		aclRefusedOnTempFile := func(path, name string, value []byte) error {
-			if name == "system.posix_acl_access" && strings.Contains(path, string(filepath.Separator)+blobstore.TMPDir+string(filepath.Separator)) {
-				return &xattr.Error{Op: "xattr.set", Path: path, Name: name, Err: syscall.EPERM}
+		aclNotKept := func(target string, temp *os.File, log *zerolog.Logger) error {
+			if err := blobstore.KeepFileAttributes(target, temp, log); err != nil {
+				return err
 			}
-			return xattr.Set(path, name, value)
+			return fmt.Errorf("%w: %w", blobstore.ErrACLNotKept, syscall.EPERM)
 		}
 		inode := func(path string) uint64 {
 			fi, err := os.Stat(path)
@@ -215,18 +234,18 @@ var _ = Describe("Restoring revisions", func() {
 			rev := createRevision(n, "2020-01-01T00:00:00Z")
 			Expect(os.WriteFile(n.InternalPath(), []byte("new content, longer"), 0600)).To(Succeed())
 			Expect(renv.Lookup.MetadataBackend().Set(renv.Ctx, n, prefixes.BlobsizeAttr, []byte("19"))).To(Succeed())
-			setACL(n.InternalPath(), "system.posix_acl_access")
+			setACL(n.InternalPath(), sysxattr.POSIXACLAccess)
 			before, err := os.Stat(n.InternalPath())
 			Expect(err).ToNot(HaveOccurred())
 			ino := inode(n.InternalPath())
-			renv.Tree.SetXattrSetForTest(aclRefusedOnTempFile)
+			renv.Tree.SetKeepFileAttributesForTest(aclNotKept)
 			mtime := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
 
 			Expect(renv.Tree.RestoreRevision(renv.Ctx, rev, n, mtime)).To(Succeed())
 
 			Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("old content")))
 			Expect(inode(n.InternalPath())).To(Equal(ino))
-			Expect(xattr.Get(n.InternalPath(), "system.posix_acl_access")).To(Equal(posixACL()))
+			Expect(xattr.Get(n.InternalPath(), sysxattr.POSIXACLAccess)).To(Equal(posixACL()))
 			after, err := os.Stat(n.InternalPath())
 			Expect(err).ToNot(HaveOccurred())
 			Expect(after.Mode()).To(Equal(before.Mode()))
@@ -234,6 +253,28 @@ var _ = Describe("Restoring revisions", func() {
 			blobsize, err := renv.Lookup.MetadataBackend().GetInt64(renv.Ctx, n, prefixes.BlobsizeAttr)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(blobsize).To(Equal(int64(len("old content"))))
+			Expect(tmpDirEntries()).To(BeEmpty())
+		})
+
+		It("doesn't restore in place into a file that replaced the target meanwhile", func() {
+			n := createFile("file.txt", []byte("old content"))
+			rev := createRevision(n, "2020-01-01T00:00:00Z")
+			Expect(os.WriteFile(n.InternalPath(), []byte("new content"), 0600)).To(Succeed())
+			// another file, renamed over the target after its attributes were kept
+			other := filepath.Join(filepath.Dir(n.InternalPath()), "other.txt")
+			Expect(os.WriteFile(other, []byte("other content"), 0600)).To(Succeed())
+			ino := inode(other)
+			renv.Tree.SetKeepFileAttributesForTest(func(target string, temp *os.File, log *zerolog.Logger) error {
+				err := aclNotKept(target, temp, log)
+				Expect(os.Rename(other, target)).To(Succeed())
+				return err
+			})
+
+			err := renv.Tree.RestoreRevision(renv.Ctx, rev, n, time.Now())
+			Expect(err).To(MatchError(ContainSubstring("replaced meanwhile")))
+
+			Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("other content")))
+			Expect(inode(n.InternalPath())).To(Equal(ino))
 			Expect(tmpDirEntries()).To(BeEmpty())
 		})
 
@@ -248,17 +289,17 @@ var _ = Describe("Restoring revisions", func() {
 			Expect(err).ToNot(HaveOccurred())
 			rev := node.NewBaseNode(n.SpaceID, n.ID+node.RevisionIDDelimiter+"2020-01-01T00:00:00Z", senv.Lookup)
 			Expect(os.WriteFile(n.InternalPath(), []byte("new content"), 0600)).To(Succeed())
-			setACL(n.InternalPath(), "system.posix_acl_access")
+			setACL(n.InternalPath(), sysxattr.POSIXACLAccess)
 			ino := inode(n.InternalPath())
-			senv.Tree.SetXattrSetForTest(aclRefusedOnTempFile)
+			senv.Tree.SetKeepFileAttributesForTest(aclNotKept)
 
 			err = senv.Tree.RestoreRevision(senv.Ctx, rev, n, time.Now())
 			Expect(err).To(MatchError(ContainSubstring("require_atomic_restore")))
-			Expect(errors.Is(err, syscall.EPERM)).To(BeTrue())
+			Expect(errors.Is(err, blobstore.ErrACLNotKept)).To(BeTrue())
 
 			Expect(os.ReadFile(n.InternalPath())).To(Equal([]byte("new content")))
 			Expect(inode(n.InternalPath())).To(Equal(ino))
-			Expect(xattr.Get(n.InternalPath(), "system.posix_acl_access")).To(Equal(posixACL()))
+			Expect(xattr.Get(n.InternalPath(), sysxattr.POSIXACLAccess)).To(Equal(posixACL()))
 			entries, _ := os.ReadDir(filepath.Join(senv.Lookup.InternalSpaceRoot(senv.SpaceRootRes.SpaceId), blobstore.TMPDir))
 			Expect(entries).To(BeEmpty())
 		})
