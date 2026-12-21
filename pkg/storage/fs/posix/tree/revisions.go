@@ -32,6 +32,7 @@ import (
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/pkg/errors"
 	"github.com/pkg/xattr"
+	"golang.org/x/sys/unix"
 
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
@@ -239,49 +240,23 @@ func (tp *Tree) DownloadRevision(ctx context.Context, n *node.Node, revisionKey 
 	return ri, reader, nil
 }
 
-const (
-	// posixACLAccessAttr is the xattr that holds the POSIX ACL of a file, as set by setfacl
-	posixACLAccessAttr = "system.posix_acl_access"
-	// nfs4ACLAttr is the xattr in which the Linux NFS client shows the NFSv4 ACL of a file on an
-	// NFSv4 mount (the acl attribute of NFSv4.0), as read and set by nfs4_getfacl and
-	// nfs4_setfacl. It is only listed when the server supports ACLs.
-	nfs4ACLAttr = "system.nfs4_acl"
-	// nfs4DACLAttr is the xattr in which the Linux NFS client shows the discretionary ACL of a
-	// file, the dacl attribute of NFSv4.1: the same access rules as in nfs4ACLAttr, plus the
-	// flags of automatic inheritance. It is only listed when the server supports that attribute.
-	nfs4DACLAttr = "system.nfs4_dacl"
-)
-
-// isACLAttr tells whether the xattr holds the ACL of a file, i.e. who may access it. The SACL of
-// NFSv4.1 (system.nfs4_sacl) only controls auditing, so it isn't one of them.
-func isACLAttr(name string) bool {
-	switch name {
-	case posixACLAccessAttr, nfs4ACLAttr, nfs4DACLAttr:
-		return true
+// keepAttributes is blobstore.KeepFileAttributes, or the function a test set with
+// SetKeepFileAttributesForTest.
+func (tp *Tree) keepAttributes(target string, temp *os.File) error {
+	if tp.keepAttributesFunc != nil {
+		return tp.keepAttributesFunc(target, temp, tp.log)
 	}
-	return false
-}
-
-// setXattr sets an xattr like xattr.Set, or with the function a test set with SetXattrSetForTest.
-func (tp *Tree) setXattr(path, name string, value []byte) error {
-	if tp.xattrSet != nil {
-		return tp.xattrSet(path, name, value)
-	}
-	return xattr.Set(path, name, value)
+	return blobstore.KeepFileAttributes(target, temp, tp.log)
 }
 
 func (tp *Tree) RestoreRevision(ctx context.Context, srcNode, targetNode metadata.MetadataNode, mtime time.Time) error {
 	source := srcNode.InternalPath()
 	target := targetNode.InternalPath()
-	// set the node mtime to the current time if no mtime was provided
-	if mtime.IsZero() {
-		mtime = time.Now()
-	}
 
 	// Run with the group of the space from here on: the restored file is created with it, as
 	// uploads create theirs. A restore by a user runs with it already, but the rollback of an
-	// upload doesn't, and the chown below can only keep the target's group where the service may
-	// set it. The revision is read in the scope as well, so that every file access of the restore
+	// upload doesn't, and KeepFileAttributes below can only keep the target's group where the
+	// service may set it. The revision is read in the scope as well, so that every file access of the restore
 	// runs with the same group.
 	_, unscope, err := tp.ScopeToSpace(ctx, targetNode.GetSpaceID())
 	if err != nil {
@@ -294,29 +269,6 @@ func (tp *Tree) RestoreRevision(ctx context.Context, srcNode, targetNode metadat
 		return err
 	}
 	defer rf.Close()
-
-	// The owner, the mode and the xattrs to keep are read from the target through this handle,
-	// all from the same file. The target can have been replaced on disk by a symlink (renamed
-	// over it) while the id cache still maps the node to its path: following it would copy the
-	// owner, the mode (setuid and setgid bits included), the ACL and the node metadata of
-	// whatever it points to, possibly a file outside of the storage, onto the restored file.
-	// O_NOFOLLOW refuses a symlink, O_NONBLOCK keeps a FIFO in its place from blocking the open
-	// (it doesn't change anything for a regular file).
-	tf, err := os.OpenFile(target, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, syscall.ELOOP) {
-		return errors.Wrapf(err, "the restore of %s was aborted, it is a symlink", target)
-	}
-	if err != nil {
-		return err
-	}
-	defer tf.Close()
-	fi, err := tf.Stat()
-	if err != nil {
-		return err
-	}
-	if !fi.Mode().IsRegular() {
-		return errors.Errorf("the restore of %s was aborted, it is not a regular file but %s", target, fi.Mode().Type())
-	}
 
 	// Write the revision to a temp file and rename it over the target, like the blobstore does for
 	// uploads. Readers then see either the old or the restored content, never a mix, and a failed
@@ -340,77 +292,12 @@ func (tp *Tree) RestoreRevision(ctx context.Context, srcNode, targetNode metadat
 			_ = os.Remove(tempName)
 		}
 	}()
-	// The temp file got the default ACL of the tmp dir, if it has one. Drop it: a target without
-	// an ACL must not get one by the restore, and the ACL of a target that has one is copied below.
-	if err := xattr.Remove(tempName, posixACLAccessAttr); err != nil &&
-		!metadata.IsAttrUnset(err) && !errors.Is(err, syscall.ENOTSUP) {
-		return err
-	}
 
 	if _, err := io.Copy(wf, rf); err != nil {
 		return err
 	}
 	if err := wf.Sync(); err != nil {
 		return err
-	}
-
-	// keep the owner and mode of the target, the in-place write did not change them. Chown first,
-	// it clears the setuid and setgid bits.
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		if err := wf.Chown(int(st.Uid), int(st.Gid)); err != nil {
-			tp.log.Warn().Err(err).Str("target", target).Msg("could not keep the owner of the restored file")
-		}
-	}
-	if err := wf.Chmod(fi.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)); err != nil {
-		return err
-	}
-	if err := wf.Close(); err != nil {
-		return err
-	}
-
-	// Copy all xattrs of the target to the temp file before the rename replaces it: the node
-	// metadata lives in xattrs on the file itself, and other tools sharing the file keep theirs
-	// there too (e.g. Samba's user.DOSATTRIB, ACLs in system.posix_acl_access or system.nfs4_acl). Set after the
-	// chmod, an ACL updates the group bits of the mode the same way it did on the target.
-	names, err := xattr.FList(tf)
-	if err != nil {
-		return err
-	}
-	var aclErr error
-	for _, name := range names {
-		value, err := xattr.FGet(tf, name)
-		if metadata.IsAttrUnset(err) {
-			// removed since the list was read, e.g. by a concurrent setfacl -b: nothing to keep
-			continue
-		}
-		if err == nil {
-			err = tp.setXattr(tempName, name, value)
-		}
-		if err == nil {
-			continue
-		}
-		if strings.HasPrefix(name, prefixes.OcPrefix) {
-			return err
-		}
-		// Without its ACL, the restored file would have the mode of the target, and on NFS the
-		// ACL it inherited from the tmp dir, which can grant more than the ACL of the target did
-		// (for a POSIX ACL, the group bits of the mode hold its mask): never rename it over the
-		// target then.
-		if isACLAttr(name) {
-			aclErr = errors.Wrapf(err, "could not keep the ACL %s of %s", name, target)
-			break
-		}
-		// e.g. security.*, trusted.* or system.nfs4_sacl can need privileges we don't have
-		tp.log.Warn().Err(err).Str("target", target).Str("xattr", name).Msg("could not keep an xattr of the restored file")
-	}
-	if aclErr != nil {
-		if tp.options.RequireAtomicRestore {
-			return errors.Wrap(aclErr, "the restore was aborted so that it doesn't change who may access the file, as require_atomic_restore is set")
-		}
-		// Writing into the target keeps its ACL, as the restore always did before it was made
-		// atomic.
-		tp.log.Warn().Err(aclErr).Str("target", target).Msg("restoring the version in place instead, as require_atomic_restore isn't set: readers can see a partially restored file meanwhile")
-		return tp.restoreInPlace(ctx, srcNode, targetNode, rf, fi, mtime)
 	}
 
 	revisionAttrs, err := tp.lookup.MetadataBackend().All(ctx, srcNode)
@@ -422,18 +309,49 @@ func (tp *Tree) RestoreRevision(ctx context.Context, srcNode, targetNode metadat
 			name == prefixes.TypeAttr ||
 			name == prefixes.BlobIDAttr ||
 			name == prefixes.BlobsizeAttr {
-			if err := xattr.Set(tempName, name, value); err != nil {
+			if err := xattr.FSet(wf, name, value); err != nil {
 				return errtypes.InternalError("failed to copy blob xattrs to old revision to node: " + err.Error())
 			}
 		}
 	}
 
-	if err := xattr.Set(tempName, prefixes.MTimeAttr, []byte(mtime.UTC().Format(time.RFC3339Nano))); err != nil {
+	// set the node mtime to the current time if no mtime was provided
+	if mtime.IsZero() {
+		mtime = time.Now()
+	}
+	if err := xattr.FSet(wf, prefixes.MTimeAttr, []byte(mtime.UTC().Format(time.RFC3339Nano))); err != nil {
 		return errtypes.InternalError("failed to set mtime attribute on node: " + err.Error())
 	}
-	err = os.Chtimes(tempName, mtime, mtime)
-	if err != nil {
+	ts := []unix.Timespec{unix.NsecToTimespec(mtime.UnixNano()), unix.NsecToTimespec(mtime.UnixNano())}
+	if err := unix.UtimesNanoAt(unix.AT_FDCWD, tempName, ts, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return errtypes.InternalError("failed to update times:" + err.Error())
+	}
+
+	// the target before its attributes are kept: restoreInPlace only writes into this file, which
+	// can be replaced on disk meanwhile
+	targetInfo, err := os.Lstat(target)
+	if err != nil {
+		return errors.Wrapf(err, "the restore of %s was aborted", target)
+	}
+
+	// Keep everything of the target besides its content: its owner, its mode, the rest of the node
+	// metadata, its ACL and the xattrs of other tools, as the in-place restore this replaces did.
+	// Without its ACL, the restored file could grant access to others than the target did: never
+	// rename it over the target then. Last, as it gives the file to its owner.
+	if err := tp.keepAttributes(target, wf); err != nil {
+		if !errors.Is(err, blobstore.ErrACLNotKept) {
+			return errors.Wrapf(err, "the restore of %s was aborted", target)
+		}
+		if tp.options.RequireAtomicRestore {
+			return errors.Wrapf(err, "the restore of %s was aborted so that it doesn't change who may access the file, as require_atomic_restore is set", target)
+		}
+		// Writing into the target keeps its ACL, as the restore always did before it was made
+		// atomic.
+		tp.log.Warn().Err(err).Str("target", target).Msg("restoring the version in place instead, as require_atomic_restore isn't set: readers can see a partially restored file meanwhile")
+		return tp.restoreInPlace(ctx, srcNode, targetNode, rf, targetInfo, mtime)
+	}
+	if err := wf.Close(); err != nil {
+		return err
 	}
 
 	if err := os.Rename(tempName, target); err != nil {
@@ -449,8 +367,9 @@ func (tp *Tree) RestoreRevision(ctx context.Context, srcNode, targetNode metadat
 // other xattrs, but readers can see a partially written file, and a failed copy leaves the
 // target partially written.
 //
-// rf is the open revision, fi what the target was when RestoreRevision opened it.
-func (tp *Tree) restoreInPlace(ctx context.Context, srcNode, targetNode metadata.MetadataNode, rf *os.File, fi os.FileInfo, mtime time.Time) error {
+// rf is the open revision, targetInfo what the target was before RestoreRevision kept its
+// attributes.
+func (tp *Tree) restoreInPlace(ctx context.Context, srcNode, targetNode metadata.MetadataNode, rf *os.File, targetInfo os.FileInfo, mtime time.Time) error {
 	target := targetNode.InternalPath()
 	if _, err := rf.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -460,14 +379,21 @@ func (tp *Tree) restoreInPlace(ctx context.Context, srcNode, targetNode metadata
 		return err
 	}
 	defer wf.Close()
-	// the target can have been replaced since RestoreRevision checked it: only write into the
-	// file that was checked
-	wfi, err := wf.Stat()
+	// O_NOFOLLOW refuses a symlink, as KeepFileAttributes does, and O_NONBLOCK keeps a FIFO from
+	// blocking the open: the target can have been replaced since KeepFileAttributes checked it.
+	// Only write into the file it checked, e.g. not into another file renamed over it, which can be
+	// a hard link to a file outside of the space.
+	fi, err := wf.Stat()
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(fi, wfi) {
+	if !os.SameFile(targetInfo, fi) {
 		return errors.Errorf("the restore of %s was aborted, the file was replaced meanwhile", target)
+	}
+	// The Lstat above doesn't check the type: the file can be the same, but not the regular file
+	// KeepFileAttributes checked, when another one was in its place meanwhile.
+	if !fi.Mode().IsRegular() {
+		return errors.Errorf("the restore of %s was aborted, it is not a regular file but %s", target, fi.Mode().Type())
 	}
 	if err := wf.Truncate(0); err != nil {
 		return err
