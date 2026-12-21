@@ -6,15 +6,18 @@ variables:
   - &ci_woodpecker_url
     from_secret: oc_ci_url
 
+# only in opencloud-eu/reva: a copy of it, e.g. a private one, posts nothing to the Matrix channel
 when:
-  - event:
+  - repo: opencloud-eu/reva
+    event:
       - push
       - manual
     branch:
       - ${CI_REPO_DEFAULT_BRANCH}
       - feature/*
       - stable-*
-  - event:
+  - repo: opencloud-eu/reva
+    event:
       - pull_request
       - cron
 
