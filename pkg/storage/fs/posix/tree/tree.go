@@ -239,6 +239,12 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 			if err != nil {
 				return nil, err
 			}
+		case "inotify-native":
+			t.watcher, err = newInotifyNativeWatcher(t, o, log)
+			if err != nil {
+				return nil, err
+			}
+			watchPath = o.Root
 		default:
 			t.watcher, err = NewWatcher(t, o, log)
 			if err != nil {

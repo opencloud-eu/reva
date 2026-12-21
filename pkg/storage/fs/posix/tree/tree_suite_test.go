@@ -16,6 +16,10 @@ import (
 // duration such as "1m". Raise it when the specs time out on a busy machine.
 const watchTimeoutEnv = "REVA_POSIX_WATCH_TEST_TIMEOUT"
 
+// watchTypeEnv names the environment variable that sets the watch_type of the
+// watching test environment, e.g. "inotify-native". By default it is inotifywait.
+const watchTypeEnv = "REVA_POSIX_WATCH_TEST_TYPE"
+
 var (
 	env              *helpers.TestEnv
 	non_watching_env *helpers.TestEnv
@@ -29,10 +33,14 @@ var (
 
 var _ = SynchronizedBeforeSuite(func() {
 	var err error
-	env, err = helpers.NewTestEnv(map[string]any{
+	config := map[string]any{
 		"watch_fs": true,
 		"scan_fs":  true,
-	})
+	}
+	if t := os.Getenv(watchTypeEnv); t != "" {
+		config["watch_type"] = t
+	}
+	env, err = helpers.NewTestEnv(config)
 	Expect(err).ToNot(HaveOccurred())
 
 	// NewTestEnv waited for the watcher to set up its watches: check that it picks up a change
