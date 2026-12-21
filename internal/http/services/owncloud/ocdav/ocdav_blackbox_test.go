@@ -42,6 +42,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
 	"github.com/opencloud-eu/reva/v3/pkg/rgrpc/todo/pool"
 	"github.com/opencloud-eu/reva/v3/pkg/rhttp/global"
+	"github.com/opencloud-eu/reva/v3/pkg/signedurl"
 	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
 	"github.com/opencloud-eu/reva/v3/tests/cs3mocks/mocks"
@@ -232,6 +233,36 @@ var _ = Describe("ocdav", func() {
 	Describe("NewHandler", func() {
 		It("returns a handler", func() {
 			Expect(handler).ToNot(BeNil())
+		})
+	})
+
+	Describe("signed url keys", func() {
+		It("are not published without derived keys", func() {
+			rr := httptest.NewRecorder()
+			req, err := http.NewRequest("GET", signedurl.JWKSPath, nil)
+			Expect(err).ToNot(HaveOccurred())
+			handler.Handler().ServeHTTP(rr, req)
+			Expect(rr).To(HaveHTTPStatus(http.StatusNotFound))
+		})
+
+		It("publishes the public keys of the derived keys", func() {
+			h, err := ocdav.NewWith(&config.Config{
+				FilesNamespace:  "/users/{{.Username}}",
+				WebdavNamespace: "/users/{{.Username}}",
+				JWTSecret:       "jwtsecret",
+			}, nil, nil, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.Unprotected()).To(ContainElement(signedurl.JWKSPath))
+
+			rr := httptest.NewRecorder()
+			req, err := http.NewRequest("GET", signedurl.JWKSPath, nil)
+			Expect(err).ToNot(HaveOccurred())
+			h.Handler().ServeHTTP(rr, req)
+			Expect(rr).To(HaveHTTPStatus(http.StatusOK))
+			Expect(rr.Header().Get("Content-Type")).To(Equal("application/jwk-set+json"))
+			keys, err := signedurl.ParseJWKS(rr.Body.Bytes())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(keys).To(HaveLen(3))
 		})
 	})
 
