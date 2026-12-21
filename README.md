@@ -1,71 +1,67 @@
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) [![GoDoc](https://godoc.org/github.com/opencloud-eu/reva?status.svg)](https://godoc.org/github.com/opencloud-eu/reva)
-[![Go Report Card](https://goreportcard.com/badge/github.com/opencloud-eu/reva)](https://goreportcard.com/report/github.com/opencloud-eu/reva) 
-================
+# Reva, the fork of OpenCloud
 
 ![REVA Logo](https://raw.githubusercontent.com/cs3org/logos/efd3d2649478193e74f3de5a41247445941026b6/reva/logo.jpg)
 
-REVA is an interoperability platform. It connects storage, sync and share platforms and application providers, and it does it in a vendor and platform neutral way by using the [CS3 APIS](https://github.com/cs3org/cs3apis).
+This repository is the fork of [cs3org/reva](https://github.com/cs3org/reva) that [OpenCloud](https://github.com/opencloud-eu/opencloud) has developed since January 2025, starting from its `edge` branch. cs3org/reva is a project of its own and has not moved.
 
-## Installation
+**On 21 December 2026, this fork moved into the repository of OpenCloud.** It is now developed in the directory [`reva/`](https://github.com/opencloud-eu/opencloud/tree/main/reva) of [opencloud-eu/opencloud](https://github.com/opencloud-eu/opencloud), so that a change to OpenCloud and to Reva is one pull request, tested by one CI.
 
-[Download](https://github.com/opencloud-eu/reva/releases) to get the latest available release.
+The `main` branch of this repository gets no more changes. Everything on it up to the commit before this notice went over, with its history.
 
-## Build and run it yourself
+## What is where
 
-You need to have [Go](https://golang.org/doc/install) (version 1.16 or higher), [git](https://git-scm.com/) and [make](<https://en.wikipedia.org/wiki/Make_(software)>) installed. Some of these commands may require `sudo`, depending on your system setup.
+| | Before | Now |
+|---|---|---|
+| Code | `main` of this repository | [`reva/`](https://github.com/opencloud-eu/opencloud/tree/main/reva) in opencloud-eu/opencloud |
+| Go import path | `github.com/opencloud-eu/reva/v3/...` | `github.com/opencloud-eu/opencloud/reva/...` |
+| New issues and pull requests | this repository | [opencloud-eu/opencloud](https://github.com/opencloud-eu/opencloud) |
+| Build, tests and linter | `make` in the root | `make -C reva`, see the [README of `reva/`](https://github.com/opencloud-eu/opencloud/blob/main/reva/README.md) |
+| Changes | `CHANGELOG.md` | the release notes of OpenCloud |
 
-#### Build
+## What stays here
 
-```
-$ git clone -b main https://github.com/opencloud-eu/reva
-$ cd reva
-$ make build
-```
+- **The stable branches.** Released versions of OpenCloud that still build with the Go module from this repository get their fixes for Reva on the `stable-*` branches.
+- **Tags and releases.** The released versions of the Go module stay available. The last release from `main` is [3.2.0](https://github.com/opencloud-eu/reva/releases/tag/v3.2.0), new ones only come from the stable branches.
+- **The issues and pull requests of the past.** The commit messages that moved to OpenCloud refer to them as `opencloud-eu/reva#123`.
 
-## Run tests
+## Moving a pull request
 
-Reva's codebase continuously undergoes testing at various levels.
-
-To understand which tests exist, you can have a look at the [Makefile](https://github.com/opencloud-eu/reva/blob/main/Makefile).
-
-The tests run by OpenCloud's instance of [Woodpecker CI/CD](https://woodpecker-ci.org/) are defined in the [.woodpecker](https://github.com/opencloud-eu/reva/tree/main/.woodpecker) folder.
-
-NB: The [tests/oc-integration-tests/ci](https://github.com/opencloud-eu/reva/tree/main/tests/oc-integration-tests/ci) and [tests/oc-integration-tests/local](https://github.com/opencloud-eu/reva/tree/main/tests/oc-integration-tests/local) folders contain the configuration fixtures that are used to start up the Reva instance to test (on CI/CD or on your local system, respectively), for the acceptance tests ("ownCloud legacy integration tests").
-
-### Unit tests
-
-This runs the `<unit>_test.go` files that appear next to some of the `<unit>.go` files in the code tree.
-
-For instance `pkg/utils/utils_test.go` contains unit tests for `pkg/utils/utils.go`.
-
-To run all of them you can do `make test`.
-
-If you see `TestGetManagerWithInvalidUser/Nil_in_user` fail, [try removing](https://github.com/cs3org/reva/issues/1736) `/etc/revad/users.json` on your system.
-
-To run a single one of them you can do:
+A pull request that is open here has to be opened again in opencloud-eu/opencloud. The script [`move-pull-request.sh`](move-pull-request.sh) carries its commits over. They keep their authors, dates and messages.
 
 ```sh
-$ go test `go list ./pkg/utils/...`
-ok  	github.com/opencloud-eu/reva/v3/pkg/utils	0.374s
+curl -fsSLo /tmp/move-pull-request.sh https://raw.githubusercontent.com/opencloud-eu/reva/main/move-pull-request.sh
+
+# in your clone of opencloud, on a new branch from its current main
+bash /tmp/move-pull-request.sh 1234    # the number of the pull request here
 ```
 
-### Integration tests (GRPC)
+The script rebases the commits on the last version of `main` that had the code, the tag `v3.2.0`, gives them the import path that Reva has in OpenCloud and commits them below `reva/`. A `#123` in a commit message becomes `opencloud-eu/reva#123`, so that it doesn't point to an issue of OpenCloud. Write it that way in the description of the new pull request too, a `Fixes #123` there would close an issue of OpenCloud. If something doesn't work, it leaves your branch as it was.
 
-See [tests/integration](https://github.com/opencloud-eu/reva/tree/main/tests/integration).
-This requires Redis.
+- If the commits conflict with that version, the script says where. Rebase the branch on `v3.2.0` here, push it, and run the script again. Don't rebase it on `main` or update it from `main`, which has no code any more.
+- With `-r <your clone of reva>` it downloads less. With `-r` it also takes the name of a branch in that clone, for a change that has no pull request yet.
+
+Some files have no counterpart in OpenCloud. The script leaves them out and lists them, and that part of the change is made by hand:
+
+| In your pull request | In OpenCloud |
+|---|---|
+| `go.mod`, `go.sum` | `go get` in the root of opencloud, then `go mod tidy` and `go mod vendor` |
+| generated mocks | `make -C reva go-generate` |
+| `Makefile` | `reva/Makefile`, if the change doesn't fit there as it is |
+| `.woodpecker/` | the pipelines of Reva in `.woodpecker.star` |
+| `tests/acceptance/`, `tests/oc-integration-tests/` | the API tests of OpenCloud in its `tests/acceptance/`, which run on every pull request there |
+| `changelog/` | nothing, the changelog of OpenCloud is made from the pull requests |
+
+Then build, test and lint as the [README of `reva/`](https://github.com/opencloud-eu/opencloud/blob/main/reva/README.md) describes. Link the old pull request in the new one, and close the old one.
+
+## Using this fork from Go code
+
+The packages are now part of the Go module `github.com/opencloud-eu/opencloud`. Replace `github.com/opencloud-eu/reva/v3/` with `github.com/opencloud-eu/opencloud/reva/` in your imports. As before, their Go API can change at any time.
+
+The release tags of OpenCloud don't fit its module path, so `go get github.com/opencloud-eu/opencloud@latest` gives you the old version 1.1.0. Ask for a commit or a branch instead:
 
 ```sh
-export REDIS_ADDRESS=127.0.0.1:6379
-make test-integration
+go get github.com/opencloud-eu/opencloud@main
 ```
-
-You can get more verbose output with `ginkgo -v -r tests/integration/`.
-
-NB: This will work better on Linux than on MacOS because of issues with static linking (`library not found for -lcrt0.o`).
-
-### Acceptance tests (ownCloud legacy)
-
-See [Running Acceptance Tests](https://github.com/opencloud-eu/reva/tree/main/tests/acceptance).
 
 ## License
 
@@ -74,20 +70,8 @@ implementation [REVA](https://github.com/cs3org/reva) by all EFSS implementation
 application providers, both community and commercial, Open Source and
 Open Core, [CERN](https://home.cern/) released the source code repositories under [Apache 2.0 license](https://github.com/cs3org/reva/blob/master/LICENSE).
 
-Further evolution of the CS3 APIs will be driven by the needs of the
-Educational and Research community with the goal of maximizing the
-portability of the applications and service extensions.
-
-REVA is distributed under [Apache 2.0 license](https://github.com/opencloud-eu/reva/blob/main/LICENSE).
+Reva is distributed under the [Apache 2.0 license](LICENSE).
 
 ## Logo
 
 REVA logo's have been designed and contributed to the project by Eamon Maguire.
-
-## Disclaimer
-
-There is no backward compatibility promises and semantic versioning yet.
-Semantic versioning will be added once v1.0.0 is reached.
-
-If you want to use it, vendor it. It is always OK to change things to make things better.
-The API is not 100% correct in the first commit.
