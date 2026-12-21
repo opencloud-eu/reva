@@ -22,6 +22,7 @@ package mocks
 
 import (
 	context "context"
+	iter "iter"
 
 	mock "github.com/stretchr/testify/mock"
 )
@@ -177,6 +178,55 @@ func (_c *IDCache_DeletePath_Call) Return(_a0 error) *IDCache_DeletePath_Call {
 }
 
 func (_c *IDCache_DeletePath_Call) RunAndReturn(run func(context.Context, string) error) *IDCache_DeletePath_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DescendantPaths provides a mock function with given fields: ctx, dir
+func (_m *IDCache) DescendantPaths(ctx context.Context, dir string) iter.Seq2[string, error] {
+	ret := _m.Called(ctx, dir)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DescendantPaths")
+	}
+
+	var r0 iter.Seq2[string, error]
+	if rf, ok := ret.Get(0).(func(context.Context, string) iter.Seq2[string, error]); ok {
+		r0 = rf(ctx, dir)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(iter.Seq2[string, error])
+		}
+	}
+
+	return r0
+}
+
+// IDCache_DescendantPaths_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DescendantPaths'
+type IDCache_DescendantPaths_Call struct {
+	*mock.Call
+}
+
+// DescendantPaths is a helper method to define mock.On call
+//   - ctx context.Context
+//   - dir string
+func (_e *IDCache_Expecter) DescendantPaths(ctx interface{}, dir interface{}) *IDCache_DescendantPaths_Call {
+	return &IDCache_DescendantPaths_Call{Call: _e.mock.On("DescendantPaths", ctx, dir)}
+}
+
+func (_c *IDCache_DescendantPaths_Call) Run(run func(ctx context.Context, dir string)) *IDCache_DescendantPaths_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string))
+	})
+	return _c
+}
+
+func (_c *IDCache_DescendantPaths_Call) Return(_a0 iter.Seq2[string, error]) *IDCache_DescendantPaths_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *IDCache_DescendantPaths_Call) RunAndReturn(run func(context.Context, string) iter.Seq2[string, error]) *IDCache_DescendantPaths_Call {
 	_c.Call.Return(run)
 	return _c
 }

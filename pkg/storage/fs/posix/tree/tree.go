@@ -272,6 +272,9 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 			err := t.WarmupIDCache(o.Root, true, false)
 			if err != nil {
 				t.log.Error().Err(err).Msg("error during initial fs scan")
+			} else if err := t.HandleUnseenDeletes(o.Root); err != nil {
+				// deletes while the service was down
+				t.log.Error().Err(err).Msg("could not handle the items deleted while unwatched")
 			}
 			duration := time.Since(start)
 
