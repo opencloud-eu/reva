@@ -133,8 +133,9 @@ type Tree struct {
 	// deletes old revisions after a change on disk created a new one, disabled without a strategy
 	revisionsCleanup *revisioncleanup.Service
 
-	// sets the xattrs the restore of a revision keeps, xattr.Set when nil (see setXattr)
-	xattrSet func(path, name string, value []byte) error
+	// keeps the attributes of the target of a restore, blobstore.KeepFileAttributes when nil (see
+	// keepAttributes)
+	keepAttributesFunc keepFileAttributes
 
 	es  events.Stream
 	log *zerolog.Logger
@@ -349,7 +350,7 @@ func (t *Tree) checkStorage() error {
 	if string(val) != string(attrVal) {
 		return errors.New("extended attribute mismatch")
 	}
-	return t.checkACLs(t.options.Root, xattr.Set)
+	return t.checkACLs(t.options.Root, xattr.Set, blobstore.KeepFileAttributes)
 }
 
 func (t *Tree) PublishEvent(ev interface{}) {
@@ -425,7 +426,7 @@ func (t *Tree) TouchFile(ctx context.Context, n *node.Node, markprocessing bool,
 	if err := os.MkdirAll(filepath.Dir(nodePath), 0700); err != nil {
 		return errors.Wrap(err, "posixfs: error creating node")
 	}
-	fi, err := t.createFileNode(n, nodePath)
+	fi, err := t.createFileNode(n, nodePath, 0600)
 	if err != nil {
 		return err
 	}
@@ -988,7 +989,10 @@ func (t *Tree) InitNewNode(ctx context.Context, n *node.Node, fsize uint64) (met
 		return nil, err
 	}
 
-	if _, err := t.createFileNode(n, nodePath); err != nil {
+	// The upload keeps the mode of the file it replaces, this one: give it the mode the upload
+	// sessions give their files, which new files got from them before uploads kept the mode
+	// (https://github.com/opencloud-eu/reva/issues/1153).
+	if _, err := t.createFileNode(n, nodePath, newUploadPerm); err != nil {
 		// the file is not ours: leave it, and its cache entry, alone
 		releaseNewNodeLock(ctx, n, unlock)
 		return nil, err
@@ -1019,6 +1023,9 @@ func (t *Tree) InitNewNode(ctx context.Context, n *node.Node, fsize uint64) (met
 	return unlock, nil
 }
 
+// newUploadPerm is the mode of the files of the upload sessions (pkg/upload), before the umask.
+const newUploadPerm = os.FileMode(0664)
+
 // createFileNode creates the file of the new node n at nodePath. The file must not show up
 // under its name without an id: the watcher would assimilate it as a new item under a lock of
 // its own, give it an id, blob id and size of its own and cache its id for the path, racing
@@ -1027,14 +1034,15 @@ func (t *Tree) InitNewNode(ctx context.Context, n *node.Node, fsize uint64) (met
 // then on finds the id and waits for the node lock the caller holds.
 // Like O_EXCL, link() fails if the name is taken, and unlike renameat2(RENAME_NOREPLACE) it
 // works on every POSIX filesystem, NFS included. On an error nothing at nodePath is ours.
-// It returns the stat of the new file, the mtime attribute already matches it.
-func (t *Tree) createFileNode(n *node.Node, nodePath string) (os.FileInfo, error) {
+// It returns the stat of the new file, the mtime attribute already matches it. The file gets the
+// mode perm, minus the umask.
+func (t *Tree) createFileNode(n *node.Node, nodePath string, perm os.FileMode) (os.FileInfo, error) {
 	tmpDir := filepath.Join(n.SpaceRoot.InternalPath(), blobstore.TMPDir)
 	if err := os.MkdirAll(tmpDir, 0700); err != nil {
 		return nil, err
 	}
 	tmpPath := filepath.Join(tmpDir, ".new-"+n.ID)
-	h, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	h, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil {
 		return nil, err
 	}
