@@ -340,6 +340,138 @@ var _ = Describe("Tree", func() {
 				})
 			})
 		})
+
+		Context("with revisions", func() {
+			var (
+				versions        = []string{"2024-01-01T00:00:00Z", "2024-06-01T00:00:00Z"}
+				revisionBlobIDs = []string{"file1-rev1-blobid", "file1-rev2-blobid"}
+			)
+
+			// everything of the file on disk: its node and its revisions, with their metadata
+			// and lock files. Trashing the file only adds the deletion time to the name of its node.
+			filesOnDisk := func() []string {
+				matches, err := filepath.Glob(env.Lookup.InternalPath(n.SpaceID, n.ID) + "*")
+				Expect(err).ToNot(HaveOccurred())
+				return matches
+			}
+			expectBlobDeletion := func(blobIDs ...string) {
+				for _, blobID := range blobIDs {
+					env.Blobstore.On("Delete", mock.MatchedBy(func(bn *node.Node) bool {
+						return bn.BlobID == blobID && bn.SpaceID == n.SpaceID
+					})).Return(nil).Once()
+				}
+			}
+			purge := func(id string) error {
+				_, purgeFunc, err := t.PurgeRecycleItemFunc(env.Ctx, n.SpaceRoot.ID, id, "")
+				if err != nil {
+					return err
+				}
+				return purgeFunc()
+			}
+
+			JustBeforeEach(func() {
+				for i, version := range versions {
+					_, err := t.CreateRevision(env.Ctx, n, version)
+					Expect(err).ToNot(HaveOccurred())
+					revision := node.NewBaseNode(n.SpaceID, n.ID+node.RevisionIDDelimiter+version, env.Lookup)
+					// CreateRevision copies the blob id of the file, give every revision its own
+					Expect(env.Lookup.MetadataBackend().Set(env.Ctx, revision, prefixes.BlobIDAttr, []byte(revisionBlobIDs[i]))).To(Succeed())
+					Expect(filesOnDisk()).To(ContainElements(HaveSuffix(version), HaveSuffix(version+".mpk"), HaveSuffix(version+".mlock")))
+				}
+			})
+
+			It("purges the revisions of a purged file with their blobs and metadata", func() {
+				expectBlobDeletion(append(revisionBlobIDs, "file1-blobid")...)
+				Expect(t.Delete(env.Ctx, n)).To(Succeed())
+
+				Expect(purge(n.ID)).To(Succeed())
+
+				Expect(filesOnDisk()).To(BeEmpty())
+				env.Blobstore.AssertExpectations(GinkgoT())
+			})
+
+			It("purges the revisions of the files in a purged folder", func() {
+				dir, err := env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+					ResourceId: env.SpaceRootRes,
+					Path:       "dir1",
+				})
+				Expect(err).ToNot(HaveOccurred())
+				expectBlobDeletion(append(revisionBlobIDs, "file1-blobid")...)
+				// the folder itself and the other nodes in it
+				env.Blobstore.On("Delete", mock.Anything).Return(nil)
+				Expect(t.Delete(env.Ctx, dir)).To(Succeed())
+
+				Expect(purge(dir.ID)).To(Succeed())
+
+				Expect(filesOnDisk()).To(BeEmpty())
+				env.Blobstore.AssertExpectations(GinkgoT())
+			})
+
+			It("purges the item and leaves the revision behind when the revision metadata can not be read", func() {
+				trashPath := path.Join(env.Root, "spaces", lookup.Pathify(n.SpaceRoot.ID, 1, 2), "trash", lookup.Pathify(n.ID, 4, 2))
+				// the blob of the broken revision is unknown, so only the other two are deleted
+				expectBlobDeletion(revisionBlobIDs[1], "file1-blobid")
+				broken := node.NewBaseNode(n.SpaceID, n.ID+node.RevisionIDDelimiter+versions[0], env.Lookup)
+				Expect(os.WriteFile(env.Lookup.MetadataBackend().MetadataPath(broken), []byte{}, 0600)).To(Succeed())
+				Expect(env.Lookup.MetadataBackend().InvalidateCache(env.Ctx, broken)).To(Succeed())
+				Expect(t.Delete(env.Ctx, n)).To(Succeed())
+
+				Expect(purge(n.ID)).To(Succeed())
+
+				_, err := os.Stat(trashPath)
+				Expect(os.IsNotExist(err)).To(BeTrue())
+				// only the revision whose metadata is broken is left
+				Expect(filesOnDisk()).To(ConsistOf(
+					HaveSuffix(versions[0]), HaveSuffix(versions[0]+".mpk"), HaveSuffix(versions[0]+".mlock")))
+				env.Blobstore.AssertExpectations(GinkgoT())
+			})
+
+			It("keeps the trash item when the file system fails to read the revision metadata, so that purging it again finishes the job", func() {
+				trashPath := path.Join(env.Root, "spaces", lookup.Pathify(n.SpaceRoot.ID, 1, 2), "trash", lookup.Pathify(n.ID, 4, 2))
+				expectBlobDeletion(append(revisionBlobIDs, "file1-blobid")...)
+				revision := node.NewBaseNode(n.SpaceID, n.ID+node.RevisionIDDelimiter+versions[0], env.Lookup)
+				mpk := env.Lookup.MetadataBackend().MetadataPath(revision)
+				// keep the metadata outside the space, so that it is not taken for a revision
+				aside := path.Join(env.Root, "revision-metadata-aside")
+				Expect(os.Rename(mpk, aside)).To(Succeed())
+				// reading a directory fails in the file system, also for root
+				Expect(os.Mkdir(mpk, 0700)).To(Succeed())
+				Expect(env.Lookup.MetadataBackend().InvalidateCache(env.Ctx, revision)).To(Succeed())
+				Expect(t.Delete(env.Ctx, n)).To(Succeed())
+
+				Expect(purge(n.ID)).ToNot(Succeed())
+				_, err := os.Stat(trashPath)
+				Expect(err).ToNot(HaveOccurred())
+
+				Expect(os.Remove(mpk)).To(Succeed())
+				Expect(os.Rename(aside, mpk)).To(Succeed())
+				Expect(purge(n.ID)).To(Succeed())
+				_, err = os.Stat(trashPath)
+				Expect(os.IsNotExist(err)).To(BeTrue())
+				Expect(filesOnDisk()).To(BeEmpty())
+				env.Blobstore.AssertExpectations(GinkgoT())
+			})
+
+			It("keeps the trash item when a blob can not be deleted, so that purging it again finishes the job", func() {
+				trashPath := path.Join(env.Root, "spaces", lookup.Pathify(n.SpaceRoot.ID, 1, 2), "trash", lookup.Pathify(n.ID, 4, 2))
+				expectBlobDeletion(revisionBlobIDs...)
+				env.Blobstore.On("Delete", mock.MatchedBy(func(bn *node.Node) bool {
+					return bn.BlobID == "file1-blobid"
+				})).Return(errors.New("blobstore unavailable")).Once()
+				Expect(t.Delete(env.Ctx, n)).To(Succeed())
+
+				Expect(purge(n.ID)).ToNot(Succeed())
+				_, err := os.Stat(trashPath)
+				Expect(err).ToNot(HaveOccurred())
+
+				expectBlobDeletion("file1-blobid")
+				Expect(purge(n.ID)).To(Succeed())
+				_, err = os.Stat(trashPath)
+				Expect(os.IsNotExist(err)).To(BeTrue())
+				Expect(filesOnDisk()).To(BeEmpty())
+				env.Blobstore.AssertExpectations(GinkgoT())
+			})
+		})
 	})
 
 	Context("with an empty directory", func() {

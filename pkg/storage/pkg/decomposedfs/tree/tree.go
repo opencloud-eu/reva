@@ -768,9 +768,10 @@ func (t *Tree) removeNode(ctx context.Context, n *node.Node) error {
 		}
 	}
 
-	// delete any metadata from disk and cache
-	if err := t.lookup.MetadataBackend().Purge(ctx, n); err != nil {
-		logger.Error().Err(err).Str("path", t.lookup.MetadataBackend().MetadataPath(n)).Msg("error purging node metadata")
+	// Delete the blobs before the metadata that references them: if deleting a blob
+	// fails, the trash item still points to it and purging the item again retries.
+	// Deleting a blob that is already gone succeeds.
+	if err := t.removeRevisions(ctx, n); err != nil {
 		return err
 	}
 
@@ -782,11 +783,36 @@ func (t *Tree) removeNode(ctx context.Context, n *node.Node) error {
 		}
 	}
 
-	// delete revisions
-	originalNodeID := nodeIDRegep.ReplaceAllString(n.InternalPath(), "$1")
-	revs, err := filepath.Glob(originalNodeID + node.RevisionIDDelimiter + "*")
+	// delete any metadata from disk and cache
+	if err := t.lookup.MetadataBackend().Purge(ctx, n); err != nil {
+		logger.Error().Err(err).Str("path", t.lookup.MetadataBackend().MetadataPath(n)).Msg("error purging node metadata")
+		return err
+	}
+	if err := os.Remove(t.lookup.MetadataBackend().LockfilePath(n)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		logger.Error().Err(err).Str("path", t.lookup.MetadataBackend().LockfilePath(n)).Msg("error removing node metadata lockfile")
+		return err
+	}
+
+	// delete the actual node and empty parent dirs
+	if err := utils.RemoveItem(path); err != nil {
+		logger.Error().Err(err).Str("path", path).Msg("error purging node")
+		return err
+	}
+
+	return nil
+}
+
+// removeRevisions deletes the revisions of a node together with their blobs and
+// metadata. The revisions of a trashed node are still named after the id it had
+// before it was deleted, without the deletion time.
+func (t *Tree) removeRevisions(ctx context.Context, n *node.Node) error {
+	logger := appctx.GetLogger(ctx).With().Str("spaceid", n.SpaceID).Str("nodeid", n.ID).Logger()
+
+	id, _, _ := strings.Cut(n.ID, node.TrashIDDelimiter)
+	pattern := t.lookup.InternalPath(n.SpaceID, id+node.RevisionIDDelimiter) + "*"
+	revs, err := filepath.Glob(pattern)
 	if err != nil {
-		logger.Error().Err(err).Str("path", n.InternalPath()+node.RevisionIDDelimiter+"*").Msg("glob failed badly")
+		logger.Error().Err(err).Str("path", pattern).Msg("glob failed badly")
 		return err
 	}
 	for _, rev := range revs {
@@ -794,19 +820,22 @@ func (t *Tree) removeNode(ctx context.Context, n *node.Node) error {
 			continue
 		}
 
-		revID := nodeFullIDRegep.ReplaceAllString(rev, "$1")
-		revID = strings.ReplaceAll(revID, "/", "")
-		revNode := node.NewBaseNode(n.SpaceID, revID, t.lookup)
+		_, version, _ := strings.Cut(filepath.Base(rev), node.RevisionIDDelimiter)
+		revNode := node.NewBaseNode(n.SpaceID, id+node.RevisionIDDelimiter+version, t.lookup)
 
 		bID, _, err := t.lookup.ReadBlobIDAndSizeAttr(ctx, revNode, nil)
 		if err != nil {
-			logger.Error().Err(err).Str("revision", rev).Msg("error reading blobid attribute")
-			return err
-		}
-
-		if err := os.Remove(rev); err != nil {
-			logger.Error().Err(err).Str("revision", rev).Msg("error removing revision node")
-			return err
+			var pathErr *fs.PathError
+			if errors.As(err, &pathErr) {
+				// the file system failed, purging the item again may work
+				logger.Error().Err(err).Str("revision", rev).Msg("error reading blobid attribute")
+				return err
+			}
+			// The metadata itself is broken, so a retry would fail the same way and
+			// the item could never be purged. Leave the revision behind instead, for
+			// `revisions purge` to find.
+			logger.Error().Err(err).Str("revision", rev).Msg("could not read the blob id of a revision, leaving it behind")
+			continue
 		}
 
 		if bID != "" {
@@ -819,12 +848,20 @@ func (t *Tree) removeNode(ctx context.Context, n *node.Node) error {
 			}
 		}
 
-	}
+		if err := os.Remove(rev); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			logger.Error().Err(err).Str("revision", rev).Msg("error removing revision node")
+			return err
+		}
 
-	// delete the actual node and empty parent dirs
-	if err := utils.RemoveItem(path); err != nil {
-		logger.Error().Err(err).Str("path", path).Msg("error purging node")
-		return err
+		// the metadata file, also from the cache
+		if err := t.lookup.MetadataBackend().Purge(ctx, revNode); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			logger.Error().Err(err).Str("revision", rev).Msg("error purging revision metadata")
+			return err
+		}
+		if err := os.Remove(t.lookup.MetadataBackend().LockfilePath(revNode)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			logger.Error().Err(err).Str("revision", rev).Msg("error removing revision metadata lockfile")
+			return err
+		}
 	}
 
 	return nil
@@ -914,7 +951,6 @@ func (t *Tree) createDirNode(ctx context.Context, n *node.Node) (err error) {
 	return n.SetXattrsWithContext(ctx, attributes)
 }
 
-var nodeIDRegep = regexp.MustCompile(`.*/nodes/([^.]*).*`)
 var nodeFullIDRegep = regexp.MustCompile(`.*/nodes/(.*)`)
 
 // TODO refactor the returned params into Node properties? would make all the path transformations go away...
