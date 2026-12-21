@@ -171,7 +171,7 @@ func NewDefault(m map[string]interface{}, bs node.Blobstore, es events.Stream, l
 	// or deleting revisions the admin did not expect. The posix driver does the same in tree.New.
 	revisionsCleanup, err := revisioncleanup.NewServiceFromOptions(o, lu, tp, log)
 	if err != nil {
-		return nil, errors.Wrap(err, "invalid revisions cleanup configuration")
+		return nil, errors.Wrap(err, "could not set up the revision cleanup")
 	}
 
 	aspects := aspects.Aspects{

@@ -87,6 +87,11 @@
 // workers, the running cleanups and whether the cleanup is enabled. The queue and worker
 // gauges are summed over all Services of the process.
 //
+// # Audit log
+//
+// With the audit log enabled, the cleanup records the versions it deletes, one record per file,
+// see Service.recordCleanup in audit.go.
+//
 // Overlapping uploads: the processing mark of a node only tracks its latest upload, so a
 // cleanup triggered by a newer upload runs while an older one may still be in
 // postprocessing. The revision the newer upload created for the older one keeps the older
