@@ -31,7 +31,12 @@ func TestGetCached(t *testing.T) {
 				backend = metadata.NewMessagePackBackend(cfg)
 			}
 			key := prefixes.MTimeAttr
-			if err := backend.Set(ctx, n, key, []byte("disk value")); err != nil {
+			// only reads of a complete node get cached, so write an id and a parent id as well
+			if err := backend.SetMultiple(ctx, n, map[string][]byte{
+				prefixes.IDAttr:       []byte(n.id),
+				prefixes.ParentidAttr: []byte("parent"),
+				key:                   []byte("disk value"),
+			}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := backend.All(ctx, n); err != nil {
