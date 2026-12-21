@@ -57,8 +57,9 @@ type Options struct {
 	// the file, so that readers never see a partially restored file. Where the ACL of the file
 	// can't be kept on the new file, the restore aborts, and where the check at startup finds
 	// that ACLs can't be copied from one file to another, the service refuses to start.
-	// Without it, the restore of such a file writes into the file itself, as before, and the
-	// check only logs a warning. The rollback of an upload restores a version too.
+	// Turned off, the restore of such a file writes into the file itself, which isn't atomic, and
+	// the check only logs a warning. The rollback of an upload restores a version too. On by
+	// default.
 	RequireAtomicRestore bool `mapstructure:"require_atomic_restore"`
 
 	ScanFS                   bool   `mapstructure:"scan_fs"`
@@ -100,6 +101,9 @@ func New(m map[string]interface{}) (*Options, error) {
 	}
 	if _, ok := m["inotify_stats_frequency"]; !ok {
 		m["inotify_stats_frequency"] = 5 * time.Minute
+	}
+	if _, ok := m["require_atomic_restore"]; !ok {
+		m["require_atomic_restore"] = true
 	}
 
 	o := &Options{}

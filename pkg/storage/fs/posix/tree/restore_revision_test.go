@@ -210,7 +210,11 @@ var _ = Describe("Restoring revisions", func() {
 			return fi.Sys().(*syscall.Stat_t).Ino
 		}
 
-		It("restores in place where it can't keep the ACL of the target on a new file", func() {
+		It("restores in place where it can't keep the ACL of the target on a new file, without require_atomic_restore", func() {
+			renv.Cleanup()
+			var err error
+			renv, err = helpers.NewTestEnv(map[string]any{"watch_fs": false, "require_atomic_restore": false})
+			Expect(err).ToNot(HaveOccurred())
 			n := createFile("file.txt", []byte("old content"))
 			rev := createRevision(n, "2020-01-01T00:00:00Z")
 			Expect(os.WriteFile(n.InternalPath(), []byte("new content, longer"), 0600)).To(Succeed())
@@ -237,8 +241,8 @@ var _ = Describe("Restoring revisions", func() {
 			Expect(tmpDirEntries()).To(BeEmpty())
 		})
 
-		It("refuses to restore where it can't keep the ACL of the target, with require_atomic_restore", func() {
-			senv, err := helpers.NewTestEnv(map[string]any{"watch_fs": false, "require_atomic_restore": true})
+		It("refuses to restore where it can't keep the ACL of the target, by default", func() {
+			senv, err := helpers.NewTestEnv(map[string]any{"watch_fs": false})
 			Expect(err).ToNot(HaveOccurred())
 			DeferCleanup(senv.Cleanup)
 			n, err := senv.CreateTestFile("file.txt", "blobid-file.txt", senv.SpaceRootRes.OpaqueId, senv.SpaceRootRes.SpaceId, 11)
