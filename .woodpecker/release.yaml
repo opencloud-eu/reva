@@ -1,4 +1,6 @@
+# release PRs only in opencloud-eu/reva, not in a copy of it
 when:
+  repo: opencloud-eu/reva
   event: push
   branch:
     - ${CI_REPO_DEFAULT_BRANCH}
